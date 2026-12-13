@@ -26,8 +26,11 @@ func Decide(s Snapshot) Decision {
 		Cursor: s.Transition, Collect: s.Collect, Evidence: ev,
 	}
 
-	// 3단계: 그룹 집합(spec 만으로)과 topology 시나리오 하나.
+	// 3단계: 그룹 집합(spec 만으로), Blue/Green 준비 묶음, topology 시나리오 하나.
+	// 묶음은 이 tick 의 안정 게시 TLS 와 관측 계획이 함께 쓰므로 시나리오보다 먼저 정한다.
 	groups := specGroups(s.Options)
+	bundle := prepareBundle(t)
+	t.Collect.BlueGreen = bundle
 	cursor, fallback := topology(s, t, groups, &d)
 	if z := zoneRefresh(t); !z.IsZero() && (d.RefreshRDS.IsZero() || z.Before(d.RefreshRDS)) {
 		d.RefreshRDS = z
@@ -92,7 +95,8 @@ func Decide(s Snapshot) Decision {
 		d.Traffic = verdicts
 	}
 
-	// 8단계: 다음 tick. 관측 계획은 11단계에서 채운다.
+	// 8단계: 관측 계획과 다음 tick.
+	d.Observation = observationPlan(s, cursor, bundle)
 	d.NextTick = s.Timing.ReconcileInterval
 	if cursor.Active() {
 		d.NextTick = s.Timing.ReconcileFastInterval
@@ -103,7 +107,13 @@ func Decide(s Snapshot) Decision {
 
 	// 9단계: status.
 	collect := s.Collect
+	collect.BlueGreen = bundle
 	collect.AgentApproval, collect.AgentRollout = agent.approval, agent.rollout
+	// target IP 를 게시한 전환을 이 tick 에 끝냈으면 그 배포를 처리한 것으로 남긴다. 게시 전 취소는 남기지 않는다.
+	if bg := activeBlueGreen(s.Transition); bg != nil && !cursor.Active() && cursor.BlueGreen != nil &&
+		len(cursor.BlueGreen.TargetIPPublished) > 0 {
+		collect.LastDeployment = bg.DeploymentIdentifier
+	}
 	d.Status = StatusOut{
 		Transition: cursor,
 		Collect:    collect,
@@ -139,8 +149,15 @@ func topology(s Snapshot, t Tick, groups []PgBouncerGroup, d *Decision) (*Cursor
 			c := writerScenario(t, d)
 			return c, publishedFallback(t, d)
 		default:
-			return prev, false // Blue/Green 은 22단계에서 전진한다. 그때까지 같은 자리에 머문다
+			return bgScenario(t, groups, d), false
 		}
+	}
+	// Blue/Green 입구가 writer 전환보다 먼저다. 전환 중 blue writer 의 잠김을 writer 교체로 읽지 않는다.
+	if c := bgOpen(t, t.Collect.BlueGreen); c != nil {
+		if c.Phase == PhaseSuspect {
+			d.RefreshRDS = c.Since
+		}
+		return c, false
 	}
 	if c := openWriterChange(t, d); c != nil {
 		return c, publishedFallback(t, d)

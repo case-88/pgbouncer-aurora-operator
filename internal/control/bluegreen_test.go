@@ -1,0 +1,357 @@
+package control
+
+import (
+	"testing"
+	"time"
+
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observation"
+)
+
+// bgEnv 는 world(source) 위에 target lane·metadata·RDS 배포를 얹은 세상이다.
+type bgEnv struct {
+	w       *world
+	collect Collect
+	green   []string // [0] 이 green writer
+	// metadata 함수가 답하는 상태와 출처. status 가 빈 값이면 Present=false 다.
+	status observation.SwitchStatus
+	from   observation.Lane
+	// greenWritable: green writer 가 쓰기 가능하다. blueLocked: blue writer 가 읽기 전용이다.
+	greenWritable, blueLocked bool
+	// handedOver: source 표준 이름이 green IP 로 resolve 되고 그 이름 probe 가 green member 에 닿는다.
+	handedOver bool
+	deployment bool // RDS 가 배포를 확인했다. false 면 "없음" 을 성공적으로 답한다
+}
+
+const greenDomainHost = ".c9x1.rds"
+
+func blueIP(i int) string  { return "10.0.0." + string(rune('1'+i)) }
+func greenIP(i int) string { return "10.0.1." + string(rune('1'+i)) }
+
+func newBG() *bgEnv {
+	w := stableWorld()
+	w.published = map[PgBouncerGroup]*PublishedFacts{
+		writerGroup:        {Generation: 1, Hosts: []string{host("orders-1")}, Port: 5432, Mode: ModeReload, SettingsDigest: "d"},
+		defaultReaderGroup: {Generation: 1, Hosts: []string{host("orders-2"), host("orders-3")}, Port: 5432, Mode: ModeReload, SettingsDigest: "d"},
+	}
+	w.acked = map[PgBouncerGroup]int64{writerGroup: 1, defaultReaderGroup: 1}
+	return &bgEnv{w: w, green: []string{"orders-1-green", "orders-2-green"}, status: observation.SwitchAvailable,
+		from: observation.LaneTarget, deployment: true}
+}
+
+func (e *bgEnv) snapshot() Snapshot {
+	s := e.w.snapshot()
+	now := e.w.now
+	seen := now.Add(-50 * time.Millisecond)
+	s.Collect = e.collect
+	s.Options.BlueGreenEnabled = true
+	s.Options.SwitchTimeout, s.Options.SwitchResumeTimeout = 2*time.Minute, 30*time.Second
+	s.Options.SuspendBlueWriteConnections, s.Options.DropBlueConnections = true, true
+	s.Timing.MetadataFunction = "rds_tools.show_topology"
+	s.Timing.MetadataInterval, s.Timing.MetadataPrepared, s.Timing.MetadataFast = time.Minute, time.Second, 100*time.Millisecond
+
+	// source: blue 이름과 그 IP. 인계 뒤에는 같은 이름이 green IP 로 resolve 된다.
+	blue := []string{e.w.writer}
+	blue = append(blue, e.w.readers...)
+	src := s.Discovery[observation.LaneSource]
+	src.DeploymentIdentifier = "bgd-1"
+	cur := *src.Current
+	cur.MemberIPs = map[string]observation.MemberIP{}
+	startIPs := map[string]observation.MemberIP{}
+	for i, id := range blue {
+		startIPs[host(id)] = observation.MemberIP{Address: blueIP(i)}
+		ip := blueIP(i)
+		if e.handedOver && i < len(e.green) {
+			ip = greenIP(i)
+		}
+		cur.MemberIPs[host(id)] = observation.MemberIP{Address: ip}
+	}
+	src.Current = &cur
+	start := *src.Current
+	start.MemberIPs = startIPs
+	src.Start = &start
+	s.Discovery[observation.LaneSource] = src
+
+	// target: green topology 와 IP.
+	gtop := observation.Topology{Writer: e.green[0], WriterCount: 1, Readers: e.green[1:], Port: 5432,
+		Endpoints: map[string]string{}}
+	gips := map[string]observation.MemberIP{}
+	for i, id := range e.green {
+		gtop.Endpoints[id] = host(id)
+		gips[host(id)] = observation.MemberIP{Address: greenIP(i)}
+	}
+	s.Discovery[observation.LaneTarget] = observation.Discovery{
+		Lane: observation.LaneTarget, DeploymentIdentifier: "bgd-1",
+		Current:       &observation.Generation{Number: 3, Topology: gtop, ObservedAt: seen, MemberIPs: gips, Source: observation.GenerationLive},
+		LatestAttempt: observation.Attempt{StartedAt: seen, ObservedAt: seen, Checked: true},
+	}
+
+	probe := func(lane observation.Lane, member string, kind observation.CoordinateKind, addr, expect, identity string, ro bool) {
+		k := observation.ProbeKey{Lane: lane, Member: member, Coordinate: observation.Coordinate{Kind: kind, Address: addr}}
+		s.Probes[k] = observation.Probe{Key: k, ExpectedIdentity: expect, ObservedAt: seen,
+			Last:  &observation.ProbeResult{ObservedAt: seen, Reachable: true, ReadOnly: ro, InRecovery: ro, Identity: identity},
+			Level: observation.Level{Reachable: true, Count: 100, Since: now.Add(-time.Hour)}}
+	}
+	for i, id := range e.green {
+		ro := i > 0 || !e.greenWritable
+		probe(observation.LaneTarget, id, observation.CoordinateIP, greenIP(i), id, id, ro)
+		probe(observation.LaneTarget, id, observation.CoordinateName, host(id), id, id, ro)
+	}
+	for i, id := range blue {
+		ro := i > 0 || e.blueLocked
+		probe(observation.LaneSource, id, observation.CoordinateIP, blueIP(i), id, id, ro)
+		if e.handedOver && i < len(e.green) {
+			// settle 투영: 표준 이름이 green member 에 닿는다.
+			probe(observation.LaneSource, id, observation.CoordinateName, host(id), e.green[i], e.green[i], i > 0 || !e.greenWritable)
+		} else {
+			probe(observation.LaneSource, id, observation.CoordinateName, host(id), id, id, ro)
+		}
+	}
+
+	if e.status != "" {
+		s.Metadata = &observation.Metadata{StartedAt: seen, ObservedAt: seen, Checked: true, From: e.from, Present: true,
+			Status: e.status, TargetEndpoint: "orders-green.cluster-x", TargetPort: 5432,
+			Support: map[observation.Lane]observation.Support{observation.LaneSource: observation.SupportYes, observation.LaneTarget: observation.SupportYes}}
+	}
+	bg := observation.BlueGreen{Checked: true}
+	if e.deployment {
+		bg = observation.BlueGreen{Checked: true, Exists: true, DeploymentIdentifier: "bgd-1",
+			TargetWriterEndpoint: "orders-green.cluster-x", TargetReaderEndpoint: "orders-green.cluster-ro-x", TargetPort: 5432,
+			Status: observation.DeploymentAvailable, TargetInstances: []observation.Instance{{Identifier: e.green[0]}, {Identifier: e.green[1]}}}
+	}
+	s.RDS = &observation.RDS{LastSuccess: &observation.RDSRound{StartedAt: now.Add(-time.Minute), ObservedAt: now.Add(-time.Minute), BlueGreen: bg}}
+	return s
+}
+
+// step 은 한 tick 을 돌리고, 게시를 key 에 반영하고(ack 면 Pod 도 Ack), status 를 다음 입력으로 옮긴다.
+func (e *bgEnv) step(t *testing.T, ack bool) Decision {
+	t.Helper()
+	d := Decide(e.snapshot())
+	c := d.Status.Transition
+	if c != nil {
+		t.Logf("%s/%s exit=%q ended=%v plan=%s publish=%d", c.Phase, c.Step, c.Exit, !c.EndedAt.IsZero(), d.Observation.Phase, len(d.Publish))
+	}
+	for _, g := range SortedGroups(d.Publish) {
+		p := d.Publish[g]
+		t.Logf("  %s gen=%d hosts=%v mode=%s tls=%q", g, p.Generation, p.Hosts, p.Mode, p.ServerTLSMode)
+	}
+	e.w.commit(d, ack, 100*time.Millisecond)
+	e.collect = d.Status.Collect
+	return d
+}
+
+func phaseOf(d Decision) string {
+	c := d.Status.Transition
+	if c == nil {
+		return "none"
+	}
+	return string(c.Phase) + "/" + string(c.Step)
+}
+
+func TestBlueGreenTwoWay(t *testing.T) {
+	e := newBG()
+	// 준비: 묶음이 생기고 host 는 그대로, TLS 만 require 로 낮춘다.
+	d := e.step(t, true)
+	b := d.Status.Collect.BlueGreen
+	if b == nil || b.Source.Start == nil || len(b.Source.Start.MemberIPs) != 3 || b.Target.Start != nil {
+		t.Fatalf("prepare bundle = %+v", b)
+	}
+	if p := d.Publish[writerGroup]; p.ServerTLSMode != TLSRequire || p.Hosts[0] != host("orders-1") {
+		t.Fatalf("prepare publish = %+v", p)
+	}
+	if d.Observation.Phase != observation.PhasePrepare || d.Observation.Target == nil || d.Observation.Source.StartGeneration == nil {
+		t.Fatalf("prepare plan = %+v", d.Observation)
+	}
+
+	e.status = observation.SwitchInitiated
+	d = e.step(t, true)
+	if phaseOf(d) != "Confirm/Started" || len(d.Publish) != 0 || d.Status.Transition.BlueGreen.SourceStart == nil {
+		t.Fatalf("confirm: %s publish=%v", phaseOf(d), d.Publish)
+	}
+
+	e.status, e.blueLocked = observation.SwitchInProgress, true
+	d = e.step(t, true)
+	w, r := d.Publish[writerGroup], d.Publish[defaultReaderGroup]
+	if phaseOf(d) != "Switch/Started" || w.Mode != ModePauseReloadKillResume || w.Hosts[0] != greenIP(0) || w.ServerTLSMode != TLSRequire {
+		t.Fatalf("switch writer: %s %+v", phaseOf(d), w)
+	}
+	if r.Mode.Pauses() || r.Hosts[0] != greenIP(1) {
+		t.Fatalf("switch reader must not pause: %+v", r)
+	}
+
+	d = e.step(t, true)
+	if phaseOf(d) != "Switch/Done" || d.Observation.Phase != observation.PhaseSwitch {
+		t.Fatalf("switch done: %s plan=%s", phaseOf(d), d.Observation.Phase)
+	}
+	d = e.step(t, true) // green 이 아직 닫혀 있다
+	if phaseOf(d) != "Switch/Done" {
+		t.Fatalf("must wait for green writer: %s", phaseOf(d))
+	}
+
+	e.greenWritable = true
+	d = e.step(t, true)
+	if phaseOf(d) != "Resume/Started" || d.Publish[writerGroup].Mode != ModeResume {
+		t.Fatalf("resume: %s %+v", phaseOf(d), d.Publish[writerGroup])
+	}
+	d = e.step(t, true)
+	if phaseOf(d) != "Resume/Done" || d.Observation.Phase != observation.PhaseSettle {
+		t.Fatalf("resume done: %s plan=%s", phaseOf(d), d.Observation.Phase)
+	}
+	d = e.step(t, true) // 인계 증거가 아직 없다
+	if phaseOf(d) != "Resume/Done" {
+		t.Fatalf("must wait for handover evidence: %s", phaseOf(d))
+	}
+
+	e.handedOver = true
+	d = e.step(t, true)
+	w = d.Publish[writerGroup]
+	if phaseOf(d) != "Settle/Started" || w.Hosts[0] != host("orders-1") || w.ServerTLSMode != "" || w.Mode != ModeReload {
+		t.Fatalf("settle: %s %+v", phaseOf(d), w)
+	}
+	d = e.step(t, true) // 완료 확인 전
+	if phaseOf(d) != "Settle/Started" || d.RefreshRDS.IsZero() {
+		t.Fatalf("must wait for completion with an RDS pull: %s refresh=%v", phaseOf(d), d.RefreshRDS)
+	}
+	e.status = observation.SwitchCompleted
+	d = e.step(t, true)
+	c := d.Status.Transition
+	if phaseOf(d) != "Settle/Done" || c.EndedAt.IsZero() || c.Exit != ExitNormal || d.Status.Collect.LastDeployment != "bgd-1" {
+		t.Fatalf("settle done: %s exit=%q last=%q", phaseOf(d), c.Exit, d.Status.Collect.LastDeployment)
+	}
+	// 끝낸 배포는 다시 준비하지 않는다: TLS 가 사용자 값으로 돌아온다.
+	d = e.step(t, true)
+	if d.Status.Collect.BlueGreen != nil || d.Observation.Phase != observation.PhaseNormal {
+		t.Fatalf("finished deployment must not be prepared again: %+v plan=%s", d.Status.Collect.BlueGreen, d.Observation.Phase)
+	}
+}
+
+func TestBlueGreenOneShot(t *testing.T) {
+	e := newBG()
+	e.step(t, true)
+	e.status, e.greenWritable = observation.SwitchInitiated, true
+	e.step(t, true)
+	e.status = observation.SwitchInProgress
+	d := e.step(t, true)
+	if w := d.Publish[writerGroup]; phaseOf(d) != "Switch/Started" || w.Mode != ModeReloadKill || !d.Status.Transition.BlueGreen.OneShot {
+		t.Fatalf("one shot switch: %s %+v", phaseOf(d), w)
+	}
+	d = e.step(t, true)
+	if phaseOf(d) != "Switch/Done" || d.Observation.Phase != observation.PhaseSettle {
+		t.Fatalf("one shot switch done: %s plan=%s", phaseOf(d), d.Observation.Phase)
+	}
+	e.handedOver = true
+	d = e.step(t, true)
+	if phaseOf(d) != "Settle/Started" {
+		t.Fatalf("one shot must skip Resume: %s", phaseOf(d))
+	}
+}
+
+func TestBlueGreenFailureResumesFirst(t *testing.T) {
+	e := newBG()
+	e.step(t, true)
+	e.status = observation.SwitchInitiated
+	e.step(t, true)
+	e.status, e.blueLocked = observation.SwitchInProgress, true
+	e.step(t, true)
+	e.step(t, true) // Switch/Done
+	e.status = observation.SwitchFailed
+	d := e.step(t, false) // resume 만 게시한다. 이 tick 의 게시는 key 에 쓰인다
+	c := d.Status.Transition
+	if c.Exit != ExitFailed || !c.EndedAt.IsZero() || len(d.Publish) != 1 || d.Publish[writerGroup].Mode != ModeResume {
+		t.Fatalf("first failure tick: exit=%q ended=%v publish=%v", c.Exit, !c.EndedAt.IsZero(), d.Publish)
+	}
+	d = e.step(t, false) // resume 가 key 에 있다 → blue 이름으로 닫는다
+	if w := d.Publish[writerGroup]; w.Hosts[0] != host("orders-1") || w.ServerTLSMode != "" {
+		t.Fatalf("rollback publish: %+v", w)
+	}
+	if !d.Status.Transition.EndedAt.IsZero() {
+		t.Fatal("must not end before the blue publication is durable")
+	}
+	d = e.step(t, false)
+	c = d.Status.Transition
+	if c.EndedAt.IsZero() || c.Exit != ExitFailed || d.Status.Collect.LastDeployment != "bgd-1" {
+		t.Fatalf("rollback end: exit=%q ended=%v last=%q", c.Exit, !c.EndedAt.IsZero(), d.Status.Collect.LastDeployment)
+	}
+}
+
+func TestBlueGreenConfirmTimeoutRestoresTLS(t *testing.T) {
+	e := newBG()
+	e.step(t, true)
+	e.status = observation.SwitchInitiated
+	e.step(t, true)
+	e.w.now = e.w.now.Add(3 * time.Minute)
+	d := e.step(t, false)
+	c := d.Status.Transition
+	if c.Exit != ExitTimeout || !c.EndedAt.IsZero() || d.Publish[writerGroup].ServerTLSMode != "" || d.Publish[writerGroup].Hosts[0] != host("orders-1") {
+		t.Fatalf("timeout cancel tick: exit=%q publish=%+v", c.Exit, d.Publish[writerGroup])
+	}
+	d = e.step(t, false)
+	c = d.Status.Transition
+	if c.EndedAt.IsZero() || d.Status.Collect.LastDeployment != "" {
+		t.Fatalf("cancel end: ended=%v last=%q", !c.EndedAt.IsZero(), d.Status.Collect.LastDeployment)
+	}
+}
+
+func TestBlueGreenSourceFallbackIsNotRegression(t *testing.T) {
+	e := newBG()
+	e.step(t, true)
+	e.status = observation.SwitchInProgress
+	e.step(t, true) // Confirm
+	e.status, e.from = observation.SwitchAvailable, observation.LaneSource
+	d := e.step(t, true)
+	c := d.Status.Transition
+	if c.Exit != "" || c.BlueGreen.LastTargetStatus != observation.SwitchInProgress {
+		t.Fatalf("a source result must not count as regression: exit=%q last=%q", c.Exit, c.BlueGreen.LastTargetStatus)
+	}
+	e.from = observation.LaneTarget
+	d = e.step(t, false)
+	if d.Status.Transition.Exit != ExitFailed {
+		t.Fatalf("a target regression must fail: exit=%q", d.Status.Transition.Exit)
+	}
+}
+
+func TestBlueGreenUnknownRDSKeepsBundle(t *testing.T) {
+	e := newBG()
+	e.step(t, true)
+	s := e.snapshot()
+	s.RDS = &observation.RDS{LastSuccess: &observation.RDSRound{BlueGreen: observation.BlueGreen{Checked: false}}}
+	if d := Decide(s); d.Status.Collect.BlueGreen == nil {
+		t.Fatal("an unchecked RDS round must keep the bundle")
+	}
+	e.deployment = false
+	if d := e.step(t, true); d.Status.Collect.BlueGreen != nil {
+		t.Fatal("a confirmed absence must clear the bundle")
+	}
+}
+
+// 평상시 계획은 source cluster endpoint 와 주기·부재 임계값을 싣는다. 비어 있으면 Coordinator 가 아무것도 관측하지 않는다.
+func TestObservationPlanNormal(t *testing.T) {
+	s := stableWorld().snapshot()
+	s.Options.MissingThreshold, s.Options.MissingAfter = 3, 30*time.Second
+	p := Decide(s).Observation
+	t.Logf("plan source=%+v monitor=%+v phase=%s", p.Source.Writer, p.Monitor, p.Phase)
+	if p.Phase != observation.PhaseNormal || p.Source.Writer.Host != "orders.cluster-"+testDomain ||
+		p.Source.Reader.Host != "orders.cluster-ro-"+testDomain || p.Source.Mode != observation.ModeNormal ||
+		p.Source.Every != 3*time.Second || p.Monitor.Every != 10*time.Second || p.Monitor.MissingThreshold != 3 || p.Target != nil {
+		t.Fatalf("normal plan = %+v", p)
+	}
+}
+
+// 재시작: cursor 는 배포 D, collect 는 이미 E. source 기준은 cursor 의 SourceStart, target 기준은 싣지 않는다.
+func TestObservationPlanKeepsCursorDeployment(t *testing.T) {
+	e := newBG()
+	e.step(t, true)
+	e.status = observation.SwitchInitiated
+	d := e.step(t, true)
+	cursorStart := d.Status.Transition.BlueGreen.SourceStart
+	s := e.snapshot()
+	s.Collect.BlueGreen = &BlueGreenCollect{DeploymentIdentifier: "bgd-2",
+		Target: TargetLaneCollect{WriterEndpoint: "other-green", Port: 5432, Start: &StartGeneration{Number: 99}}}
+	p := observationPlan(s, d.Status.Transition, s.Collect.BlueGreen)
+	if p.Source.DeploymentIdentifier != "bgd-1" || p.Source.StartGeneration == nil ||
+		p.Source.StartGeneration.Number != cursorStart.Number || p.Source.StartGeneration.Source != observation.GenerationCached {
+		t.Fatalf("source baseline must come from the cursor: %+v", p.Source)
+	}
+	if p.Target == nil || p.Target.Writer.Host != "orders-green.cluster-x" || p.Target.StartGeneration != nil {
+		t.Fatalf("target must use the cursor coordinates without E's baseline: %+v", p.Target)
+	}
+}

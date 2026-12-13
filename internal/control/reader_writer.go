@@ -199,10 +199,7 @@ func readerCandidatesExcept(t Tick, g PgBouncerGroup, skip string) (hosts []stri
 
 // tlsOverride 는 이 tick 의 게시가 실을 TLS override 다. 준비 묶음이 있으면 require, 아니면 사용자 설정 그대로다.
 func tlsOverride(t Tick) string {
-	if t.Collect.BlueGreen != nil {
-		return TLSRequire
-	}
-	return ""
+	return bgPrepareTLS(t.Collect.BlueGreen)
 }
 
 func sameHosts(a, b []string) bool {

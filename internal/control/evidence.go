@@ -75,6 +75,8 @@ type Evidence struct {
 	// SourceCurrent·SourceStart 는 source lane 의 generation 이다. Blue/Green 의 좌표 비교에 쓴다.
 	SourceCurrent *observation.Generation
 	SourceStart   *observation.Generation
+	// SourceDeployment 는 source lane 관측이 어느 Blue/Green 배포의 것인지다. 평상시에는 빈 값이다.
+	SourceDeployment string
 	// SourceCurrentFresh·TargetCurrentFresh 는 이름 인계에 쓸 live generation 의 자격이다.
 	// refine 이 배포 신원과 D-80의 시간 간격을 확인한다. 시나리오는 시각 판정을 반복하지 않는다.
 	SourceCurrentFresh bool
@@ -162,14 +164,7 @@ func freshWithin(every time.Duration, tm Timing) time.Duration {
 
 // monitorEvery 는 이 tick 에 적용 중인 monitor 주기다(1단계).
 func monitorEvery(s Snapshot) time.Duration {
-	switch {
-	case s.Transition.Active():
-		return s.Timing.MonitorFastInterval
-	case s.Collect.BlueGreen != nil:
-		return s.Timing.MonitorPreparedInterval
-	default:
-		return s.Timing.MonitorInterval
-	}
+	return monitorEveryFor(s.Transition, s.Collect.BlueGreen, s.Timing)
 }
 
 // refine 은 Snapshot 을 한 번 읽어 Evidence 를 만든다(§5.11 2단계). Snapshot 의 어떤 값도 고치지 않는다.
@@ -182,6 +177,7 @@ func refine(s Snapshot) Evidence {
 	refineSource(s, &ev)
 	refineKubernetes(s, &ev)
 	refineHealth(s, &ev)
+	refineTarget(s, &ev)
 	refineTraffic(s, &ev)
 	refineRDS(s, &ev)
 	refineMetadata(s, &ev)
@@ -196,6 +192,7 @@ func refineSource(s Snapshot, ev *Evidence) {
 	}
 	ev.Missing = d.Missing
 	ev.SourceStart = d.Start
+	ev.SourceDeployment = d.DeploymentIdentifier
 	cur := d.Current
 	if cur == nil {
 		return
@@ -207,7 +204,7 @@ func refineSource(s Snapshot, ev *Evidence) {
 	ev.DiscoveryLive = cur.Source == observation.GenerationLive && la.Checked &&
 		!cur.ObservedAt.Before(la.ObservedAt) &&
 		s.Now.Sub(cur.ObservedAt) <= freshWithin(s.Timing.DiscoveryInterval, s.Timing)
-	ev.SourceCurrentFresh = ev.DiscoveryLive
+	ev.SourceCurrentFresh = ev.DiscoveryLive && sameDeployment(s, d)
 	top := cur.Topology
 	switch {
 	case top.WriterCount == 1 && top.Writer != "":
@@ -339,24 +336,32 @@ func refineHealth(s Snapshot, ev *Evidence) {
 	if len(ev.Members) == 0 {
 		return
 	}
-	window := freshWithin(monitorEvery(s), s.Timing)
-	// 현재 구독 좌표: 이름은 현재 generation 의 endpoint, IP 는 같은 회차가 resolve 한 주소다.
+	// source 의 IP 좌표는 전환 전 blue IP 다. Start 가 있으면 그 회차의 주소, 없으면 현재 회차의 주소로 고른다.
 	var ips map[string]observation.MemberIP
-	if ev.SourceCurrent != nil {
+	switch {
+	case ev.SourceStart != nil:
+		ips = ev.SourceStart.MemberIPs
+	case ev.SourceCurrent != nil:
 		ips = ev.SourceCurrent.MemberIPs
 	}
-	byMember := make(map[string][]observation.Probe, len(ev.Members))
+	ev.Health = laneHealth(s, observation.LaneSource, ev.Members, ev.Endpoints, ips, publishedHosts(ev))
+}
+
+// laneHealth 는 lane 하나의 member 별 정제 결과다. 이름 좌표는 endpoints[id], IP 좌표는 ips[그 이름] 과 맞는 probe 만
+// 합친다 — 같은 member 의 옛 IP slot 이 남아 있어도 현재 좌표의 결과로 섞지 않는다.
+func laneHealth(s Snapshot, lane observation.Lane, members []string, endpoints map[string]string,
+	ips map[string]observation.MemberIP, inList map[string]bool) map[string]MemberHealth {
+	window := freshWithin(monitorEvery(s), s.Timing)
+	byMember := make(map[string][]observation.Probe, len(members))
 	for k, p := range s.Probes {
-		if k.Lane != observation.LaneSource {
-			continue
+		if k.Lane == lane {
+			byMember[k.Member] = append(byMember[k.Member], p)
 		}
-		byMember[k.Member] = append(byMember[k.Member], p)
 	}
-	inList := publishedHosts(ev)
 	o := s.Options
-	ev.Health = make(map[string]MemberHealth, len(ev.Members))
-	for _, id := range ev.Members {
-		host := ev.Endpoints[id]
+	out := make(map[string]MemberHealth, len(members))
+	for _, id := range members {
+		host := endpoints[id]
 		var name, ip coordinate
 		for _, p := range byMember[id] {
 			switch p.Key.Coordinate.Kind {
@@ -379,10 +384,48 @@ func refineHealth(s Snapshot, ev *Evidence) {
 			}
 		}
 		mh.failed, mh.recovered = gateFlags(o, s.Now, name, ip)
-		mh.BecameReadOnly, mh.BecameWritable = writableEdges(s.Probes, id, s.Now)
+		mh.BecameReadOnly, mh.BecameWritable = writableEdges(s.Probes, lane, id, s.Now)
 		mh.Healthy = healthyIn(mh, inList[host])
-		ev.Health[id] = mh
+		out[id] = mh
 	}
+	return out
+}
+
+// refineTarget 은 target lane 의 discovery 사본과 member 별 health 다(Blue/Green 일 때만).
+// target 의 IP 좌표와 인계할 이름은 current generation 이 근거다.
+func refineTarget(s Snapshot, ev *Evidence) {
+	d, ok := s.Discovery[observation.LaneTarget]
+	if !ok {
+		return
+	}
+	ev.Target = &d
+	cur := d.Current
+	if cur == nil {
+		return
+	}
+	top := cur.Topology
+	members := append([]string(nil), top.Readers...)
+	if top.Writer != "" {
+		members = append(members, top.Writer)
+	}
+	sort.Strings(members)
+	members = dedupSorted(members)
+	ev.TargetHealth = laneHealth(s, observation.LaneTarget, members, top.Endpoints, cur.MemberIPs, nil)
+	la := d.LatestAttempt
+	ev.TargetCurrentFresh = cur.Source == observation.GenerationLive && la.Checked && !cur.ObservedAt.Before(la.ObservedAt) &&
+		s.Now.Sub(cur.ObservedAt) <= freshWithin(s.Timing.DiscoveryInterval, s.Timing) && sameDeployment(s, d)
+}
+
+// sameDeployment 는 lane 관측이 지금 판단하는 배포의 것인지다(D-80). 활성 Blue/Green cursor 가 있으면 그 배포,
+// 준비 중이면 collect 의 배포다. 둘 다 없으면 Blue/Green 관측이 아니므로 신원 조건이 없다.
+func sameDeployment(s Snapshot, d observation.Discovery) bool {
+	if bg := activeBlueGreen(s.Transition); bg != nil {
+		return d.DeploymentIdentifier == bg.DeploymentIdentifier
+	}
+	if b := s.Collect.BlueGreen; b != nil {
+		return d.DeploymentIdentifier == b.DeploymentIdentifier
+	}
+	return true
 }
 
 // gateFlags 는 health gate 의 두 방향 조건이다.
@@ -425,9 +468,9 @@ func healthyIn(mh MemberHealth, inList bool) bool {
 }
 
 // writableEdges 는 60초 Edge 창 안에서 쓰기 가능 여부가 바뀐 순간이 보였는지다.
-func writableEdges(probes map[observation.ProbeKey]observation.Probe, id string, now time.Time) (becameRO, becameRW bool) {
+func writableEdges(probes map[observation.ProbeKey]observation.Probe, lane observation.Lane, id string, now time.Time) (becameRO, becameRW bool) {
 	for k, p := range probes {
-		if k.Lane != observation.LaneSource || k.Member != id {
+		if k.Lane != lane || k.Member != id {
 			continue
 		}
 		var prev *observation.ProbeResult
@@ -501,13 +544,7 @@ func refineMetadata(s Snapshot, ev *Evidence) {
 	if m == nil || !m.Checked || m.Err != "" || m.ObservedAt.IsZero() {
 		return
 	}
-	every := s.Timing.MetadataInterval
-	switch {
-	case s.Transition.Active():
-		every = s.Timing.MetadataFast
-	case s.Collect.BlueGreen != nil:
-		every = s.Timing.MetadataPrepared
-	}
+	every := metadataEveryFor(s.Transition, s.Collect.BlueGreen, s.Timing)
 	age := s.Now.Sub(m.ObservedAt)
 	ev.MetadataFresh = age >= 0 && age <= freshWithin(every, s.Timing)
 }

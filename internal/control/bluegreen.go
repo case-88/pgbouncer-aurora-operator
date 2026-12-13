@@ -1,0 +1,888 @@
+package control
+
+import (
+	"sort"
+
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observation"
+)
+
+// ── 4.1 배포가 있는가
+
+// deploymentSeen 은 RDS 가 확정한 현재 배포다. 조회 실패는 부재가 아니므로 nil 을 돌려준다.
+func deploymentSeen(ev Evidence) *observation.BlueGreen {
+	if r := ev.RDSSuccess; r != nil && r.BlueGreen.Checked && r.BlueGreen.Exists {
+		bg := r.BlueGreen
+		return &bg
+	}
+	return nil
+}
+
+// deploymentAbsent 는 RDS 가 "배포 없음" 을 성공적으로 답했는지다(Checked=true, Exists=false).
+func deploymentAbsent(ev Evidence) bool {
+	r := ev.RDSSuccess
+	return r != nil && r.BlueGreen.Checked && !r.BlueGreen.Exists
+}
+
+// ── 4.2 준비 묶음
+
+// prepareBundle 은 준비 모드의 collect 묶음이다. RDS 를 모르면 기존 묶음을 유지하고, 부재를 성공적으로 들었을 때만 비운다.
+// 같은 배포의 묶음은 좌표와 Start baseline 을 이어받고, 다른 배포의 값은 섞지 않는다.
+// 이미 끝낸 배포(LastDeployment)는 다시 준비하지 않는다 — 전환을 마친 배포가 지워질 때까지 TLS 를 require 로 붙들지 않는다.
+func prepareBundle(t Tick) *BlueGreenCollect {
+	ev, o, prev := t.Evidence, t.Options, t.Collect.BlueGreen
+	if !o.BlueGreenEnabled {
+		return nil
+	}
+	r := ev.RDSSuccess
+	if r == nil || !r.BlueGreen.Checked {
+		return copyBundle(prev)
+	}
+	bg := r.BlueGreen
+	if !bg.Exists || bg.DeploymentIdentifier == "" || bg.DeploymentIdentifier == t.Collect.LastDeployment {
+		return nil
+	}
+	b := BlueGreenCollect{DeploymentIdentifier: bg.DeploymentIdentifier}
+	if prev != nil && prev.DeploymentIdentifier == bg.DeploymentIdentifier {
+		b = *copyBundle(prev)
+	}
+	b.Source.WriterEndpoint, b.Source.ReaderEndpoint = clusterEndpoint(o, false), clusterEndpoint(o, true)
+	if bg.TargetWriterEndpoint != "" {
+		b.Target.WriterEndpoint = bg.TargetWriterEndpoint
+	}
+	if bg.TargetReaderEndpoint != "" {
+		b.Target.ReaderEndpoint = bg.TargetReaderEndpoint
+	}
+	if bg.TargetPort > 0 {
+		b.Target.Port = int32(bg.TargetPort)
+	}
+	// 함수 값은 이 배포에서 확인한 target endpoint 와 정확히 같을 때만 쓴다(D-77). 그때 port 는 함수 값이 우선이다.
+	if m := ev.Metadata; m != nil && ev.MetadataFresh && m.Present && m.TargetEndpoint != "" &&
+		m.TargetEndpoint == b.Target.WriterEndpoint && m.TargetPort > 0 {
+		b.Target.Port = int32(m.TargetPort)
+	}
+	if len(bg.TargetInstances) > 0 {
+		members := make([]string, 0, len(bg.TargetInstances))
+		for _, in := range bg.TargetInstances {
+			members = append(members, in.Identifier)
+		}
+		sort.Strings(members)
+		b.Target.Members = members
+	}
+	if b.Source.Start == nil && ev.SourceDeployment == b.DeploymentIdentifier {
+		b.Source.Start = startBaseline(ev.SourceStart)
+	}
+	if b.Target.Start == nil && ev.Target != nil && ev.Target.DeploymentIdentifier == b.DeploymentIdentifier {
+		b.Target.Start = startBaseline(ev.Target.Start)
+	}
+	if b.Target.WriterEndpoint == "" || b.Target.Port <= 0 {
+		return nil
+	}
+	return &b
+}
+
+func copyBundle(b *BlueGreenCollect) *BlueGreenCollect {
+	if b == nil {
+		return nil
+	}
+	out := *b
+	out.Target.Members = append([]string(nil), b.Target.Members...)
+	out.Source.Start = copyStart(b.Source.Start)
+	out.Target.Start = copyStart(b.Target.Start)
+	return &out
+}
+
+func copyStart(s *StartGeneration) *StartGeneration {
+	if s == nil {
+		return nil
+	}
+	out := *s
+	out.Readers = append([]string(nil), s.Readers...)
+	out.Endpoints = make(map[string]string, len(s.Endpoints))
+	for k, v := range s.Endpoints {
+		out.Endpoints[k] = v
+	}
+	out.MemberIPs = make(map[string]string, len(s.MemberIPs))
+	for k, v := range s.MemberIPs {
+		out.MemberIPs[k] = v
+	}
+	return &out
+}
+
+// bgPrepareTLS 는 안정 상태 게시가 실을 server_tls_sslmode override 다. 묶음이 있으면 TLSRequire,
+// 없으면 빈 값(override 없음 — 사용자 설정이 그대로 렌더된다)이다.
+func bgPrepareTLS(bundle *BlueGreenCollect) string {
+	if bundle != nil {
+		return TLSRequire
+	}
+	return ""
+}
+
+// ── 4.3 입구
+
+var switchOrder = map[observation.SwitchStatus]int{
+	observation.SwitchAvailable:        0,
+	observation.SwitchInitiated:        1,
+	observation.SwitchInProgress:       2,
+	observation.SwitchInPostProcessing: 3,
+	observation.SwitchCompleted:        4,
+}
+
+// metadataStatus 는 이번 tick 에 쓸 수 있는 함수 결과다. Fresh·Present 인 완료 결과만 ok 다.
+func metadataStatus(ev Evidence) (status observation.SwitchStatus, from observation.Lane, ok bool) {
+	m := ev.Metadata
+	if m == nil || !ev.MetadataFresh || !m.Present {
+		return "", "", false
+	}
+	return m.Status, m.From, true
+}
+
+// metadataUsable 은 어느 연결이든 함수를 지원하는지다. 지원하면 Suspect 경로를 쓰지 않는다.
+func metadataUsable(ev Evidence) bool {
+	if ev.Metadata == nil {
+		return false
+	}
+	for _, s := range ev.Metadata.Support {
+		if s == observation.SupportYes {
+			return true
+		}
+	}
+	return false
+}
+
+// metadataUnsupported 는 두 연결 모두 함수가 없다고 확인됐는지다. 모르는 연결이 있으면 false 다.
+func metadataUnsupported(ev Evidence) bool {
+	m := ev.Metadata
+	return m != nil && m.Support[observation.LaneSource] == observation.SupportNo &&
+		m.Support[observation.LaneTarget] == observation.SupportNo
+}
+
+// statusRegressed 는 같은 target 출처의 단계가 뒤로 갔는지다. 비교할 수 없는 값이면 false 다.
+func statusRegressed(prev, now observation.SwitchStatus) bool {
+	p, okp := switchOrder[prev]
+	n, okn := switchOrder[now]
+	return okp && okn && n < p
+}
+
+func writable(mh MemberHealth) bool {
+	return mh.Known && mh.Reachable && !mh.ReadOnly && !mh.InRecovery
+}
+
+func blueWriterLocked(ev Evidence) bool {
+	if ev.WriterState != WriterPresent {
+		return false
+	}
+	mh := ev.Health[ev.Writer]
+	return mh.Known && ((mh.Reachable && (mh.ReadOnly || mh.InRecovery)) || mh.BecameReadOnly)
+}
+
+func blueWriterWritable(ev Evidence) bool {
+	return ev.WriterState == WriterPresent && writable(ev.Health[ev.Writer])
+}
+
+func targetWriterWritable(ev Evidence) bool {
+	if ev.Target == nil || ev.Target.Current == nil || ev.Target.Current.Topology.Writer == "" {
+		return false
+	}
+	return writable(ev.TargetHealth[ev.Target.Current.Topology.Writer])
+}
+
+// bgOpen 은 준비 모드에서 전환 입구를 연다. 열지 않으면 nil.
+// 여는 tick 에 배포 신원·target 좌표·Source.Start 를 cursor 로 복사한다 — 관측이 다음 배포로 바뀌어도 이 전환의 좌표가 남는다.
+func bgOpen(t Tick, bundle *BlueGreenCollect) *Cursor {
+	ev := t.Evidence
+	if bundle == nil || ev.Target == nil || !t.Options.BlueGreenEnabled {
+		return nil
+	}
+	var phase Phase
+	var basis string
+	st, from, ok := metadataStatus(ev)
+	switch {
+	case ok && (st == observation.SwitchInitiated || st == observation.SwitchInProgress || st == observation.SwitchInPostProcessing):
+		phase, basis = PhaseConfirm, "metadata:"+string(st)+"@"+string(from)
+	case metadataUsable(ev) || !metadataUnsupported(ev):
+		return nil // 함수가 있거나 지원 여부를 아직 모른다. Suspect 로 내려가지 않는다
+	case blueWriterLocked(ev):
+		phase, basis = PhaseSuspect, "monitor:blue-writer-read-only"
+	case targetWriterWritable(ev):
+		phase, basis = PhaseSuspect, "monitor:green-writer-writable"
+	default:
+		return nil
+	}
+	b := &BlueGreenPayload{
+		DeploymentIdentifier: bundle.DeploymentIdentifier,
+		SourceStart:          copyStart(bundle.Source.Start),
+		TargetWriterEndpoint: bundle.Target.WriterEndpoint,
+		TargetReaderEndpoint: bundle.Target.ReaderEndpoint,
+		TargetPort:           bundle.Target.Port,
+		TargetReaders:        append([]string(nil), bundle.Target.Members...),
+		Basis:                basis,
+	}
+	if ok && from == observation.LaneTarget {
+		b.LastTargetStatus = st
+	}
+	return &Cursor{Transition: TransitionBlueGreen, Phase: phase, Step: StepStarted, Since: t.Now, OpenedAt: t.Now, BlueGreen: b}
+}
+
+// ── 5.2 적용 방법
+
+func switchMode(o Options, greenWritable bool) Mode {
+	switch {
+	case !greenWritable && o.SuspendBlueWriteConnections && o.DropBlueConnections:
+		return ModePauseReloadKillResume
+	case !greenWritable && o.SuspendBlueWriteConnections:
+		return ModePauseReloadResume
+	default:
+		return readerMode(o)
+	}
+}
+
+func readerMode(o Options) Mode {
+	if o.DropBlueConnections {
+		return ModeReloadKill
+	}
+	return ModeReload
+}
+
+// ── 좌표 고르기
+
+// targetTick 은 target lane 의 사실을 source 자리에 놓은 Tick 이다. reader 그룹의 멤버 선택(zone·include·exclude)과
+// health gate 를 source 와 같은 규칙으로 target member 에 적용하기 위한 것이다.
+func targetTick(t Tick) (Tick, bool) {
+	ev := t.Evidence
+	if ev.Target == nil || ev.Target.Current == nil {
+		return t, false
+	}
+	cur := ev.Target.Current
+	top := cur.Topology
+	tv := ev
+	tv.SourceCurrent = cur
+	tv.Endpoints, tv.Port, tv.Health = top.Endpoints, top.Port, ev.TargetHealth
+	tv.Writer, tv.WriterState = top.Writer, WriterUnresolved
+	if top.WriterCount == 1 && top.Writer != "" {
+		tv.WriterState = WriterPresent
+	}
+	tv.MemberZones = map[string]string{}
+	for id, z := range ev.MemberZones {
+		tv.MemberZones[id] = z
+	}
+	if r := ev.RDSSuccess; r != nil {
+		for _, in := range r.BlueGreen.TargetInstances {
+			if in.AvailabilityZone != "" {
+				tv.MemberZones[in.Identifier] = in.AvailabilityZone
+			}
+		}
+	}
+	t.Evidence = tv
+	return t, true
+}
+
+// targetMembers 는 그룹 하나가 target 에서 게시할 member(server_id) 다. writer 그룹은 target writer 하나,
+// reader 그룹은 그룹 멤버 선택을 지나고 health gate 를 통과한 reader 다(inList 는 이미 게시한 IP 집합).
+// 기본 reader 그룹이 비면 target writer 로 채운다 — green writer 가 전환 전에 읽기 전용인 것은 정상이므로
+// source 의 fallback 과 달리 쓰기 가능 여부를 묻지 않고 도달 여부만 본다.
+func targetMembers(t Tick, g PgBouncerGroup, inList map[string]bool) ([]string, bool) {
+	tv, ok := targetTick(t)
+	if !ok {
+		return nil, false
+	}
+	ev := tv.Evidence
+	if g.Role == RoleWriter {
+		if ev.WriterState != WriterPresent {
+			return nil, false
+		}
+		return []string{ev.Writer}, true
+	}
+	ids, ok := selectMembers(tv, g)
+	if !ok {
+		return nil, false
+	}
+	ips := ev.SourceCurrent.MemberIPs
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		ip := ips[ev.Endpoints[id]].Address
+		if ip != "" && healthyIn(ev.Health[id], inList[ip]) {
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 && g == defaultReaderGroup && ev.WriterState == WriterPresent {
+		if mh := ev.Health[ev.Writer]; mh.Known && mh.Reachable {
+			out = append(out, ev.Writer)
+		}
+	}
+	return out, len(out) > 0
+}
+
+// targetIPs 는 target current generation 에서 그룹 하나가 게시할 IP 와 port 다. 같은 회차의 resolve 결과만 쓴다.
+func targetIPs(t Tick, g PgBouncerGroup, inList map[string]bool) (hosts []string, port int32, ok bool) {
+	ids, ok := targetMembers(t, g, inList)
+	if !ok {
+		return nil, 0, false
+	}
+	cur := t.Evidence.Target.Current
+	for _, id := range ids {
+		if ip := cur.MemberIPs[cur.Topology.Endpoints[id]].Address; ip != "" {
+			hosts = append(hosts, ip)
+		}
+	}
+	if len(hosts) == 0 {
+		return nil, 0, false
+	}
+	sort.Strings(hosts)
+	port = int32(cur.Topology.Port)
+	if port == 0 && t.Cursor != nil && t.Cursor.BlueGreen != nil {
+		port = t.Cursor.BlueGreen.TargetPort
+	}
+	return hosts, port, port > 0
+}
+
+// canonicalHandover 는 2차 점프의 인계 증거다(5.4 ①~⑥). 그룹별로 게시할 source 표준 이름을 만든다.
+// writer 그룹이 실패하면 전체가 실패다. reader 그룹은 성공한 member 의 이름만 모아 이름순으로 두고,
+// 하나도 없으면 writer 이름 하나를 넣는다.
+func canonicalHandover(t Tick, groups []PgBouncerGroup) (hosts map[PgBouncerGroup][]string, ok bool) {
+	ev := t.Evidence
+	if !ev.DiscoveryLive || !ev.SourceCurrentFresh || !ev.TargetCurrentFresh || ev.SourceCurrent == nil ||
+		ev.Target == nil || ev.Target.Current == nil {
+		return nil, false
+	}
+	src, tgt := ev.SourceCurrent, ev.Target.Current
+	// ④ IP 하나에 source 이름 하나, target member 하나일 때만 짝을 짓는다.
+	srcByIP := map[string][]string{}
+	for _, h := range src.Topology.Endpoints {
+		if ip := src.MemberIPs[h].Address; ip != "" {
+			srcByIP[ip] = append(srcByIP[ip], h)
+		}
+	}
+	tgtByIP := map[string]int{}
+	for _, h := range tgt.Topology.Endpoints {
+		if ip := tgt.MemberIPs[h].Address; ip != "" {
+			tgtByIP[ip]++
+		}
+	}
+	name := func(member string) (string, bool) {
+		ip := tgt.MemberIPs[tgt.Topology.Endpoints[member]].Address // ③
+		if ip == "" || len(srcByIP[ip]) != 1 || tgtByIP[ip] != 1 {
+			return "", false
+		}
+		host := srcByIP[ip][0]
+		srcID := memberByHost(ev, host)
+		n := ev.Health[srcID].Name // ⑤
+		if !n.Known || !n.Reachable || n.Address != host || n.ExpectedIdentity != member || n.Identity != member {
+			return "", false
+		}
+		a := ev.TargetHealth[member].IP // ⑥
+		if !a.Known || !a.Reachable || a.Address != ip || a.ExpectedIdentity != member || a.Identity != member {
+			return "", false
+		}
+		return host, true
+	}
+	writerName, ok := name(tgt.Topology.Writer)
+	if !ok || tgt.Topology.Writer == "" {
+		return nil, false
+	}
+	hosts = make(map[PgBouncerGroup][]string, len(groups))
+	for _, g := range groups {
+		if g.Role == RoleWriter {
+			hosts[g] = []string{writerName}
+			continue
+		}
+		var names []string
+		if ids, ok := targetMembers(t, g, nil); ok {
+			for _, id := range ids {
+				if id == tgt.Topology.Writer {
+					continue
+				}
+				if h, ok := name(id); ok {
+					names = append(names, h)
+				}
+			}
+		}
+		sort.Strings(names)
+		if len(names) == 0 {
+			names = []string{writerName}
+		}
+		hosts[g] = names
+	}
+	return hosts, true
+}
+
+// blueHosts 는 되돌릴 blue 이름이다(7.2). source current 의 표준 이름을 먼저 쓰고, 없으면 이 cursor 의 SourceStart 다.
+// health 를 묻지 않는다 — blue 가 아직 읽기 전용이어도 실패한 green 을 계속 가리키는 것보다 낫다.
+// reader 그룹은 그룹 멤버 선택만 적용하고, 비면 writer 이름 하나다. writer 이름을 모르면 nil 이다.
+func blueHosts(t Tick, groups []PgBouncerGroup) map[PgBouncerGroup][]string {
+	ev := t.Evidence
+	view := t
+	switch {
+	case ev.SourceCurrent != nil && ev.WriterState == WriterPresent:
+	case t.Cursor != nil && t.Cursor.BlueGreen != nil && t.Cursor.BlueGreen.SourceStart != nil && t.Cursor.BlueGreen.SourceStart.Writer != "":
+		start := cachedGeneration(t.Cursor.BlueGreen.SourceStart)
+		v := ev
+		v.SourceCurrent, v.Endpoints, v.Writer, v.WriterState = start, start.Topology.Endpoints, start.Topology.Writer, WriterPresent
+		view.Evidence = v
+	default:
+		return nil
+	}
+	vev := view.Evidence
+	writer := vev.Endpoints[vev.Writer]
+	if writer == "" {
+		return nil
+	}
+	out := make(map[PgBouncerGroup][]string, len(groups))
+	for _, g := range groups {
+		if g.Role == RoleWriter {
+			out[g] = []string{writer}
+			continue
+		}
+		var names []string
+		if ids, ok := selectMembers(view, g); ok {
+			for _, id := range ids {
+				if h := vev.Endpoints[id]; h != "" {
+					names = append(names, h)
+				}
+			}
+		}
+		sort.Strings(names)
+		if len(names) == 0 {
+			names = []string{writer}
+		}
+		out[g] = names
+	}
+	return out
+}
+
+// ── 5.5 게시 경계
+
+// latestReceipt 는 그룹의 가장 최근 Receipt 다. 번호가 같으면 Published 쪽이 나중이다.
+func latestReceipt(b *BlueGreenPayload, g PgBouncerGroup) (Receipt, bool) {
+	p, okp := b.Published[g]
+	ti, okt := b.TargetIPPublished[g]
+	switch {
+	case okp && okt:
+		if ti.Generation > p.Generation {
+			return ti, true
+		}
+		return p, true
+	case okp:
+		return p, true
+	default:
+		return ti, okt
+	}
+}
+
+// durablyPublished 는 실제 현행 key 가 Receipt 와 같은 내용으로 게시됐는지다. 번호는 보지 않는다.
+func durablyPublished(t Tick, g PgBouncerGroup, r Receipt) bool {
+	cur := t.Evidence.Published[g]
+	return cur != nil && !cur.Broken && r.ContractVersion == t.ContractVersion && sameHosts(cur.Hosts, r.Hosts) &&
+		cur.Port == r.Port && cur.Mode == r.Mode && cur.ServerTLSMode == effectiveTLS(r.ServerTLSMode, t.Evidence.SpecServerTLS[g])
+}
+
+// passed 는 Receipt 하나의 경계를 넘었는지다. 정상은 이 tick 에 제안한 번호로 Ack 수렴, 만료 뒤는 내구 게시만 본다.
+func passed(t Tick, c *Cursor, g PgBouncerGroup, r Receipt) bool {
+	if c.Exit == ExitTimeout {
+		return durablyPublished(t, g, r)
+	}
+	return converged(t, g, r.ContractVersion, replay(t, g, r).Generation)
+}
+
+// ── 5.1 단계 전진
+
+// bgScenario 는 활성 Blue/Green cursor 를 한 단계만 전진시킨다.
+func bgScenario(t Tick, groups []PgBouncerGroup, d *Decision) *Cursor {
+	c := copyCursor(t.Cursor)
+	b := c.BlueGreen
+	ev, o := t.Evidence, t.Options
+	st, from, ok := metadataStatus(ev)
+	failed := false
+	if ok && from == observation.LaneTarget {
+		failed = st == observation.SwitchFailed || statusRegressed(b.LastTargetStatus, st)
+		if !failed {
+			b.LastTargetStatus = st
+		}
+	}
+	published := len(b.TargetIPPublished) > 0
+
+	// 진행 중인 되돌림은 다른 판단보다 먼저 끝낸다.
+	if c.Exit == ExitFailed {
+		return bgAbort(t, groups, d, c)
+	}
+	if !published {
+		expired := t.Now.Sub(c.OpenedAt) >= o.SwitchTimeout
+		switch {
+		case failed, deploymentAbsent(ev),
+			c.Phase == PhaseSuspect && blueWriterWritable(ev) && !targetWriterWritable(ev):
+			c.Exit = ExitFailed
+			return bgAbort(t, groups, d, c)
+		case expired:
+			c.Exit = ExitTimeout
+			return bgAbort(t, groups, d, c)
+		}
+		confirmed := false
+		switch c.Phase {
+		case PhaseConfirm:
+			confirmed = ok && (st == observation.SwitchInProgress || st == observation.SwitchInPostProcessing)
+		case PhaseSuspect:
+			r := ev.RDSSuccess
+			confirmed = (r != nil && r.StartedAt.After(c.Since) &&
+				r.BlueGreen.Status == observation.DeploymentSwitchoverInProgress) || targetWriterWritable(ev)
+			if !confirmed {
+				d.RefreshRDS = c.Since
+			}
+		}
+		if confirmed {
+			return bgSwitch(t, groups, d, c)
+		}
+		return c
+	}
+	if failed {
+		c.Exit = ExitFailed
+		return bgAbort(t, groups, d, c)
+	}
+	if c.Exit == "" && c.Phase != PhaseSettle && t.Now.Sub(c.OpenedAt) >= o.SwitchTimeout {
+		c.Exit = ExitTimeout // 안전 회수 threshold. 끝내지 않는다 — EndedAt 은 비운다
+	}
+	bgEnsureResume(t, d, c)
+	if c.Phase != PhaseSettle {
+		bgRefreshTargetIPs(t, groups, d, c)
+	}
+	for _, g := range groups {
+		if _, set := d.Publish[g]; set {
+			continue
+		}
+		if r, ok := latestReceipt(b, g); ok {
+			d.Publish[g] = replay(t, g, r)
+		}
+	}
+	switch {
+	case c.Phase == PhaseSwitch && c.Step == StepStarted:
+		r, ok := latestReceipt(b, writerGroup)
+		if ok && passed(t, c, writerGroup, r) {
+			if c.Exit == "" {
+				setConverged(b, writerGroup, r, replay(t, writerGroup, r).Generation)
+			}
+			c.Step, c.Since = StepDone, t.Now
+		}
+		return c
+	case c.Phase == PhaseSwitch && c.Step == StepDone:
+		if b.OneShot {
+			return bgTrySettle(t, groups, d, c)
+		}
+		if targetWriterWritable(ev) || (ok && st == observation.SwitchInPostProcessing) ||
+			t.Now.Sub(c.Since) >= o.SwitchResumeTimeout || c.Exit == ExitTimeout {
+			return bgResume(t, d, c)
+		}
+		return c
+	case c.Phase == PhaseResume && c.Step == StepStarted:
+		for _, g := range groups {
+			r, ok := latestReceipt(b, g)
+			if !ok {
+				continue // target 좌표를 만들지 못한 그룹은 기다리지 않는다
+			}
+			if !passed(t, c, g, r) {
+				return c
+			}
+		}
+		for _, g := range groups {
+			if r, ok := latestReceipt(b, g); ok && c.Exit == "" {
+				setConverged(b, g, r, replay(t, g, r).Generation)
+			}
+		}
+		c.Step, c.Since = StepDone, t.Now
+		return c
+	case c.Phase == PhaseResume && c.Step == StepDone:
+		return bgTrySettle(t, groups, d, c)
+	case c.Phase == PhaseSettle:
+		return bgSettleDone(t, groups, d, c)
+	}
+	return c
+}
+
+func setConverged(b *BlueGreenPayload, g PgBouncerGroup, r Receipt, gen int64) {
+	r.ConvergedGeneration = gen
+	if p, ok := b.Published[g]; ok && p.Generation == r.Generation && sameHosts(p.Hosts, r.Hosts) {
+		b.Published[g] = r
+		return
+	}
+	b.TargetIPPublished[g] = r
+}
+
+// bgSwitch 는 1차 점프다. 그룹마다 target IP 와 require TLS 로 게시하고 Receipt 를 남긴다.
+// writer 그룹의 좌표를 만들 수 없으면 머문다. reader 그룹은 좌표를 만든 그룹만 게시한다.
+func bgSwitch(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Cursor {
+	if _, _, ok := targetIPs(t, writerGroup, nil); !ok {
+		return c
+	}
+	b := c.BlueGreen
+	mode := switchMode(t.Options, targetWriterWritable(t.Evidence))
+	b.TargetIPPublished = map[PgBouncerGroup]Receipt{}
+	for _, g := range groups {
+		hosts, port, ok := targetIPs(t, g, nil)
+		if !ok {
+			continue
+		}
+		m := mode
+		if g.Role == RoleReader {
+			m = readerMode(t.Options)
+		}
+		pub := numbered(t, g, Publication{Hosts: hosts, Port: port, Mode: m, ServerTLSMode: TLSRequire})
+		b.TargetIPPublished[g] = receiptOf(pub)
+		d.Publish[g] = pub
+	}
+	b.OneShot, b.ResumeObligation = !mode.Pauses(), mode.Pauses()
+	c.Phase, c.Step, c.Since = PhaseSwitch, StepStarted, t.Now
+	return c
+}
+
+// bgResume 은 두방의 writer RESUME 세대를 게시한다. reader 그룹은 기존 target-IP 게시의 Ack 를 따로 확인한다.
+func bgResume(t Tick, d *Decision, c *Cursor) *Cursor {
+	b := c.BlueGreen
+	if r, ok := b.Published[writerGroup]; !ok || r.Mode != ModeResume {
+		cur, ok := latestReceipt(b, writerGroup)
+		if !ok {
+			return c
+		}
+		pub := numbered(t, writerGroup, Publication{Hosts: append([]string(nil), cur.Hosts...), Port: cur.Port,
+			Mode: ModeResume, ServerTLSMode: TLSRequire})
+		if b.Published == nil {
+			b.Published = map[PgBouncerGroup]Receipt{}
+		}
+		b.Published[writerGroup] = receiptOf(pub)
+		d.Publish[writerGroup] = pub
+	}
+	if c.Exit == "" {
+		b.ResumeObligation = false // 정상 경로는 이 세대의 Ack 수렴이 해제를 확인한다. 만료 경로는 내구 게시를 본 뒤 지운다
+	}
+	c.Phase, c.Step, c.Since = PhaseResume, StepStarted, t.Now
+	return c
+}
+
+// bgTrySettle 은 2차 점프다. 투영 구간이 settle 이고, 그룹마다 최신 Receipt 의 경계를 넘었고, 인계 증거가 있을 때
+// 그룹마다 표준 이름과 사용자 TLS 를 게시한다. 증거가 없으면 머문다 — 아직 묻지 않은 것을 실패로 세지 않는다.
+func bgTrySettle(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Cursor {
+	if planPhase(c, t.Collect.BlueGreen) != observation.PhaseSettle || !t.Evidence.DiscoveryLive {
+		return c
+	}
+	b := c.BlueGreen
+	for _, g := range groups {
+		if r, ok := latestReceipt(b, g); ok && !passed(t, c, g, r) {
+			return c
+		}
+	}
+	names, ok := canonicalHandover(t, groups)
+	if !ok {
+		return c
+	}
+	port := int32(t.Evidence.Port)
+	if b.Published == nil {
+		b.Published = map[PgBouncerGroup]Receipt{}
+	}
+	for _, g := range groups {
+		hosts, ok := names[g]
+		if !ok {
+			continue
+		}
+		pub := numbered(t, g, Publication{Hosts: hosts, Port: port, Mode: ModeReload})
+		b.Published[g] = receiptOf(pub)
+		d.Publish[g] = pub
+	}
+	c.Phase, c.Step, c.Since = PhaseSettle, StepStarted, t.Now
+	return c
+}
+
+// bgSettleDone 은 표준 이름 게시의 마무리다. 모든 그룹의 Ack 수렴과 완료 확인이 있으면 끝낸다.
+// 만료 뒤에는 표준 이름의 내구 게시만 확인하고 남은 Ack 대기를 생략한다.
+func bgSettleDone(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Cursor {
+	b := c.BlueGreen
+	expired := t.Now.Sub(c.OpenedAt) >= t.Options.SwitchTimeout
+	all := true
+	for _, g := range groups {
+		r, ok := b.Published[g]
+		if !ok {
+			continue
+		}
+		if expired {
+			all = all && durablyPublished(t, g, r)
+		} else {
+			all = all && converged(t, g, r.ContractVersion, replay(t, g, r).Generation)
+		}
+	}
+	if !all {
+		return c
+	}
+	if expired {
+		c.Exit = ExitTimeout
+		c.Step, c.Since, c.EndedAt = StepDone, t.Now, t.Now
+		return c
+	}
+	if !switchCompleted(t, c, d) {
+		return c
+	}
+	for _, g := range groups {
+		if r, ok := b.Published[g]; ok {
+			r.ConvergedGeneration = replay(t, g, r).Generation
+			b.Published[g] = r
+		}
+	}
+	c.Step, c.Since, c.EndedAt = StepDone, t.Now, t.Now
+	return c
+}
+
+// switchCompleted 는 완료 확인이다. 함수가 COMPLETED 를 답했거나, Settle/Started 뒤 시작한 RDS 성공 회차가 완료를 알렸다.
+// 아직이면 RDS 를 당긴다. 하한은 max(Settle/Started 의 Since, 마지막 성공 회차의 StartedAt) 이다.
+func switchCompleted(t Tick, c *Cursor, d *Decision) bool {
+	if st, _, ok := metadataStatus(t.Evidence); ok && st == observation.SwitchCompleted {
+		return true
+	}
+	after := c.Since
+	if r := t.Evidence.RDSSuccess; r != nil {
+		if r.StartedAt.After(after) && r.BlueGreen.Checked &&
+			(!r.BlueGreen.Exists || r.BlueGreen.Status == observation.DeploymentSwitchoverCompleted) {
+			return true
+		}
+		if r.StartedAt.After(after) {
+			after = r.StartedAt
+		}
+	}
+	if d.RefreshRDS.IsZero() || after.Before(d.RefreshRDS) {
+		d.RefreshRDS = after
+	}
+	return false
+}
+
+// bgRefreshTargetIPs 는 target IP 를 게시한 뒤 target current 가 바뀌면 그룹마다 새 Receipt 를 남긴다(5.6).
+// 이미 끝난 PAUSE 를 다시 걸지 않는다. 근거가 없으면 기존 게시를 추측으로 바꾸지 않는다.
+func bgRefreshTargetIPs(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) {
+	if !t.Evidence.TargetCurrentFresh {
+		return
+	}
+	b := c.BlueGreen
+	for _, g := range groups {
+		prev, ok := b.TargetIPPublished[g]
+		if !ok {
+			continue
+		}
+		if latest, _ := latestReceipt(b, g); latest.Generation != prev.Generation && latest.Mode != ModeResume {
+			continue // 이미 표준 이름 쪽 Receipt 가 최신이다
+		}
+		inList := make(map[string]bool, len(prev.Hosts))
+		for _, h := range prev.Hosts {
+			inList[h] = true
+		}
+		hosts, port, ok := targetIPs(t, g, inList)
+		if !ok || (sameHosts(hosts, prev.Hosts) && port == prev.Port) {
+			continue
+		}
+		pub := numbered(t, g, Publication{Hosts: hosts, Port: port, Mode: readerMode(t.Options), ServerTLSMode: TLSRequire})
+		b.TargetIPPublished[g] = receiptOf(pub)
+		if _, held := d.Publish[g]; !held {
+			d.Publish[g] = pub
+		}
+	}
+}
+
+// bgEnsureResume 은 PAUSE 가 실행됐을 가능성이 남아 있으면 RESUME 세대를 다른 writer 게시보다 먼저 남긴다.
+// 실제 key 에 내구 게시된 것을 본 tick 에 의무를 지운다.
+func bgEnsureResume(t Tick, d *Decision, c *Cursor) {
+	b := c.BlueGreen
+	if !b.ResumeObligation || c.Exit == "" {
+		return // 정상 진행은 bgResume 이 RESUME 세대를 낸다. 만료·실패 경로만 여기서 먼저 낸다
+	}
+	r, ok := b.Published[writerGroup]
+	if !ok || r.Mode != ModeResume {
+		cur, ok := latestReceipt(b, writerGroup)
+		if !ok {
+			return
+		}
+		pub := numbered(t, writerGroup, Publication{Hosts: append([]string(nil), cur.Hosts...), Port: cur.Port,
+			Mode: ModeResume, ServerTLSMode: TLSRequire})
+		if b.Published == nil {
+			b.Published = map[PgBouncerGroup]Receipt{}
+		}
+		r = receiptOf(pub)
+		b.Published[writerGroup] = r
+		d.Publish[writerGroup] = pub
+		return
+	}
+	d.Publish[writerGroup] = replay(t, writerGroup, r)
+	if durablyPublished(t, writerGroup, r) {
+		b.ResumeObligation = false
+	}
+}
+
+// ── 7 실패·되돌림
+
+// bgAbort 는 취소·실패·게시 전 만료를 닫는다. target IP 를 게시한 적이 있는지로 갈린다.
+// 게시 전: 현행 host 그대로 사용자 TLS 로 다시 게시하고, 내구화를 본 tick 에 끝낸다. LastDeployment 는 남기지 않는다.
+// 게시 뒤: RESUME 의무가 있으면 그것부터 내구화하고, 그다음 blue 이름으로 게시해 내구화를 본 tick 에 끝낸다.
+func bgAbort(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Cursor {
+	b := c.BlueGreen
+	if len(b.TargetIPPublished) == 0 {
+		done := true
+		for _, g := range groups {
+			cur := t.Evidence.Published[g]
+			if cur == nil || cur.Broken {
+				continue
+			}
+			mode := cur.Mode
+			if mode == "" {
+				mode = ModeReload
+			}
+			pub := numbered(t, g, Publication{Hosts: append([]string(nil), cur.Hosts...), Port: cur.Port, Mode: mode})
+			d.Publish[g] = pub
+			done = done && durablyPublished(t, g, receiptOf(pub))
+		}
+		if done {
+			c.EndedAt = t.Now
+		}
+		return c
+	}
+	if b.ResumeObligation {
+		bgEnsureResume(t, d, c)
+		if b.ResumeObligation {
+			return c // 이 tick 은 resume 세대만 게시한다
+		}
+	}
+	blue := blueHosts(t, groups)
+	if blue == nil {
+		// 되돌릴 이름을 모른다. host 를 비우지 않고 지금 게시를 유지한다.
+		for _, g := range groups {
+			if r, ok := latestReceipt(b, g); ok {
+				d.Publish[g] = replay(t, g, r)
+			}
+		}
+		return c
+	}
+	if b.Published == nil {
+		b.Published = map[PgBouncerGroup]Receipt{}
+	}
+	done := true
+	for _, g := range groups {
+		hosts, ok := blue[g]
+		if !ok {
+			continue
+		}
+		r, have := b.Published[g]
+		if !have || !sameHosts(r.Hosts, hosts) || r.ServerTLSMode != "" || r.Mode != ModeReload {
+			pub := numbered(t, g, Publication{Hosts: hosts, Port: int32(blueSourcePort(t)), Mode: ModeReload})
+			r = receiptOf(pub)
+			b.Published[g] = r
+			d.Publish[g] = pub
+			done = false
+			continue
+		}
+		d.Publish[g] = replay(t, g, r)
+		done = done && durablyPublished(t, g, r)
+	}
+	if done {
+		c.EndedAt = t.Now
+	}
+	return c
+}
+
+func blueSourcePort(t Tick) int {
+	if t.Evidence.Port > 0 {
+		return t.Evidence.Port
+	}
+	if s := t.Cursor.BlueGreen.SourceStart; s != nil {
+		return int(s.Port)
+	}
+	return t.Options.Port
+}
