@@ -7,10 +7,11 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe/pg"
 )
 
-// sameLaneTarget 은 slot 을 이어 써도 되는지다. Every 와 되살린 StartGeneration 은 비교하지 않는다.
+// sameLaneTarget 은 slot 을 이어 써도 되는지다. Mode·Every 와 되살린 StartGeneration 은 비교하지 않는다.
 func sameLaneTarget(l *laneWorker, spec observation.DiscoverySpec, cred observation.Credentials, db, tl string) bool {
 	a, b := l.spec, spec
 	a.Every, b.Every = 0, 0
+	a.Mode, b.Mode = "", ""
 	a.StartGeneration, b.StartGeneration = nil, nil
 	return a == b && l.cred == cred && l.db == db && l.tl == tl
 }
@@ -23,12 +24,13 @@ func (c *Coordinator) syncDiscovery(ctx context.Context) {
 	cur := c.discovery[lane]
 	if cur != nil {
 		switch {
-		case want && cur.spec.Every == p.Source.Every && sameLaneTarget(cur, p.Source, p.Credentials, p.Database, p.SSLMode):
+		case want && cur.spec.Every == p.Source.Every && cur.spec.Mode == p.Source.Mode &&
+			sameLaneTarget(cur, p.Source, p.Credentials, p.Database, p.SSLMode):
 			return
 		case want && sameLaneTarget(cur, p.Source, p.Credentials, p.Database, p.SSLMode):
-			// 주기만 바뀌었다. worker 만 다시 띄우고 slot 은 지킨다.
+			// Mode·Every 만 바뀌었다. worker 만 다시 띄우고 Start 와 부재 누적이 든 slot 은 지킨다.
 			cur.runner.Stop()
-			cur.spec.Every = p.Source.Every
+			cur.spec.Every, cur.spec.Mode = p.Source.Every, p.Source.Mode
 			cur.runner = c.startDiscovery(ctx, cur)
 			return
 		default:

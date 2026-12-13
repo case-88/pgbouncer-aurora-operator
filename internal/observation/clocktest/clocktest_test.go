@@ -92,3 +92,21 @@ func receive(t *testing.T, timer interface{ C() <-chan time.Time }, name string)
 		return time.Time{}, false
 	}
 }
+
+func TestPendingCountsArmedTimers(t *testing.T) {
+	c := New(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	a := c.NewTimer(time.Second)
+	if c.Pending() != 1 {
+		t.Fatalf("pending = %d, want 1", c.Pending())
+	}
+	c.Advance(time.Second)
+	if c.Pending() != 0 {
+		t.Fatal("a fired timer is still pending")
+	}
+	<-a.C()
+	b := c.NewTimer(time.Second)
+	b.Stop()
+	if c.Pending() != 0 {
+		t.Fatal("a stopped timer is still pending")
+	}
+}

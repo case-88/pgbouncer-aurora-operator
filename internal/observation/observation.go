@@ -2,7 +2,11 @@
 
 package observation
 
-import "time"
+import (
+	"maps"
+	"slices"
+	"time"
+)
 
 // CRKey 는 cache 와 중앙 worker 가 CR 을 구분하는 key 다. UID 교체는 runtime 이 해제·재등록으로 다룬다.
 type CRKey struct {
@@ -367,4 +371,17 @@ type RDS struct {
 	LatestAttempt RDSRound
 	// LastSuccess 는 마지막 성공 회차다. 성공한 적이 없으면 nil.
 	LastSuccess *RDSRound
+}
+
+// Clone 은 Generation 의 깊은 사본이다. nil 이면 nil 이다. cache 와 Coordinator 가 함께 쓴다.
+func (g *Generation) Clone() *Generation {
+	if g == nil {
+		return nil
+	}
+	c := *g
+	c.Topology.Readers = slices.Clone(g.Topology.Readers)
+	c.Topology.Endpoints = maps.Clone(g.Topology.Endpoints)
+	c.Topology.Rows = slices.Clone(g.Topology.Rows)
+	c.MemberIPs = maps.Clone(g.MemberIPs)
+	return &c
 }

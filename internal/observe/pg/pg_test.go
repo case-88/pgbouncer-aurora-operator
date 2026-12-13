@@ -364,7 +364,7 @@ func TestDiscoveryPrefersWriterEndpointAndDerivesTopology(t *testing.T) {
 		"cluster": replicaRows(row("pg-0", "writer"), row("pg-1", "writer"), row("pg-2", "reader")),
 	}, nil).Success.Topology
 	t.Logf("two writers: writer=%q writerCount=%d readers=%v", two.Writer, two.WriterCount, two.Readers)
-	if two.Writer != "" || two.WriterCount != 2 || !reflect.DeepEqual(two.Readers, []string{"pg-2"}) {
+	if two.Writer != "" || two.WriterCount != 2 || !reflect.DeepEqual(two.Readers, []string{"pg-2"}) || len(two.Endpoints) != 3 {
 		t.Fatalf("two writers topology = %+v", two)
 	}
 
@@ -434,5 +434,87 @@ func TestCanceledRoundIsNotPut(t *testing.T) {
 	w.round(ctx)
 	if begins, res := sink.snapshot(); len(begins) != 1 || len(res) != 0 {
 		t.Fatalf("canceled round: begins=%d results=%d", len(begins), len(res))
+	}
+}
+
+// blockingConn 은 ctx 가 끝날 때까지 Query 를 붙든다. entered 로 진입을 알린다.
+func blockingConn(entered chan<- struct{}) *fakeConn {
+	return &fakeConn{query: func(ctx context.Context, _ string) (Rows, error) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+}
+
+// 회차 timeout 은 완료된 실패다. Put 한다. 부모 취소만 Put 하지 않는다.
+func TestTimedOutRoundIsPut(t *testing.T) {
+	clock := clocktest.New(t0)
+	conn := blockingConn(nil)
+	d := &fakeDialer{dial: func(context.Context, DialTarget) (Conn, error) { return conn, nil }}
+	deps := testDeps(clock, d)
+	deps.Timeout = 5 * time.Millisecond
+
+	sink := newProbeSink()
+	NewMonitorWorker(Subscription{ExpectedIdentity: "pg-0", Target: DialTarget{Host: "pg-0.x"}, Every: time.Second}, deps, sink).round(context.Background())
+	if _, res := sink.snapshot(); len(res) != 1 || res[0].Reachable || res[0].Err == "" {
+		t.Fatalf("monitor timeout round = %+v", res)
+	}
+
+	ds := &discoverySink{}
+	NewDiscoveryWorker(discoverySpec(observation.ModeNormal), "postgres", "require", observation.Credentials{}, deps, ds).round(context.Background())
+	if len(ds.rounds) != 1 || ds.rounds[0].Attempt.Checked || ds.rounds[0].Attempt.Err == "" {
+		t.Fatalf("discovery timeout round = %+v", ds.rounds)
+	}
+}
+
+// 진행 중인 회차에 Stop 하면 결과를 남기지 않고 연결을 닫은 뒤 돌아온다.
+func TestStopDuringRound(t *testing.T) {
+	entered := make(chan struct{}, 2)
+	clock := clocktest.New(t0)
+	conns := []*fakeConn{blockingConn(entered), blockingConn(entered)}
+	var n int
+	var mu sync.Mutex
+	d := &fakeDialer{dial: func(context.Context, DialTarget) (Conn, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		c := conns[n]
+		n++
+		return c, nil
+	}}
+	deps := testDeps(clock, d)
+	deps.Timeout = time.Hour
+	ds := &discoverySink{}
+	r := Start(context.Background(), NewDiscoveryWorker(discoverySpec(observation.ModeNormal), "postgres", "require", observation.Credentials{}, deps, ds).Run)
+	<-entered
+	<-entered
+	r.Stop()
+	if len(ds.rounds) != 0 || !conns[0].IsClosed() || !conns[1].IsClosed() {
+		t.Fatalf("after Stop: rounds=%d closed=%v,%v", len(ds.rounds), conns[0].IsClosed(), conns[1].IsClosed())
+	}
+}
+
+// 시각은 회차 시작과 결과 확정에서 읽는다. NULL 이 아닌 열도 옮긴다.
+func TestRoundTimesAndValues(t *testing.T) {
+	clock := clocktest.New(t0)
+	conn := &fakeConn{query: func(context.Context, string) (Rows, error) {
+		clock.Advance(21 * time.Millisecond)
+		return &fakeRows{rows: [][]any{{false, "pg-0", "off"}}}, nil
+	}}
+	d := &fakeDialer{dial: func(context.Context, DialTarget) (Conn, error) { return conn, nil }}
+	sink := newProbeSink()
+	NewMonitorWorker(Subscription{ExpectedIdentity: "pg-0", Target: DialTarget{Host: "pg-0.x"}, Every: time.Second}, testDeps(clock, d), sink).round(context.Background())
+	_, res := sink.snapshot()
+	if r := res[0]; !r.StartedAt.Equal(t0) || !r.ObservedAt.Equal(t0.Add(21*time.Millisecond)) || r.Latency != 21*time.Millisecond {
+		t.Fatalf("times = %+v", r)
+	}
+
+	lsn, cpu, at := int64(42), 3.5, t0.Add(-time.Second)
+	rows := replicaRows([]any{"pg-0", "writer", &lsn, &cpu, &at})
+	top := discoveryRound(t, observation.ModeNormal, map[string]*fakeConn{"cluster": rows}, nil).Success.Topology
+	if r := top.Rows[0]; r.DurableLSN != 42 || r.CPU != 3.5 || !r.LastUpdate.Equal(at) {
+		t.Fatalf("row = %+v", r)
 	}
 }

@@ -139,16 +139,10 @@ func (c *Coordinator) teardown() {
 }
 
 func clonePlan(p observation.ObservationPlan) observation.ObservationPlan {
-	if p.Source.StartGeneration != nil {
-		g := *p.Source.StartGeneration
-		p.Source.StartGeneration = &g
-	}
+	p.Source.StartGeneration = p.Source.StartGeneration.Clone()
 	if p.Target != nil {
 		t := *p.Target
-		if t.StartGeneration != nil {
-			g := *t.StartGeneration
-			t.StartGeneration = &g
-		}
+		t.StartGeneration = t.StartGeneration.Clone()
 		p.Target = &t
 	}
 	if p.Metadata != nil {

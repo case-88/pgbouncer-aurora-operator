@@ -58,7 +58,7 @@ type Deps struct {
 	Dialer   Dialer
 	Resolver Resolver
 	Clock    Clock
-	Rand     func() float64 // [0,1) 의 jitter 원천. 테스트가 고정값을 주면 대기가 정해진 값이 된다
+	Rand     func() float64 // [0,1) 의 jitter 원천. 여러 worker 가 동시에 부르므로 동시 호출에 안전해야 한다(운영은 math/rand/v2.Float64)
 	Timeout  time.Duration  // --postgres-timeout. 회차 하나 전체(연결 + query + 같은 회차 DNS)
 	Lifetime time.Duration  // --postgres-connect-interval. 연결 수명이면서 재연결 backoff 상한
 }
@@ -114,13 +114,15 @@ func (l *link) ensure(ctx context.Context, deps Deps) (Conn, error) {
 		return nil, errBackoff
 	}
 	c, err := l.open(ctx, deps)
+	// openedAt·nextTry 는 Dial 이 끝난 시각에서 잰다. Dial 이 timeout 까지 걸리면 그 시간이 backoff 를 먹지 않게 한다.
+	done := deps.Clock.Now()
 	if err != nil {
 		l.fails++
-		l.nextTry = now.Add(backoff(l.fails, deps))
+		l.nextTry = done.Add(backoff(l.fails, deps))
 		return nil, err
 	}
-	l.conn, l.fails, l.openedAt = c, 0, now
-	l.expireAt = now.Add(deps.Lifetime + time.Duration(float64(deps.Lifetime)*deps.Rand()*0.1))
+	l.conn, l.fails, l.openedAt = c, 0, done
+	l.expireAt = done.Add(deps.Lifetime + time.Duration(float64(deps.Lifetime)*deps.Rand()*0.1))
 	return c, nil
 }
 

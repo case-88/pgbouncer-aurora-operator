@@ -92,10 +92,10 @@ func scanProbe(ctx context.Context, c Conn, res *observation.ProbeResult) error 
 		return err
 	}
 	defer rs.Close()
-	var readOnly string
-	found := false
+	var inRecovery, found bool
+	var identity, readOnly string
 	for rs.Next() {
-		if err := rs.Scan(&res.InRecovery, &res.Identity, &readOnly); err != nil {
+		if err := rs.Scan(&inRecovery, &identity, &readOnly); err != nil {
 			return err
 		}
 		found = true
@@ -106,6 +106,7 @@ func scanProbe(ctx context.Context, c Conn, res *observation.ProbeResult) error 
 	if !found {
 		return errNoRow
 	}
-	res.ReadOnly = readOnly == "on"
+	// 행을 끝까지 읽은 뒤에만 옮긴다. 실패한 결과에 반쯤 읽은 응답 값이 남지 않는다.
+	res.InRecovery, res.Identity, res.ReadOnly = inRecovery, identity, readOnly == "on"
 	return nil
 }

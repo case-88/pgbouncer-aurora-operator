@@ -103,15 +103,17 @@ func TestEnsureDiscoveryRestoresStart(t *testing.T) {
 	s := c.EnsureDiscovery(cr, observation.LaneSource, "bgd-1", start)
 	start.Topology.Rows[0].ServerID = "changed"
 	d := s.Value()
-	if d.Start.Source != observation.GenerationCached || d.Start.Topology.Rows[0].ServerID != "pg-0" || d.Current != nil || d.DeploymentIdentifier != "bgd-1" {
+	if d.Start.Source != observation.GenerationCached || d.Start.Topology.Rows[0].ServerID != "pg-0" || d.Current != nil ||
+		d.DeploymentIdentifier != "bgd-1" || d.Start.Number != 41 || !d.Start.ObservedAt.Equal(t0) {
 		t.Fatalf("restored = %+v start=%+v", d, d.Start)
 	}
 	s.Put(success(time.Second, nil, "pg-0"))
 	if n := s.Value().Current.Number; n != 42 {
 		t.Fatalf("first live generation = %d, want 42", n)
 	}
-	if again := c.EnsureDiscovery(cr, observation.LaneSource, "other", nil); again != s {
-		t.Fatal("Ensure must return the existing slot")
+	other := &observation.Generation{Number: 99, ObservedAt: t0.Add(time.Hour)}
+	if again := c.EnsureDiscovery(cr, observation.LaneSource, "other", other); again != s || s.Value().Start.Number != 41 {
+		t.Fatal("Ensure must return the existing slot and keep its Start")
 	}
 }
 
@@ -120,8 +122,9 @@ func TestProbeLevel(t *testing.T) {
 	put := func(at time.Duration, ok bool) {
 		s.Put(observation.ProbeResult{StartedAt: t0.Add(at), ObservedAt: t0.Add(at), Reachable: ok})
 	}
-	put(0, false) // 첫 결과가 실패여도 Since 가 채워진다
-	if l := s.Value().Level; l.Count != 1 || !l.Since.Equal(t0) {
+	first := &ProbeSlot{} // 첫 결과가 실패여도 Since 가 채워진다
+	first.Put(observation.ProbeResult{ObservedAt: t0, Reachable: false})
+	if l := first.Value().Level; l.Count != 1 || !l.Since.Equal(t0) {
 		t.Fatalf("first failure level = %+v", l)
 	}
 	put(1*time.Second, true)
@@ -129,7 +132,7 @@ func TestProbeLevel(t *testing.T) {
 	put(21*time.Second, false)
 	p := s.Value()
 	t.Logf("level: reachable=%v count=%d since=%s edges=%d", p.Level.Reachable, p.Level.Count, p.Level.Since.Format("15:04:05"), len(p.Edges))
-	if p.Level.Reachable || p.Level.Count != 1 || !p.Level.Since.Equal(t0.Add(21*time.Second)) || len(p.Edges) != 4 {
+	if p.Level.Reachable || p.Level.Count != 1 || !p.Level.Since.Equal(t0.Add(21*time.Second)) || len(p.Edges) != 3 {
 		t.Fatalf("level = %+v edges=%d", p.Level, len(p.Edges))
 	}
 	if !p.ObservedAt.Equal(t0.Add(21*time.Second)) || p.Last == nil || p.Last.Reachable {

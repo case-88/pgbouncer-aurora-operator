@@ -190,13 +190,11 @@ func topologyOf(rows []observation.ReplicaRow, spec observation.DiscoverySpec) o
 	}
 	sort.Strings(readers)
 	top.Readers = readers
+	// Endpoints 는 행 전부다. 역할이 확정되지 않은 writer 행도 monitor 로 계속 지켜본다.
 	if spec.EndpointDomain != "" {
 		top.Endpoints = make(map[string]string, len(rows))
-		if top.Writer != "" {
-			top.Endpoints[top.Writer] = top.Writer + "." + spec.EndpointDomain
-		}
-		for _, id := range readers {
-			top.Endpoints[id] = id + "." + spec.EndpointDomain
+		for _, r := range rows {
+			top.Endpoints[r.ServerID] = r.ServerID + "." + spec.EndpointDomain
 		}
 	}
 	return top

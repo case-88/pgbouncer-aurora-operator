@@ -13,7 +13,7 @@ func (s *ProbeSlot) Put(r observation.ProbeResult) {
 	} else {
 		p.Level = observation.Level{Reachable: r.Reachable, Count: 1, Since: r.ObservedAt}
 	}
-	cut := r.ObservedAt.Add(-EdgeWindow)
+	cut := r.ObservedAt.Add(-observation.EdgeWindow)
 	i := 0
 	for i < len(p.Edges) && p.Edges[i].ObservedAt.Before(cut) {
 		i++

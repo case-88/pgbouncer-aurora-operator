@@ -27,7 +27,7 @@ func (s *DiscoverySlot) Put(round pg.DiscoveryRound) {
 	d.Missing = accumulateMissing(d.Missing, d.Current, next)
 	d.Current = next
 	if d.Start == nil && complete(next) {
-		d.Start = cloneGeneration(next)
+		d.Start = next.Clone()
 	}
 	s.v.Store(&d)
 }

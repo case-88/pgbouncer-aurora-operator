@@ -9,9 +9,6 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observation"
 )
 
-// EdgeWindow 는 probe 결과를 Edges 에 남기는 시간 창이다. 개수가 아니라 시간 상한이다.
-const EdgeWindow = 60 * time.Second
-
 // DiscoverySlot 은 lane 하나의 값이다. pg.DiscoverySink 를 만족한다.
 type DiscoverySlot struct {
 	v   atomic.Pointer[observation.Discovery]
@@ -54,22 +51,10 @@ func (s *ProbeSlot) Value() observation.Probe {
 }
 
 func cloneDiscovery(d observation.Discovery) observation.Discovery {
-	d.Start = cloneGeneration(d.Start)
-	d.Current = cloneGeneration(d.Current)
+	d.Start = d.Start.Clone()
+	d.Current = d.Current.Clone()
 	d.Missing = maps.Clone(d.Missing)
 	return d
-}
-
-func cloneGeneration(g *observation.Generation) *observation.Generation {
-	if g == nil {
-		return nil
-	}
-	c := *g
-	c.Topology.Readers = slices.Clone(g.Topology.Readers)
-	c.Topology.Endpoints = maps.Clone(g.Topology.Endpoints)
-	c.Topology.Rows = slices.Clone(g.Topology.Rows)
-	c.MemberIPs = maps.Clone(g.MemberIPs)
-	return &c
 }
 
 func cloneProbe(p observation.Probe) observation.Probe {
