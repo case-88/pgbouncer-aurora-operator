@@ -54,7 +54,7 @@ type Manager struct {
 func New(deps Deps) *Manager {
 	m := &Manager{
 		deps:   deps,
-		exec:   apply.Executor{Client: deps.Client, Clock: deps.Clock},
+		exec:   apply.Executor{Client: deps.Client, Clock: deps.Clock, Recorder: deps.Recorder},
 		actors: make(map[observation.CRKey]*actor),
 		timing: timingOf(deps.Options),
 	}

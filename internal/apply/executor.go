@@ -9,6 +9,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
@@ -24,6 +25,8 @@ type Clock = observation.Clock
 type Executor struct {
 	Client client.Client
 	Clock  Clock
+	// Recorder 가 nil 이면 event 를 남기지 않는다.
+	Recorder record.EventRecorder
 }
 
 // ErrStale 은 status 커밋 시점에 CR 이 판단 때와 다른 객체·버전이라 쓰지 않았다는 뜻이다.
@@ -82,7 +85,7 @@ func (e Executor) CommitStatus(ctx context.Context, cr *v1alpha1.PgBouncerAurora
 //	9 Pod 회수               (23단계)
 func (e Executor) Effects(ctx context.Context, in RenderInput, d control.Decision, cms map[control.PgBouncerGroup]*corev1.ConfigMap, cutover map[control.PgBouncerGroup][]byte) error {
 	if d.Workload {
-		// 1 그룹별 수렴, 2 대표 reader Service. 3~6·8~9번은 23단계에서 채운다.
+		// 1 그룹별 수렴, 2 대표 reader Service
 		if err := e.convergeGroups(ctx, in, d); err != nil {
 			return err
 		}
@@ -90,8 +93,35 @@ func (e Executor) Effects(ctx context.Context, in RenderInput, d control.Decisio
 			return fmt.Errorf("reader service: %w", err)
 		}
 	}
+	// 3 traffic label. workload 권한을 보지 않는다 — 게시가 막힌 tick 에도 트래픽은 판정을 따른다
+	if err := e.patchTraffic(ctx, in, d.Traffic); err != nil {
+		return err
+	}
+	if d.Workload {
+		// 4 사라진 그룹 정리
+		if err := e.deleteGroups(ctx, in); err != nil {
+			return err
+		}
+	}
+	// 5 cutover 새 key
+	if err := e.addCurrentKeys(ctx, in, d, cms, cutover); err != nil {
+		return err
+	}
+	// 6 Agent image patch. cutover 중(그룹 수렴이 돌지 않는 tick)에만
+	if !d.Workload {
+		if err := e.patchAgentImage(ctx, in, d.AgentImage); err != nil {
+			return err
+		}
+	}
 	// 7 Desired 게시
-	return e.publish(ctx, in, d, cms)
+	if err := e.publish(ctx, in, d, cms); err != nil {
+		return err
+	}
+	// 8 cutover 옛 key 정리, 9 Pod 회수
+	if err := e.removeOldKeys(ctx, in, d); err != nil {
+		return err
+	}
+	return e.reclaimPods(ctx, in.CR.Namespace, d.Reclaim)
 }
 
 // publish 는 7번이다. writer 그룹 다음 키 정렬한 reader 그룹 순서로, d.Publish 에 있는 그룹만 쓴다.
@@ -140,7 +170,12 @@ func (e Executor) writeKey(ctx context.Context, cr *v1alpha1.PgBouncerAurora, g 
 	if err != nil {
 		return err
 	}
-	key := contract.Key(d.ContractVersion)
+	return e.writeRaw(ctx, cr, g, contract.Key(d.ContractVersion), b, cm, overwrite)
+}
+
+// writeRaw 는 그룹 ConfigMap 의 key 하나와 그 두 annotation 만 쓴다. 다른 key 의 data·annotation 은 그대로 둔다.
+// overwrite=false 면 key 가 이미 있을 때 아무것도 하지 않는다(cutover 의 새 key 추가).
+func (e Executor) writeRaw(ctx context.Context, cr *v1alpha1.PgBouncerAurora, g control.PgBouncerGroup, key string, b []byte, cm *corev1.ConfigMap, overwrite bool) error {
 	sha := SHA(b)
 	at := e.Clock.Now().UTC().Format(time.RFC3339Nano)
 	if cm == nil {

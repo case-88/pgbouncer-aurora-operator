@@ -46,10 +46,21 @@ func (e Executor) convergeReaderService(ctx context.Context, in RenderInput) err
 	if want := ReaderService(in); want != nil {
 		return e.upsertService(ctx, in.CR, want)
 	}
+	readers := 0
+	for g := range in.Groups {
+		if g.Role == control.RoleReader {
+			readers++
+		}
+	}
 	var cur corev1.Service
 	key := client.ObjectKey{Namespace: in.CR.Namespace, Name: control.GroupName(in.CR.Name, defaultReaderGroup)}
 	if err := e.Client.Get(ctx, key, &cur); err != nil {
 		return client.IgnoreNotFound(err)
+	}
+	if readers > 0 && e.Recorder != nil {
+		// reader 그룹이 있는데 편입이 하나도 없다. Service 가 조용히 사라지면 사용자가 알 방법이 없다.
+		e.Recorder.Eventf(in.CR, corev1.EventTypeWarning, "ReaderServiceRemoved",
+			"no reader group is enrolled in the representative reader Service; deleting %s", key.Name)
 	}
 	if !ownedBy(&cur, in.CR) {
 		return fmt.Errorf("service %s is not owned by %s", key, in.CR.UID)
