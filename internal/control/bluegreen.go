@@ -796,8 +796,10 @@ func bgRefreshTargetIPs(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor)
 	b := c.BlueGreen
 	for _, g := range groups {
 		if g == writerGroup {
-			if r, ok := b.Published[writerGroup]; ok && r.Mode == ModeResume {
-				continue // RESUME 세대가 writer 의 최신이다. 같은 번호의 갱신으로 덮지 않는다(번호가 같으면 Published 가 이긴다)
+			// RESUME 세대가 아직 경계를 넘지 않았으면 갱신으로 덮지 않는다(같은 번호면 Published 가 이긴다).
+			// 넘은 뒤에는 현행 key 번호가 RESUME 번호 이상이라 갱신 Receipt 가 더 큰 번호를 받는다(5.11b:913).
+			if r, ok := b.Published[writerGroup]; ok && r.Mode == ModeResume && !passed(t, c, writerGroup, r) {
+				continue
 			}
 		}
 		prev, ok := b.TargetIPPublished[g]
@@ -883,9 +885,10 @@ func bgAbort(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Cursor {
 			if cur == nil || cur.Broken {
 				continue
 			}
-			mode := cur.Mode
-			if mode == "" {
-				mode = ModeReload
+			// TLS 를 사용자 값으로 되돌리는 새 세대는 reload 다. 현행 mode 는 TLS 가 이미 같을 때만 물려받는다(5.14 sweep).
+			mode := ModeReload
+			if cur.Mode != "" && cur.ServerTLSMode == effectiveTLS("", t.Evidence.SpecServerTLS[g]) {
+				mode = cur.Mode
 			}
 			pub := numbered(t, g, Publication{Hosts: append([]string(nil), cur.Hosts...), Port: cur.Port, Mode: mode})
 			d.Publish[g] = pub

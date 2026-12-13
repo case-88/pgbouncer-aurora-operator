@@ -20,6 +20,19 @@ type bgEnv struct {
 	// handedOver: source 표준 이름이 green IP 로 resolve 되고 그 이름 probe 가 green member 에 닿는다.
 	handedOver bool
 	deployment bool // RDS 가 배포를 확인했다. false 면 "없음" 을 성공적으로 답한다
+	// movedWriterIP 가 있으면 green writer 가 그 IP 로 resolve 된다(전환 중 IP 변경).
+	movedWriterIP string
+	// unsupported: 두 lane 모두 metadata 함수를 지원하지 않는다(Suspect 경로).
+	unsupported bool
+	// rdsRound 가 있으면 RDS 성공 회차를 이것으로 바꾼다.
+	rdsRound *observation.RDSRound
+}
+
+func (e *bgEnv) gip(i int) string {
+	if i == 0 && e.movedWriterIP != "" {
+		return e.movedWriterIP
+	}
+	return greenIP(i)
 }
 
 const greenDomainHost = ".c9x1.rds"
@@ -77,7 +90,7 @@ func (e *bgEnv) snapshot() Snapshot {
 	gips := map[string]observation.MemberIP{}
 	for i, id := range e.green {
 		gtop.Endpoints[id] = host(id)
-		gips[host(id)] = observation.MemberIP{Address: greenIP(i)}
+		gips[host(id)] = observation.MemberIP{Address: e.gip(i)}
 	}
 	s.Discovery[observation.LaneTarget] = observation.Discovery{
 		Lane: observation.LaneTarget, DeploymentIdentifier: "bgd-1",
@@ -93,7 +106,7 @@ func (e *bgEnv) snapshot() Snapshot {
 	}
 	for i, id := range e.green {
 		ro := i > 0 || !e.greenWritable
-		probe(observation.LaneTarget, id, observation.CoordinateIP, greenIP(i), id, id, ro)
+		probe(observation.LaneTarget, id, observation.CoordinateIP, e.gip(i), id, id, ro)
 		probe(observation.LaneTarget, id, observation.CoordinateName, host(id), id, id, ro)
 	}
 	for i, id := range blue {
@@ -112,6 +125,10 @@ func (e *bgEnv) snapshot() Snapshot {
 			Status: e.status, TargetEndpoint: "orders-green.cluster-x", TargetPort: 5432,
 			Support: map[observation.Lane]observation.Support{observation.LaneSource: observation.SupportYes, observation.LaneTarget: observation.SupportYes}}
 	}
+	if e.unsupported {
+		s.Metadata = &observation.Metadata{StartedAt: seen, ObservedAt: seen, Checked: true,
+			Support: map[observation.Lane]observation.Support{observation.LaneSource: observation.SupportNo, observation.LaneTarget: observation.SupportNo}}
+	}
 	bg := observation.BlueGreen{Checked: true}
 	if e.deployment {
 		bg = observation.BlueGreen{Checked: true, Exists: true, DeploymentIdentifier: "bgd-1",
@@ -119,6 +136,9 @@ func (e *bgEnv) snapshot() Snapshot {
 			Status: observation.DeploymentAvailable, TargetInstances: []observation.Instance{{Identifier: e.green[0]}, {Identifier: e.green[1]}}}
 	}
 	s.RDS = &observation.RDS{LastSuccess: &observation.RDSRound{StartedAt: now.Add(-time.Minute), ObservedAt: now.Add(-time.Minute), BlueGreen: bg}}
+	if e.rdsRound != nil {
+		s.RDS = &observation.RDS{LastSuccess: e.rdsRound}
+	}
 	return s
 }
 
@@ -453,5 +473,124 @@ func TestStableWriterSkipsUnknownPort(t *testing.T) {
 	d := Decide(s)
 	if p, ok := d.Publish[writerGroup]; ok {
 		t.Fatalf("writer must not be republished without a port: %+v", p)
+	}
+}
+
+// RESUME 뒤 green writer IP 가 바뀌면 writer 의 target IP 를 갱신한다(5.11b:913).
+func TestBlueGreenWriterIPRefreshAfterResume(t *testing.T) {
+	e := newBG()
+	twoWayToSwitchDone(t, e)
+	e.greenWritable = true
+	e.step(t, true) // Resume/Started
+	if d := e.step(t, true); phaseOf(d) != "Resume/Done" {
+		t.Fatalf("setup: %s", phaseOf(d))
+	}
+	e.movedWriterIP = "10.0.9.9"
+	d := e.step(t, true)
+	if w := d.Publish[writerGroup]; w.Hosts[0] != "10.0.9.9" || w.Mode == ModeResume || w.Mode.Pauses() {
+		t.Fatalf("writer must follow the moved green IP without pausing: %+v", w)
+	}
+}
+
+// 준비 모드의 TLS 변경 세대는 현행 reloadKill 을 물려받지 않는다. TLS 변경은 server 를 다시 맺게 하므로
+// reloadKill 이면 Agent 가 client 를 끊는다.
+func TestBlueGreenPrepareTLSDoesNotInheritKill(t *testing.T) {
+	e := newBG()
+	e.w.published[writerGroup].Mode = ModeReloadKill
+	d := e.step(t, true)
+	if w := d.Publish[writerGroup]; w.ServerTLSMode != TLSRequire || w.Mode != ModeReload {
+		t.Fatalf("prepare TLS publication: %+v", w)
+	}
+	// 같은 내용의 다음 tick 은 새 세대가 아니므로 현행 mode 를 그대로 둔다.
+	d = e.step(t, true)
+	if w := d.Publish[writerGroup]; w.Mode != ModeReload {
+		t.Fatalf("steady prepare tick: %+v", w)
+	}
+}
+
+// Confirm 중 RDS 가 배포 부재를 성공적으로 답하면 Exit=Failed 로 끝나되 target 게시 회수 경로로 가지 않는다(5.11b:906).
+func TestBlueGreenConfirmDeploymentAbsent(t *testing.T) {
+	e := newBG()
+	e.step(t, true)
+	e.status = observation.SwitchInitiated
+	if d := e.step(t, true); phaseOf(d) != "Confirm/Started" {
+		t.Fatalf("setup: %s", phaseOf(d))
+	}
+	e.deployment = false
+	var d Decision
+	for i := 0; i < 3 && (d.Status.Transition == nil || d.Status.Transition.EndedAt.IsZero()); i++ {
+		d = e.step(t, true)
+		for g, p := range d.Publish {
+			if len(p.Hosts) > 0 && (p.Hosts[0] == greenIP(0) || p.Hosts[0] == greenIP(1)) {
+				t.Fatalf("absence before a target publication must not publish target IPs: %s %+v", g, p)
+			}
+		}
+	}
+	c := d.Status.Transition
+	if c.Exit != ExitFailed || c.EndedAt.IsZero() || d.Status.Collect.LastDeployment != "" {
+		t.Fatalf("confirm absence: exit=%q ended=%v last=%q", c.Exit, !c.EndedAt.IsZero(), d.Status.Collect.LastDeployment)
+	}
+}
+
+// Switch/Done 뒤 만료되고 인계 증거가 없으면 Exit=Timeout 만 남기고 끝내지 않으며, target IP 갱신은 계속된다(5.11b:908).
+func TestBlueGreenTimeoutAfterSwitchKeepsRefreshing(t *testing.T) {
+	e := newBG()
+	twoWayToSwitchDone(t, e)
+	e.w.now = e.w.now.Add(3 * time.Minute)
+	e.step(t, true)
+	e.movedWriterIP = "10.0.9.9"
+	var d Decision
+	for i := 0; i < 4; i++ {
+		d = e.step(t, true)
+	}
+	c := d.Status.Transition
+	if c.Exit != ExitTimeout || !c.EndedAt.IsZero() {
+		t.Fatalf("expired switch without handover: exit=%q ended=%v", c.Exit, !c.EndedAt.IsZero())
+	}
+	if r, _ := latestReceipt(c.BlueGreen, writerGroup); r.Hosts[0] != "10.0.9.9" {
+		t.Fatalf("target IP refresh must continue after expiry: %+v", r)
+	}
+}
+
+// Suspect 는 하한 뒤에 시작한 같은 배포의 RDS 회차만 확정 근거로 쓴다(5.11b:914, 487).
+func TestBlueGreenSuspectNeedsFreshSameDeploymentRound(t *testing.T) {
+	e := newBG()
+	e.status, e.unsupported = "", true
+	e.step(t, true)
+	e.blueLocked = true
+	d := e.step(t, true)
+	if phaseOf(d) != "Suspect/Started" {
+		t.Fatalf("setup: %s", phaseOf(d))
+	}
+	since := d.Status.Transition.Since
+	inProgress := func(id string, started time.Time) *observation.RDSRound {
+		return &observation.RDSRound{StartedAt: started, ObservedAt: started, BlueGreen: observation.BlueGreen{
+			Checked: true, Exists: true, DeploymentIdentifier: id, Status: observation.DeploymentSwitchoverInProgress,
+			TargetWriterEndpoint: "orders-green.cluster-x", TargetPort: 5432,
+			TargetInstances: []observation.Instance{{Identifier: e.green[0]}, {Identifier: e.green[1]}}}}
+	}
+	e.rdsRound = inProgress("bgd-1", since.Add(-time.Second)) // 하한보다 앞선 회차
+	if d = e.step(t, true); phaseOf(d) != "Suspect/Started" || d.RefreshRDS.IsZero() {
+		t.Fatalf("an older round must not confirm: %s refresh=%v", phaseOf(d), d.RefreshRDS)
+	}
+	e.rdsRound = inProgress("bgd-other", e.w.now) // 다른 배포
+	if d = e.step(t, true); phaseOf(d) != "Suspect/Started" {
+		t.Fatalf("another deployment must not confirm: %s", phaseOf(d))
+	}
+	e.rdsRound = inProgress("bgd-1", e.w.now)
+	if d = e.step(t, true); phaseOf(d) != "Switch/Started" {
+		t.Fatalf("a fresh round of the same deployment confirms: %s", phaseOf(d))
+	}
+}
+
+// payload 없는 Blue/Green cursor 는 그대로 둔다(panic 하지 않는다).
+func TestBlueGreenCursorWithoutPayload(t *testing.T) {
+	e := newBG()
+	e.step(t, true)
+	now := e.w.now
+	e.w.transition = &Cursor{Transition: TransitionBlueGreen, Phase: PhaseConfirm, Step: StepStarted, Since: now, OpenedAt: now}
+	d := Decide(e.snapshot())
+	if c := d.Status.Transition; c == nil || c.Phase != PhaseConfirm {
+		t.Fatalf("cursor without payload: %+v", c)
 	}
 }

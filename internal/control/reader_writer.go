@@ -257,7 +257,10 @@ func numbered(t Tick, g PgBouncerGroup, pub Publication) Publication {
 func stablePublication(t Tick, g PgBouncerGroup, hosts []string) Publication {
 	ev := t.Evidence
 	pub := Publication{Hosts: hosts, Port: int32(ev.Port), Mode: ModeReload, ServerTLSMode: tlsOverride(t)}
-	if cur := ev.Published[g]; cur != nil && !cur.Broken && sameHosts(cur.Hosts, hosts) && cur.Port == pub.Port && cur.Mode != "" {
+	// 현행 mode 는 내용이 현행과 같아 새 세대가 생기지 않을 때만 물려받는다. TLS 만 바꾼 새 세대가 reloadKill 을
+	// 물려받으면 Agent 가 TLS 변경으로 close_needed 가 된 server 의 client 를 끊는다(5.14 sweep).
+	if cur := ev.Published[g]; cur != nil && !cur.Broken && sameHosts(cur.Hosts, hosts) && cur.Port == pub.Port && cur.Mode != "" &&
+		cur.ServerTLSMode == effectiveTLS(pub.ServerTLSMode, ev.SpecServerTLS[g]) {
 		pub.Mode = cur.Mode
 	}
 	return numbered(t, g, pub)
