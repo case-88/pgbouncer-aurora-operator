@@ -43,6 +43,10 @@ type Manager struct {
 	names  map[string]bool // --watch-names. nil 이면 범위 안 전체
 	timing control.Timing
 
+	// sched 와 startedAt 은 리더 수명 하나의 값이다. Start 가 정한다.
+	sched     *Scheduler
+	startedAt time.Time
+
 	mu        sync.Mutex
 	ctx       context.Context
 	accepting bool
@@ -92,7 +96,11 @@ func (m *Manager) Start(ctx context.Context) error {
 	m.mu.Lock()
 	m.ctx = ctx
 	m.accepting = true
+	m.startedAt = m.deps.Clock.Now()
+	m.sched = NewScheduler(m.deps.Clock, m.deliver)
 	m.mu.Unlock()
+	schedDone := make(chan struct{})
+	go func() { defer close(schedDone); _ = m.sched.Run(ctx) }()
 	var rdsDone chan struct{}
 	if m.deps.RDS != nil {
 		rdsDone = make(chan struct{})
@@ -108,8 +116,16 @@ func (m *Manager) Start(ctx context.Context) error {
 		// 목록을 읽지 못해도 watch 가 CR 마다 Reconcile 을 부르므로 actor 는 그 경로로 생긴다.
 		m.deps.Log.Error(err, "list custom resources at leader start")
 	}
+	// startup edge 는 리더가 시작할 때 이미 있던 CR 중 upgradeWindow 가 빈 것에만 준다. ID 는 리더 시작 시각이라
+	// 같은 리더 수명에서 두 번 생기지 않는다. cron 이 있는 CR 은 Scheduler 가 놓친 edge 를 복원한다.
+	startup := control.ApprovalEvent{ID: SourceStartup + ":" + m.startedAt.UTC().Format(time.RFC3339), Source: SourceStartup, OccurredAt: m.startedAt}
 	for i := range list.Items {
-		m.Notify(observation.CRKey{Namespace: list.Items[i].Namespace, Name: list.Items[i].Name})
+		key := observation.CRKey{Namespace: list.Items[i].Namespace, Name: list.Items[i].Name}
+		if list.Items[i].Spec.Agent.UpgradeWindow == "" {
+			m.deliver(key, startup)
+		} else {
+			m.Notify(key)
+		}
 	}
 
 	<-ctx.Done()
@@ -117,6 +133,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	m.accepting = false
 	m.mu.Unlock()
 	m.wg.Wait()
+	<-schedDone
 	if rdsDone != nil {
 		<-rdsDone // Run 이 돌아온 뒤에는 cache 에 쓰지 않는다
 	}
@@ -149,9 +166,39 @@ func (m *Manager) inScope(key observation.CRKey) bool {
 	return m.names == nil || m.names[key.Name]
 }
 
+// deliver 는 허가 edge 를 actor latch 에 넣고 깨운다. actor 가 없으면 만든다 — 리더 시작 뒤에 생긴 CR 도
+// 자기 창에서 허가를 받아야 한다. 수락이 닫혔거나 관리 대상이 아니면 버린다.
+func (m *Manager) deliver(key observation.CRKey, ev control.ApprovalEvent) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.accepting || !m.inScope(key) {
+		return
+	}
+	a, ok := m.actors[key]
+	if ok {
+		select {
+		case <-a.done:
+			ok = false
+		default:
+		}
+	}
+	if !ok {
+		a = newActor(m, key)
+		a.setLatch(ev)
+		m.spawnActorLocked(key, a)
+		return
+	}
+	a.setLatch(ev)
+	a.notify()
+}
+
 // spawnLocked 는 mu 를 잡은 채 부른다. 옛 actor 의 done 이 닫힌 뒤에만 불린다.
 func (m *Manager) spawnLocked(key observation.CRKey) {
-	a := newActor(m, key)
+	m.spawnActorLocked(key, newActor(m, key))
+}
+
+// spawnActorLocked 는 미리 만든 actor(예: latch 를 먼저 채운 것)를 띄운다. mu 를 잡은 채 부른다.
+func (m *Manager) spawnActorLocked(key observation.CRKey, a *actor) {
 	m.actors[key] = a
 	m.wg.Add(1)
 	go func() {

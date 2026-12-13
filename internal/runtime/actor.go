@@ -21,6 +21,7 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observation"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe/rds"
+	"github.com/go-logr/logr"
 )
 
 // actor 는 CR 하나의 tick goroutine 이다. 아래 값은 run 을 도는 goroutine 하나만 만진다.
@@ -34,7 +35,9 @@ type actor struct {
 	done chan struct{}        // run 이 정리까지 끝내고 닫는다
 
 	latchMu sync.Mutex
-	latch   *control.ApprovalEvent // 24단계의 scheduler 가 채운다
+	latch   *control.ApprovalEvent // 허가 edge. 커밋 성공 + ConsumeAfterStatus 일 때만 비운다. 새 edge 는 덮는다
+
+	schedSpec string // 마지막으로 Warning 을 남긴 잘못된 upgradeWindow. 같은 문자열의 event 를 반복하지 않는다
 
 	firstSeen    map[string]time.Time
 	firstSeenGen int64
@@ -48,6 +51,33 @@ func newActor(m *Manager, key observation.CRKey) *actor {
 		done:      make(chan struct{}),
 		firstSeen: make(map[string]time.Time),
 	}
+}
+
+// setLatch 는 허가 edge 를 넣는다. 남아 있는 edge 가 있으면 새 것으로 덮는다 — 허가는 한 번 열리면 되고,
+// status 에 남을 ID 는 최신이어야 옛 edge 를 다시 만들지 않는다.
+func (a *actor) setLatch(ev control.ApprovalEvent) {
+	a.latchMu.Lock()
+	a.latch = &ev
+	a.latchMu.Unlock()
+}
+
+func (a *actor) latched() *control.ApprovalEvent {
+	a.latchMu.Lock()
+	defer a.latchMu.Unlock()
+	if a.latch == nil {
+		return nil
+	}
+	ev := *a.latch
+	return &ev
+}
+
+// consumeLatch 는 이번 tick 이 판단에 쓴 edge 일 때만 비운다. 그사이 새 edge 가 왔으면 남긴다.
+func (a *actor) consumeLatch(id string) {
+	a.latchMu.Lock()
+	if a.latch != nil && a.latch.ID == id {
+		a.latch = nil
+	}
+	a.latchMu.Unlock()
 }
 
 // notify 는 non-blocking 이다. 이미 깨움이 쌓여 있으면 하나로 합친다.
@@ -95,6 +125,9 @@ func (a *actor) cleanup() {
 	if a.m.deps.RDS != nil {
 		a.m.deps.RDS.Unregister(a.key)
 	}
+	if a.m.sched != nil {
+		a.m.sched.Remove(a.key)
+	}
 	a.m.deps.Cache.DeleteCR(a.key)
 	close(a.done)
 }
@@ -129,7 +162,8 @@ func (a *actor) tick(ctx context.Context) (time.Duration, bool) {
 	cur, col := fromStatus(cr.Status)
 	opts := apply.SpecFacts(in)
 
-	// 3 rds.Register. sched.Set 은 24단계에서 채운다.
+	// 3 cron 등록과 rds.Register. 잘못된 upgradeWindow 는 Warning event·로그로만 알리고 gate 를 닫지 않는다(D-74).
+	a.setSchedule(&cr, log)
 	// 끝나지 않은 Blue/Green 전환이 있으면 spec 이 기능을 꺼도 관측을 이어 간다(D-85).
 	var epoch uint64
 	if m.deps.RDS != nil {
@@ -162,6 +196,7 @@ func (a *actor) tick(ctx context.Context) (time.Duration, bool) {
 		FirstSeen:       maps.Clone(a.firstSeen),
 		Kubernetes:      readKubernetes(ctx, m.deps.Client, &cr, in),
 		RDS:             rdsFor(view.RDS, epoch),
+		Approval:        a.latched(),
 	}
 	if m.deps.ManagerFacts != nil {
 		snap.Manager = m.deps.ManagerFacts(ctx)
@@ -204,7 +239,10 @@ func (a *actor) tick(ctx context.Context) (time.Duration, bool) {
 		a.recordConditionChanges(&cr, cr.Status.Conditions, status.Conditions)
 	}
 
-	// 8 승인 latch 소비는 24단계에서 채운다.
+	// 8 승인 latch 소비. 커밋이 성공했고 control 이 소비를 정한 edge 만 비운다.
+	if d.Approval == control.ApprovalConsumeAfterStatus && snap.Approval != nil {
+		a.consumeLatch(snap.Approval.ID)
+	}
 
 	// 9~14 효과. 실패해도 관측과 예약은 계속한다.
 	if err := m.exec.Effects(ctx, in, d, cms, cutover); err != nil && ctx.Err() == nil {
@@ -241,6 +279,14 @@ func (a *actor) resetLifetime(ctx context.Context, uid types.UID) {
 			a.m.deps.RDS.Unregister(a.key)
 		}
 		a.m.deps.Cache.DeleteCR(a.key)
+		// 이전 수명의 허가 latch 와 cron 등록도 버린다. 새 수명의 status 로 놓친 edge 를 다시 판단한다.
+		a.latchMu.Lock()
+		a.latch = nil
+		a.latchMu.Unlock()
+		if a.m.sched != nil {
+			a.m.sched.Remove(a.key)
+		}
+		a.schedSpec = ""
 	}
 	a.uid = uid
 	a.co = observe.New(a.key, a.m.deps.Cache, a.m.deps.PG)
@@ -357,4 +403,31 @@ func rdsFor(v *observation.RDS, epoch uint64) *observation.RDS {
 		v.LastSuccess = nil
 	}
 	return v
+}
+
+// setSchedule 은 이 CR 의 upgradeWindow 를 Scheduler 에 넣는다. 같은 잘못된 문자열은 한 번만 알린다.
+func (a *actor) setSchedule(cr *v1alpha1.PgBouncerAurora, log logr.Logger) {
+	sched := a.m.sched
+	if sched == nil {
+		return
+	}
+	lastID := ""
+	if ap := cr.Status.Collect; ap != nil && ap.AgentApproval != nil {
+		lastID = ap.AgentApproval.ID
+	}
+	spec := cr.Spec.Agent.UpgradeWindow
+	err := sched.Set(a.key, spec, lastID)
+	if err == nil {
+		a.schedSpec = ""
+		return
+	}
+	if a.schedSpec == spec {
+		return
+	}
+	a.schedSpec = spec
+	log.Error(err, "invalid spec.agent.upgradeWindow; agent upgrades will not be approved by this window", "upgradeWindow", spec)
+	if a.m.deps.Recorder != nil {
+		a.m.deps.Recorder.Eventf(cr, corev1.EventTypeWarning, "InvalidUpgradeWindow",
+			"spec.agent.upgradeWindow %q: %v", spec, err)
+	}
 }

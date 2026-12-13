@@ -86,10 +86,19 @@ func run(opt config.Manager) error {
 	if opt.WatchNamespace != "" {
 		cacheOpts.DefaultNamespaces = map[string]ctrlcache.Config{opt.WatchNamespace: {}}
 	}
+	// 상태 화면은 모든 복제본이 metrics 주소의 /status 로 낸다. Service·Ingress 를 만들지 않는다(§5.15).
+	refresher := &runtime.Refresher{Namespace: opt.WatchNamespace, Interval: opt.StatusRefreshInterval, Clock: observation.RealClock{}}
+	if len(opt.WatchNames) > 0 {
+		refresher.Names = make(map[string]bool, len(opt.WatchNames))
+		for _, n := range opt.WatchNames {
+			refresher.Names[n] = true
+		}
+	}
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
-		Scheme:                        scheme,
-		Cache:                         cacheOpts,
-		Metrics:                       metricsserver.Options{BindAddress: opt.MetricsBindAddress},
+		Scheme: scheme,
+		Cache:  cacheOpts,
+		Metrics: metricsserver.Options{BindAddress: opt.MetricsBindAddress,
+			ExtraHandlers: map[string]http.Handler{"/status": runtime.StatusHandler(refresher)}},
 		HealthProbeBindAddress:        opt.HealthProbeBindAddress,
 		LeaderElection:                opt.LeaderElect,
 		LeaderElectionID:              leaderID,
@@ -101,6 +110,10 @@ func run(opt config.Manager) error {
 		return fmt.Errorf("create controller manager: %w", err)
 	}
 
+	refresher.Reader = mgr.GetClient()
+	if err := mgr.Add(refresher); err != nil {
+		return err
+	}
 	synced := &syncedFlag{ch: make(chan struct{})}
 	if err := mgr.Add(synced); err != nil {
 		return err

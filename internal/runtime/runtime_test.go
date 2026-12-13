@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -284,6 +285,30 @@ func TestManagerTick(t *testing.T) {
 	}
 	t.Logf("published generation=%d hosts=%v conditions=%d", d.DesiredGeneration, d.BackendHosts, len(got.Status.Conditions))
 
+	// 리더 시작 때 cron 창이 이미 지났고 처리한 ID 가 없으므로 Scheduler 가 놓친 edge 하나를 복원하고,
+	// actor 가 그것을 승인 status 로 커밋한 뒤 latch 를 비운다.
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		_ = k8s.Get(ctx, client.ObjectKeyFromObject(cr), &got)
+		if c := got.Status.Collect; c != nil && c.AgentApproval != nil {
+			if c.AgentApproval.ID != "cron:2026-02-28T03:00:00Z" {
+				t.Fatalf("approval id = %s", c.AgentApproval.ID)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("missed cron edge was not committed: %+v", got.Status.Collect)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	m.mu.Lock()
+	a := m.actors[key]
+	m.mu.Unlock()
+	for deadline := time.Now().Add(5 * time.Second); a != nil && a.latched() != nil; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("latch not consumed after commit: %+v", a.latched())
+		}
+	}
+
 	cancel()
 	select {
 	case err := <-done:
@@ -508,5 +533,75 @@ func TestRDSForRegistration(t *testing.T) {
 	}
 	if rdsFor(v(1, 1), 0) != nil || rdsFor(nil, 1) != nil {
 		t.Fatal("no worker or no slot means no RDS")
+	}
+}
+
+func TestRefresherSnapshot(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	nsSeq++
+	ns := fmt.Sprintf("runtime-status-%d", nsSeq)
+	if err := k8s.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
+		t.Fatal(err)
+	}
+	cr := exampleCR(t)
+	cr.Namespace = ns
+	if err := k8s.Create(ctx, cr); err != nil {
+		t.Fatal(err)
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "orders-writer-0",
+		Labels:      map[string]string{apply.LabelCR: cr.Name, apply.LabelRole: "writer"},
+		Annotations: map[string]string{contract.AnnotationState: `{"raw":1}`, contract.AnnotationStats: "s"}},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "x"}}}}
+	if err := k8s.Create(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	clock := clocktest.New(time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC))
+	r := &Refresher{Reader: k8s, Namespace: ns, Interval: time.Second, Clock: clock}
+	rec := httptest.NewRecorder()
+	StatusHandler(r).ServeHTTP(rec, httptest.NewRequest("GET", "/status", nil))
+	if r.Snapshot() != nil || rec.Code != 503 {
+		t.Fatalf("before the first refresh: snapshot=%v code=%d", r.Snapshot(), rec.Code)
+	}
+	go func() { _ = r.Start(ctx) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for r.Snapshot() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("no snapshot")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	first := r.Snapshot()
+	if len(first.Items) != 1 || len(first.Items[0].Pods) != 1 || first.Items[0].Pods[0].State != `{"raw":1}` || first.Items[0].Pods[0].Role != "writer" {
+		t.Fatalf("snapshot = %+v", first)
+	}
+	rec = httptest.NewRecorder()
+	StatusHandler(r).ServeHTTP(rec, httptest.NewRequest("GET", "/status", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"TakenAt"`) {
+		t.Fatalf("status handler = %d %s", rec.Code, rec.Body.String())
+	}
+	// 다음 주기의 새 snapshot 이 이전에 읽은 값을 바꾸지 않는다.
+	pod.Annotations[contract.AnnotationStats] = "changed"
+	if err := k8s.Update(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	waitPendingTimer(t, clock)
+	clock.Advance(time.Second)
+	for deadline := time.Now().Add(5 * time.Second); r.Snapshot() == first; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("snapshot not replaced")
+		}
+	}
+	if first.Items[0].Pods[0].Stats != "s" {
+		t.Fatal("a replaced snapshot mutated an earlier read")
+	}
+}
+
+func waitPendingTimer(t *testing.T, c *clocktest.FakeClock) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); c.Pending() == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no timer armed")
+		}
 	}
 }
