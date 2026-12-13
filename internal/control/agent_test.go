@@ -382,3 +382,211 @@ func TestRebindBlueGreenLatestReceipt(t *testing.T) {
 		t.Fatalf("latest after rebind = %+v", r)
 	}
 }
+
+// oldContractSnapshot 은 모든 Pod 가 옛 Contract 를 Ack 하고 옛 key 만 남은 세상이다(clean cutover 의 출발점).
+func oldContractSnapshot() Snapshot {
+	s := agentSnapshot(UpgradeRollout)
+	for g, gf := range s.Kubernetes.Groups {
+		gf.Pods[0].AckState = AckVersion
+		gf.ConfigMap = &ConfigMapFacts{Retained: map[int32]RetainedKeyFacts{0: {PublishedAt: t0}}}
+		s.Kubernetes.Groups[g] = gf
+	}
+	return s
+}
+
+// cutover 가 끝나는 tick(rollout 이 지워진다)에 Deployment 가 없는 spec 그룹이 있어도 멈추지 않고, 그 tick 에는
+// image 를 내지 않는다 — 첫 생성은 cutover 가 끝난 뒤 평상시 경로가 한다(§5.11 5단계).
+func TestCutoverDoneTickWithGroupWithoutDeployment(t *testing.T) {
+	s := agentSnapshot(UpgradeRollout)
+	desired := map[PgBouncerGroup]Publication{}
+	for g, gf := range s.Kubernetes.Groups {
+		setImage(&gf, "agent:1.5.0")
+		gf.CutoverMatchesCurrent = true
+		s.Kubernetes.Groups[g] = gf
+		p := gf.ConfigMap.Current
+		desired[g] = Publication{ContractVersion: 1, Generation: p.Generation, Hosts: p.Hosts, Port: p.Port, Mode: p.Mode}
+	}
+	s.Options.ReaderGroups = append(s.Options.ReaderGroups, ReaderGroupOptions{Name: "analytics"})
+	s.Kubernetes.Groups[analyticsGroup] = GroupFacts{SpecSettingsDigest: "d"}
+	s.Collect.AgentApproval = &AgentApproval{ID: "start", Outcome: ApprovalApproved}
+	s.Collect.AgentRollout = &AgentRollout{ApprovalID: "start", Policy: UpgradeRollout, Image: "agent:1.5.0",
+		TargetContract: 1, CutoverDesired: desired}
+	d := Decide(s)
+	if d.Status.Collect.AgentRollout != nil || d.Gate.State != GateAgentCutoverOnly || len(d.AgentImage) != 0 {
+		t.Fatalf("rollout=%+v gate=%s images=%v", d.Status.Collect.AgentRollout, d.Gate.State, d.AgentImage)
+	}
+}
+
+// 한 번도 게시하지 못한 추가 reader 그룹(현행·옛 key 없음, 후보 없음)은 cutover 목표에서 빼고 시작한다. 그 그룹 때문에
+// CR 전체의 cutover 가 얼지 않고, 나머지 그룹이 끝나면 cutover 도 끝난다(D-90).
+func TestCutoverSkipsNeverPublishedReaderGroup(t *testing.T) {
+	s := oldContractSnapshot()
+	// zone 그룹: Deployment 는 있지만 그 AZ 의 reader 를 아직 모른다(RDS 없음). Pod 는 첫 게시를 기다린다.
+	s.Options.ReaderGroups = append(s.Options.ReaderGroups, ReaderGroupOptions{Name: "az", Zone: "ap-northeast-2c"})
+	az := GroupFacts{SpecSettingsDigest: "d", Pods: []PodFacts{{Name: "az-a", AckState: AckAbsent}}}
+	setImage(&az, "agent:1.4.0")
+	s.Kubernetes.Groups[azGroup] = az
+	s.Approval = edge("start")
+	d := Decide(s)
+	s = next(s, d)
+	d = Decide(s)
+	r := d.Status.Collect.AgentRollout
+	if r == nil || len(r.CutoverDesired) != 2 {
+		t.Fatalf("cutover must start without the never-published group: %+v reasons=%v", r, d.Gate.Reasons)
+	}
+	if _, ok := r.CutoverDesired[azGroup]; ok {
+		t.Fatal("a never-published group must not be fixed into the cutover")
+	}
+	s = next(s, d)
+	for g, pub := range r.CutoverDesired {
+		gf := s.Kubernetes.Groups[g]
+		setImage(&gf, "agent:1.5.0")
+		gf.ConfigMap = &ConfigMapFacts{Current: &PublishedFacts{Generation: pub.Generation, Hosts: pub.Hosts, Port: pub.Port,
+			Mode: pub.Mode, SettingsDigest: "d", PublishedAt: t0}}
+		gf.CutoverMatchesCurrent = true
+		gf.Pods[0].AckState, gf.Pods[0].AckGeneration = AckOK, pub.Generation
+		s.Kubernetes.Groups[g] = gf
+	}
+	d = Decide(s)
+	// 고정한 그룹이 모두 끝나면 목표에서 뺀 그룹의 Deployment 도 목표 image 로 맞춘다. 그 Pod 의 Ready·Ack 는 기다리지 않는다.
+	if d.Status.Collect.AgentRollout == nil || d.Gate.State != GateAgentCutoverOnly || len(d.AgentImage) != 1 || d.AgentImage[azGroup] != "agent:1.5.0" {
+		t.Fatalf("never-published group image: rollout=%+v gate=%s images=%v reasons=%v",
+			d.Status.Collect.AgentRollout, d.Gate.State, d.AgentImage, d.Gate.Reasons)
+	}
+	s = next(s, d)
+	dep := *az.Deployment
+	dep.AgentImage, dep.AgentInitImage = "agent:1.5.0", "agent:1.5.0"
+	az.Deployment = &dep
+	s.Kubernetes.Groups[azGroup] = az
+	d = Decide(s)
+	if d.Status.Collect.AgentRollout != nil || d.Gate.State != GateAgentCutoverOnly || len(d.AgentImage) != 0 {
+		t.Fatalf("cutover must finish: rollout=%+v gate=%s reasons=%v", d.Status.Collect.AgentRollout, d.Gate.State, d.Gate.Reasons)
+	}
+}
+
+// Contract 가 같은 일반 교체에서 첫 게시 전 그룹(Deployment 는 있고 현행 key 가 없다)은 template 의 두 image 가 목표면
+// 끝난 것으로 본다. 그 Pod 는 읽을 key 가 없어 Ready·Ack 가 없으므로, 수렴을 기다리면 교체가 끝나지 않고 smart 는
+// writer 그룹까지 가지 못한다.
+func TestReplacementCompletesForGroupAwaitingFirstKey(t *testing.T) {
+	s := agentSnapshot(UpgradeSmart)
+	for g, gf := range s.Kubernetes.Groups {
+		setImage(&gf, "agent:1.5.0")
+		s.Kubernetes.Groups[g] = gf
+	}
+	s.Options.ReaderGroups = append(s.Options.ReaderGroups, ReaderGroupOptions{Name: "az", Zone: "ap-northeast-2c"})
+	az := GroupFacts{SpecSettingsDigest: "d", Pods: []PodFacts{{Name: "az-a", AckState: AckAbsent}}}
+	setImage(&az, "agent:1.4.0")
+	s.Kubernetes.Groups[azGroup] = az
+	s.Collect.AgentApproval = &AgentApproval{ID: "cron-1", Outcome: ApprovalApproved}
+	s.Collect.AgentRollout = &AgentRollout{ApprovalID: "cron-1", Policy: UpgradeSmart, Image: "agent:1.5.0", TargetContract: 1}
+	d := Decide(s)
+	if len(d.AgentImage) != 1 || d.AgentImage[azGroup] != "agent:1.5.0" || d.Status.Collect.AgentRollout == nil {
+		t.Fatalf("images=%v rollout=%+v", d.AgentImage, d.Status.Collect.AgentRollout)
+	}
+	s = next(s, d)
+	dep := *az.Deployment
+	dep.AgentImage, dep.AgentInitImage = "agent:1.5.0", "agent:1.5.0"
+	az.Deployment = &dep
+	s.Kubernetes.Groups[azGroup] = az
+	d = Decide(s)
+	if d.Status.Collect.AgentRollout != nil || len(d.AgentImage) != 0 || d.HoldGroupCreate {
+		t.Fatalf("rollout=%+v images=%v hold=%v", d.Status.Collect.AgentRollout, d.AgentImage, d.HoldGroupCreate)
+	}
+}
+
+// 목표를 고정한 tick 에는 그룹 단계를 시작하지 않는다. runtime 의 CutoverMatchesCurrent 는 직전 status 의 고정 내용과
+// 견준 값이라, 이 tick 에 단계를 돌리면 현행 key 가 있는 그룹이 거짓 충돌로 보인다(§5.11c 6.3).
+func TestCutoverFixTickStartsNoStep(t *testing.T) {
+	s := agentSnapshot(UpgradeRollout)
+	for g, gf := range s.Kubernetes.Groups {
+		gf.Pods[0].AckState = AckBroken
+		s.Kubernetes.Groups[g] = gf
+	}
+	s.Approval = edge("start")
+	d := Decide(s)
+	d = Decide(next(s, d))
+	if r := d.Status.Collect.AgentRollout; r == nil || len(r.CutoverDesired) == 0 {
+		t.Fatalf("fixture: cutover desired must be fixed: %+v", r)
+	}
+	if len(d.Cutover) != 0 || len(d.AgentImage) != 0 || hasReason(d, "differs from the approved cutover desired") {
+		t.Fatalf("fix tick: cutover=%v images=%v reasons=%v", d.Cutover, d.AgentImage, d.Gate.Reasons)
+	}
+}
+
+// Kubernetes 사실을 모르는 tick 에는 허가 edge 를 판정·소비하지 않는다 — 그 tick 의 불일치 없음은 모름이다(4.2).
+func TestApprovalRetainedWithoutKubernetes(t *testing.T) {
+	s := agentSnapshot(UpgradeRollout)
+	s.Kubernetes = nil
+	s.Approval = edge("cron-1")
+	d := Decide(s)
+	if d.Approval != ApprovalRetain || d.Status.Collect.AgentApproval != nil || d.Status.Collect.AgentRollout != nil {
+		t.Fatalf("action=%q approval=%+v rollout=%+v", d.Approval, d.Status.Collect.AgentApproval, d.Status.Collect.AgentRollout)
+	}
+}
+
+// 일반 교체 중 pin 이나 Manager Contract 가 승인 때와 달라지면 일시정지하지 않고, 같은 승인 ID 로 지금 spec 을 다시
+// 승인한다. 목표 image 는 다음 tick 에 새로 준비한다(D-83 갱신).
+func TestReplacementRestartsWhenApprovalBasisChanges(t *testing.T) {
+	s := agentSnapshot(UpgradeRollout)
+	s.Options.AgentImage = "agent:1.6.0"
+	s.Collect.AgentApproval = &AgentApproval{ID: "cron-1", Outcome: ApprovalApproved}
+	s.Collect.AgentRollout = &AgentRollout{ApprovalID: "cron-1", Policy: UpgradeRollout, Image: "agent:1.5.0", TargetContract: 1}
+	d := Decide(s)
+	r := d.Status.Collect.AgentRollout
+	if r == nil || r.ApprovalID != "cron-1" || r.SpecImageAtApproval != "agent:1.6.0" || r.Image != "" || len(d.AgentImage) != 0 {
+		t.Fatalf("restart tick: rollout=%+v images=%v", r, d.AgentImage)
+	}
+	d = Decide(next(s, d))
+	if r := d.Status.Collect.AgentRollout; r == nil || r.Image != "agent:1.6.0" || len(d.AgentImage) == 0 {
+		t.Fatalf("next tick: rollout=%+v images=%v", r, d.AgentImage)
+	}
+	for g, img := range d.AgentImage {
+		if img != "agent:1.6.0" {
+			t.Fatalf("%s image = %s", g, img)
+		}
+	}
+
+	s = agentSnapshot(UpgradeRollout)
+	s.Collect.AgentApproval = &AgentApproval{ID: "cron-1", Outcome: ApprovalApproved}
+	s.Collect.AgentRollout = &AgentRollout{ApprovalID: "cron-1", Policy: UpgradeRollout, Image: "agent:1.5.0", TargetContract: 2}
+	if r := Decide(s).Status.Collect.AgentRollout; r == nil || r.Image != "" || r.TargetContract != 0 {
+		t.Fatalf("contract change must restart the rollout: %+v", r)
+	}
+}
+
+// cutover 중에는 pin 이 바뀌어도 취소하지 않고 승인 목표로 끝까지 간다.
+func TestCutoverContinuesWhenPinChanges(t *testing.T) {
+	s := oldContractSnapshot()
+	desired := map[PgBouncerGroup]Publication{}
+	for g := range s.Kubernetes.Groups {
+		desired[g] = Publication{ContractVersion: 1, Generation: 1, Hosts: []string{host("orders-1")}, Port: 5432, Mode: ModeReload}
+	}
+	s.Options.AgentImage = "agent:1.6.0"
+	s.Collect.AgentApproval = &AgentApproval{ID: "start", Outcome: ApprovalApproved}
+	s.Collect.AgentRollout = &AgentRollout{ApprovalID: "start", Policy: UpgradeRollout, Image: "agent:1.5.0",
+		TargetContract: 1, CutoverDesired: desired}
+	d := Decide(s)
+	if a, ok := d.Cutover[defaultReaderGroup]; !ok || !a.AddCurrentKey {
+		t.Fatalf("cutover must go on: cutover=%v reasons=%v", d.Cutover, d.Gate.Reasons)
+	}
+	if r := d.Status.Collect.AgentRollout; r == nil || r.Image != "agent:1.5.0" {
+		t.Fatalf("the approved target must stay: %+v", r)
+	}
+}
+
+// 종료 중(Terminating)인 옛 image Pod 는 교체 완료를 붙들지 않는다(§5.11c 5.2).
+func TestReplacementIgnoresTerminatingOldPod(t *testing.T) {
+	s := agentSnapshot(UpgradeRollout)
+	for g, gf := range s.Kubernetes.Groups {
+		setImage(&gf, "agent:1.5.0")
+		gf.Pods = append(gf.Pods, PodFacts{Name: g.String() + "-old", Deleting: true, AgentImage: "agent:1.4.0",
+			AckState: AckOK, AckGeneration: gf.Pods[0].AckGeneration})
+		s.Kubernetes.Groups[g] = gf
+	}
+	s.Collect.AgentApproval = &AgentApproval{ID: "cron-1", Outcome: ApprovalApproved}
+	s.Collect.AgentRollout = &AgentRollout{ApprovalID: "cron-1", Policy: UpgradeRollout, Image: "agent:1.5.0", TargetContract: 1}
+	d := Decide(s)
+	if r := d.Status.Collect.AgentRollout; r != nil || len(d.AgentImage) != 0 {
+		t.Fatalf("rollout=%+v images=%v", r, d.AgentImage)
+	}
+}

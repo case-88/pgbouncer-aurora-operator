@@ -130,7 +130,7 @@ const (
 	ModePauseReloadResume Mode = "pauseReloadResume"
 	// ModePauseReloadKillResume: 위와 같고 sweep 이 붙는다.
 	ModePauseReloadKillResume Mode = "pauseReloadKillResume"
-	// ModeResume: 파일을 바꾸지 않고 RESUME. pause 계열 세대를 닫는다.
+	// ModeResume: 디스크가 이 세대 렌더와 다르면 파일 교체 → RELOAD 뒤 RESUME, 같으면 RESUME 만. pause 계열 세대를 닫는다.
 	ModeResume Mode = "resume"
 )
 
@@ -477,7 +477,8 @@ type ApprovalEvent struct {
 }
 
 // KubernetesFacts 는 그룹별 실제 자원이다. 목록 조회가 실패한 tick 에는 Snapshot.Kubernetes 자체가 nil 이다.
-// 빈 map 으로 만들어 "자원이 없다" 로 읽지 않는다. 관측 대상은 spec 이 정한 그룹 전부다(D-91·D-97).
+// 빈 map 으로 만들어 "자원이 없다" 로 읽지 않는다. 관측 대상은 spec 이 정한 그룹 전부다(D-91·D-97). runtime 은
+// label·owner 로 찾은 spec 밖 그룹(apply 가 지울 정리 대상)의 자원도 담을 수 있지만, control 은 spec 그룹만 읽는다.
 type KubernetesFacts struct {
 	Groups map[PgBouncerGroup]GroupFacts
 }
@@ -489,7 +490,7 @@ type GroupFacts struct {
 	// Deployment 는 역할 Deployment 다. 없으면 nil(첫 생성 전).
 	Deployment *DeploymentFacts
 	// Pods 는 이 그룹의 Pod 전부다. 삭제 중인 Pod 도 뺀 목록이 아니라 그대로 들어온다.
-	// serving Pod 집합과 "옛 Contract Pod 가 사라졌는가" 는 서로 다른 질문이라 control 이 각각 걸러 낸다(아래 설명).
+	// control 이 삭제 중인 Pod 를 걸러 serving 집합을 만든다(PodFacts.Deleting).
 	Pods []PodFacts
 	// SpecSettingsDigest 는 이번 tick 의 렌더 입력으로 만든 Desired 에서 host·port 를 뺀 부분의 요약이다.
 	// PublishedFacts.SettingsDigest 와 비교해 "내용이 바뀌었나" 를 판정한다. 현행 key 가 없으면 빈 값이다.
@@ -577,8 +578,8 @@ type PodFacts struct {
 	UID       string
 	CreatedAt time.Time
 	Ready     bool
-	// Deleting 은 deletionTimestamp 가 있는지다. 삭제 중인 Pod 는 serving 집합에서 빼지만,
-	// "옛 Contract Pod 가 없다" 를 판정할 때는 남아 있는 것으로 센다.
+	// Deleting 은 deletionTimestamp 가 있는지다. 삭제 중인 Pod 는 serving 집합에서 빼고, Agent 교체의
+	// "옛 image Pod 가 없다" 판정에도 세지 않는다 — 종료 중인 Pod 는 다시 부팅하지 않는다(§5.11c 5.2).
 	Deleting bool
 	// Revision 은 이 Pod 의 pod-template-hash 다.
 	Revision string
@@ -615,6 +616,9 @@ type Cursor struct {
 	Step       Step
 	// Since 는 현재 (phase, step) 이 시작된 시각, OpenedAt 은 전환이 열린 시각이다.
 	// writerChangeTimeout 은 Since 부터, switchTimeout 은 OpenedAt 부터 잰다.
+	// 예외 하나: Blue/Green 의 Switch/Done 은 Since 를 바꾸지 않는다 — switchResumeTimeout 을 PAUSE 를 게시한
+	// Switch/Started 부터 재기 위해서다(§5.11b 6).
+	// cursor 의 네 시각(Since·OpenedAt·EndedAt·WriterChangePayload.RefreshAfter)은 status 저장 정밀도(초)로 올림한 값이다.
 	Since    time.Time
 	OpenedAt time.Time
 	// EndedAt 이 zero 면 진행 중이다.
@@ -663,7 +667,8 @@ type BlueGreenPayload struct {
 	// TargetIPPublished 는 1차 전환(target IP)의 그룹별 Receipt, Published 는 2차 전환(표준 이름)의 Receipt 다.
 	TargetIPPublished map[PgBouncerGroup]Receipt
 	Published         map[PgBouncerGroup]Receipt
-	// Basis 는 Confirm·Suspect 를 연 근거의 표시 문자열이다. 판단에 쓰지 않는다.
+	// Basis 는 Confirm·Suspect 를 연 근거의 문자열이다. 표시에 쓰고, 판단에도 하나 쓴다 — 함수 없이(Suspect) 연
+	// 전환만 게시 뒤 실패를 RDS·monitor 근거로 따로 본다(§5.11b 7.1). 그 두 값은 bluegreen.go 의 상수다.
 	Basis string
 	// ResumeObligation 은 PAUSE 가 실행됐을 가능성이 있어 종료 경로에서도 RESUME 을 먼저 게시해야 하는지다.
 	ResumeObligation bool
@@ -769,6 +774,10 @@ type Publication struct {
 	Mode            Mode
 	ServerTLSMode   string
 	SkipReloadAfter int64
+	// ReuseCurrent 는 apply 가 이번 spec 으로 렌더하지 않고 현행 key 의 내용에 Generation 과 Mode 만 바꿔 쓰라는 뜻이다.
+	// gate 가 spec 거부로 닫힌 tick 의 Blue/Green RESUME 세대에만 참이다(§5.11 5단계) — 거부된 설정을 내보내지 않는다.
+	// 현행 key 가 없거나 해석할 수 없으면 apply 는 쓰지 않는다. Hosts·Port·ServerTLSMode 는 Receipt 기록용이다.
+	ReuseCurrent bool
 }
 
 // Gate 는 이번 tick 의 외부 효과 범위와 그 이유다. 이유는 report 에 남는다.

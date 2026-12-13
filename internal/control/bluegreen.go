@@ -8,15 +8,6 @@ import (
 
 // ── 4.1 배포가 있는가
 
-// deploymentSeen 은 RDS 가 확정한 현재 배포다. 조회 실패는 부재가 아니므로 nil 을 돌려준다.
-func deploymentSeen(ev Evidence) *observation.BlueGreen {
-	if r := ev.RDSSuccess; r != nil && r.BlueGreen.Checked && r.BlueGreen.Exists {
-		bg := r.BlueGreen
-		return &bg
-	}
-	return nil
-}
-
 // deploymentAbsent 는 RDS 가 "배포 없음" 을 성공적으로 답했는지다(Checked=true, Exists=false).
 func deploymentAbsent(ev Evidence) bool {
 	r := ev.RDSSuccess
@@ -119,6 +110,12 @@ func bgPrepareTLS(bundle *BlueGreenCollect) string {
 
 // ── 4.3 입구
 
+// Suspect 입구의 Basis 다. 게시 뒤 실패 판정이 "함수 없이 연 전환" 인지를 이 값으로 가른다(7.1).
+const (
+	basisBlueLocked = "monitor:blue-writer-read-only"
+	basisGreenOpen  = "monitor:green-writer-writable"
+)
+
 var switchOrder = map[observation.SwitchStatus]int{
 	observation.SwitchAvailable:        0,
 	observation.SwitchInitiated:        1,
@@ -202,9 +199,9 @@ func bgOpen(t Tick, bundle *BlueGreenCollect) *Cursor {
 	case metadataUsable(ev) || !metadataUnsupported(ev):
 		return nil // 함수가 있거나 지원 여부를 아직 모른다. Suspect 로 내려가지 않는다
 	case blueWriterLocked(ev):
-		phase, basis = PhaseSuspect, "monitor:blue-writer-read-only"
+		phase, basis = PhaseSuspect, basisBlueLocked
 	case targetWriterWritable(ev):
-		phase, basis = PhaseSuspect, "monitor:green-writer-writable"
+		phase, basis = PhaseSuspect, basisGreenOpen
 	default:
 		return nil
 	}
@@ -220,7 +217,7 @@ func bgOpen(t Tick, bundle *BlueGreenCollect) *Cursor {
 	if ok && from == observation.LaneTarget {
 		b.LastTargetStatus = st
 	}
-	return &Cursor{Transition: TransitionBlueGreen, Phase: phase, Step: StepStarted, Since: t.Now, OpenedAt: t.Now, BlueGreen: b}
+	return &Cursor{Transition: TransitionBlueGreen, Phase: phase, Step: StepStarted, Since: stamp(t.Now), OpenedAt: stamp(t.Now), BlueGreen: b}
 }
 
 // ── 5.2 적용 방법
@@ -313,6 +310,7 @@ func targetMembers(t Tick, g PgBouncerGroup, inList map[string]bool) ([]string, 
 }
 
 // targetIPs 는 target current generation 에서 그룹 하나가 게시할 IP 와 port 다. 같은 회차의 resolve 결과만 쓴다.
+// member 둘이 같은 IP 로 resolve 되면 그 IP 는 한 번만 싣는다.
 func targetIPs(t Tick, g PgBouncerGroup, inList map[string]bool) (hosts []string, port int32, ok bool) {
 	ids, ok := targetMembers(t, g, inList)
 	if !ok {
@@ -328,6 +326,7 @@ func targetIPs(t Tick, g PgBouncerGroup, inList map[string]bool) (hosts []string
 		return nil, 0, false
 	}
 	sort.Strings(hosts)
+	hosts = dedupSorted(hosts)
 	port = int32(cur.Topology.Port)
 	if port == 0 && t.Cursor != nil && t.Cursor.BlueGreen != nil {
 		port = t.Cursor.BlueGreen.TargetPort
@@ -507,12 +506,10 @@ func bgGroups(t Tick, groups []PgBouncerGroup) []PgBouncerGroup {
 }
 
 // bgScenario 는 활성 Blue/Green cursor 를 한 단계만 전진시킨다.
+// payload 가 없는 cursor 는 topology 가 먼저 닫으므로 여기 오지 않는다.
 func bgScenario(t Tick, groups []PgBouncerGroup, d *Decision) *Cursor {
 	c := copyCursor(t.Cursor)
 	b := c.BlueGreen
-	if b == nil {
-		return c // payload 없는 cursor 는 판단할 재료가 없다. 그대로 둔다
-	}
 	ev, o := t.Evidence, t.Options
 	// 이 전환이 다루는 그룹은 현행 key 가 있거나 이미 Receipt 를 남긴 그룹뿐이다. 전환 중에 spec 에 더한 그룹은
 	// ConfigMap·Pod 가 없어 Ack 를 줄 수 없으므로 끼우지 않는다. 그 그룹은 전환이 끝난 뒤 평상시 경로가 만든다(5.11b:749).
@@ -570,7 +567,7 @@ func bgScenario(t Tick, groups []PgBouncerGroup, d *Decision) *Cursor {
 		}
 		return c
 	}
-	if failed {
+	if failed || suspectFailed(t, c, d) {
 		c.Exit = ExitFailed
 		return bgAbort(t, groups, d, c)
 	}
@@ -596,7 +593,14 @@ func bgScenario(t Tick, groups []PgBouncerGroup, d *Decision) *Cursor {
 			if c.Exit == "" {
 				setConverged(b, writerGroup, r, replay(t, writerGroup, r).Generation)
 			}
-			c.Step, c.Since = StepDone, t.Now
+			// Since 는 그대로 둔다. switchResumeTimeout 은 Ack 수렴이 아니라 PAUSE 를 게시한 Switch/Started 부터 잰다(6) —
+			// 그래야 PAUSE 를 붙드는 상한이 switchResumeTimeout 이 되고, Agent 자가 RESUME(selfResumeAfter)보다 먼저 푼다.
+			c.Step = StepDone
+			return c
+		}
+		// writer Ack 가 늦어도 PAUSE 를 붙드는 상한은 switchResumeTimeout 이다. 두방은 수렴을 기다리지 않고 RESUME 을 낸다(6).
+		if !b.OneShot && t.Now.Sub(c.Since) >= o.SwitchResumeTimeout {
+			return bgResume(t, d, c)
 		}
 		return c
 	case c.Phase == PhaseSwitch && c.Step == StepDone:
@@ -626,7 +630,7 @@ func bgScenario(t Tick, groups []PgBouncerGroup, d *Decision) *Cursor {
 				setConverged(b, g, r, replay(t, g, r).Generation)
 			}
 		}
-		c.Step, c.Since = StepDone, t.Now
+		c.Step, c.Since = StepDone, stamp(t.Now)
 		return c
 	case c.Phase == PhaseResume && c.Step == StepDone:
 		return bgTrySettle(t, groups, d, c)
@@ -634,6 +638,47 @@ func bgScenario(t Tick, groups []PgBouncerGroup, d *Decision) *Cursor {
 		return bgSettleDone(t, groups, d, c)
 	}
 	return c
+}
+
+// suspectFailed 는 함수 없이(Suspect) 연 전환이 target IP 를 게시한 뒤 실패했다는 근거다(7.1). 함수 결과가 없으므로
+// metadata 의 SWITCHOVER_FAILED·단계 후퇴로는 알 수 없어 두 근거를 따로 본다. 어느 하나면 7.2 되돌림으로 보낸다.
+//
+//	① 같은 배포이고 지금 단계의 Since 뒤에 시작한 RDS 성공 회차가 SWITCHOVER_FAILED 를 답했다. Since 는 언제나
+//	   Switch/Started 이후다(Switch/Done 은 Since 를 바꾸지 않으므로 그때는 Switch/Started 시각 그대로다).
+//	   그런 회차가 아직 없으면 RDS 를 당긴다.
+//	② Settle 전이고, blue writer 는 쓰기 가능·green writer 는 도달해 읽기 전용·복구 중인 상태(Suspect 취소와 같은
+//	   monitor 조건)가 writerChangeTimeout 동안 이어졌다. 두 쪽 다 기대한 신원으로 Fresh 하게 본 결과여야 한다 —
+//	   모름·도달 실패는 근거가 아니다.
+func suspectFailed(t Tick, c *Cursor, d *Decision) bool {
+	b := c.BlueGreen
+	if b.Basis != basisBlueLocked && b.Basis != basisGreenOpen {
+		return false
+	}
+	ev := t.Evidence
+	if r := ev.RDSSuccess; r != nil && r.StartedAt.After(c.Since) {
+		bg := r.BlueGreen
+		if bg.Checked && bg.Exists && bg.DeploymentIdentifier == b.DeploymentIdentifier &&
+			bg.Status == observation.DeploymentSwitchoverFailed {
+			return true
+		}
+	} else if d.RefreshRDS.IsZero() || c.Since.Before(d.RefreshRDS) {
+		d.RefreshRDS = c.Since
+	}
+	return c.Phase != PhaseSettle && blueWriterReopened(ev)
+}
+
+// blueWriterReopened 는 suspectFailed ② 의 monitor 조건이다. green writer 는 기대한 신원으로 도달해 잠김을 직접 본
+// 구간만 센다(LockedFor). 도달 실패를 잠김으로 세면, 이름 교체 뒤 green probe 가 기대한 신원으로 닿지 못하는 경우
+// (신원이 바뀌었거나 이름이 사라졌다) 성공한 전환을 되돌린다.
+func blueWriterReopened(ev Evidence) bool {
+	if !blueWriterWritable(ev) || ev.Health[ev.Writer].WritableFor < writerChangeTimeout {
+		return false
+	}
+	if ev.Target == nil || ev.Target.Current == nil || ev.Target.Current.Topology.Writer == "" {
+		return false
+	}
+	mh := ev.TargetHealth[ev.Target.Current.Topology.Writer]
+	return mh.Known && mh.Reachable && (mh.ReadOnly || mh.InRecovery) && mh.LockedFor >= writerChangeTimeout
 }
 
 func setConverged(b *BlueGreenPayload, g PgBouncerGroup, r Receipt, gen int64) {
@@ -668,7 +713,7 @@ func bgSwitch(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Cursor {
 		d.Publish[g] = pub
 	}
 	b.OneShot, b.ResumeObligation = !mode.Pauses(), mode.Pauses()
-	c.Phase, c.Step, c.Since = PhaseSwitch, StepStarted, t.Now
+	c.Phase, c.Step, c.Since = PhaseSwitch, StepStarted, stamp(t.Now)
 	return c
 }
 
@@ -690,7 +735,7 @@ func bgResume(t Tick, d *Decision, c *Cursor) *Cursor {
 	}
 	// 의무는 여기서 지우지 않는다. RESUME 세대가 실제 key 에 내구 게시된 것을 Resume/Started 가 본 tick 에 지운다.
 	// 그 전에 실패가 오면 bgAbort 가 RESUME 을 먼저 내구화한 뒤 blue 를 게시한다.
-	c.Phase, c.Step, c.Since = PhaseResume, StepStarted, t.Now
+	c.Phase, c.Step, c.Since = PhaseResume, StepStarted, stamp(t.Now)
 	return c
 }
 
@@ -723,7 +768,7 @@ func bgTrySettle(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Curso
 		b.Published[g] = receiptOf(pub)
 		d.Publish[g] = pub
 	}
-	c.Phase, c.Step, c.Since = PhaseSettle, StepStarted, t.Now
+	c.Phase, c.Step, c.Since = PhaseSettle, StepStarted, stamp(t.Now)
 	return c
 }
 
@@ -749,7 +794,7 @@ func bgSettleDone(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Curs
 	}
 	if expired {
 		c.Exit = ExitTimeout
-		c.Step, c.Since, c.EndedAt = StepDone, t.Now, t.Now
+		c.Step, c.Since, c.EndedAt = StepDone, stamp(t.Now), stamp(t.Now)
 		return c
 	}
 	if !switchCompleted(t, c, d) {
@@ -761,7 +806,7 @@ func bgSettleDone(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Curs
 			b.Published[g] = r
 		}
 	}
-	c.Step, c.Since, c.EndedAt = StepDone, t.Now, t.Now
+	c.Step, c.Since, c.EndedAt = StepDone, stamp(t.Now), stamp(t.Now)
 	return c
 }
 
@@ -851,10 +896,42 @@ func bgRefreshTargetIPs(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor)
 // bgEnsureResume 은 PAUSE 가 실행됐을 가능성이 남아 있으면 RESUME 세대를 다른 writer 게시보다 먼저 남긴다.
 // 실제 key 에 내구 게시된 것을 본 tick 에 의무를 지운다.
 func bgEnsureResume(t Tick, d *Decision, c *Cursor) {
-	b := c.BlueGreen
-	if !b.ResumeObligation || c.Exit == "" {
+	if !c.BlueGreen.ResumeObligation || c.Exit == "" {
 		return // 정상 진행은 bgResume 이 RESUME 세대를 낸다. 만료·실패 경로만 여기서 먼저 낸다
 	}
+	bgPublishResume(t, d, c)
+}
+
+// bgResumeUnderClosedGate 는 gate 가 Closed 인 tick 에도 내는 writer 그룹의 RESUME 세대다(§5.11 5단계의 예외, 6).
+// 활성 Blue/Green cursor 에 RESUME 의무가 있으면 writer 에 PAUSE 가 걸려 있을 수 있다. spec 거부·다른 그룹의 깨진 key·
+// 승인 없는 불일치 때문에 전환을 진행하지 못하는 동안 Agent 자가 RESUME(selfResumeAfter)까지 쓰기를 멈춰 두지 않는다.
+// spec 이 거부된 tick(reuseCurrent)에는 apply 가 이번 spec 으로 렌더하지 않고 현행 key 의 내용에 번호와 적용 방식만
+// 바꿔 쓰게 한다(Publication.ReuseCurrent) — 거부된 설정이 RESUME 과 함께 writer key 로 나가지 않게 하기 위해서다.
+// 단계는 움직이지 않는다 — resume Receipt 만 남기고(없으면 만든다), 내구 게시를 본 tick 에 의무를 지운다.
+// 번호를 매길 수 없는 tick(Kubernetes 사실을 모르거나 writer 현행 key 가 없거나 해석할 수 없음)에는 내지 않는다.
+// writer 현행 key 가 없으면 그 PAUSE 는 현행 Contract key 로 내린 것이 아니어서 새 key 로 풀 수도 없다.
+// 게시했으면 true 다.
+func bgResumeUnderClosedGate(t Tick, c *Cursor, d *Decision, reuseCurrent bool) bool {
+	b := activeBlueGreen(c)
+	if b == nil || !b.ResumeObligation || !t.Evidence.KubernetesKnown {
+		return false
+	}
+	if cur := t.Evidence.Published[writerGroup]; cur == nil || cur.Broken {
+		return false
+	}
+	bgPublishResume(t, d, c)
+	pub, ok := d.Publish[writerGroup]
+	if ok && reuseCurrent {
+		pub.ReuseCurrent = true
+		d.Publish[writerGroup] = pub
+	}
+	return ok
+}
+
+// bgPublishResume 은 writer 그룹의 RESUME 세대를 게시한다. resume Receipt 가 없으면 최신 writer Receipt 의 host 로
+// 새로 만들고, 있으면 재생하면서 실제 key 에 내구 게시됐는지 본다.
+func bgPublishResume(t Tick, d *Decision, c *Cursor) {
+	b := c.BlueGreen
 	r, ok := b.Published[writerGroup]
 	if !ok || r.Mode != ModeResume {
 		cur, ok := latestReceipt(b, writerGroup)
@@ -902,7 +979,7 @@ func bgAbort(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Cursor {
 			done = done && durablyPublished(t, g, receiptOf(pub))
 		}
 		if done {
-			c.EndedAt = t.Now
+			c.EndedAt = stamp(t.Now)
 		}
 		return c
 	}
@@ -944,7 +1021,7 @@ func bgAbort(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Cursor {
 		done = done && durablyPublished(t, g, r)
 	}
 	if done {
-		c.EndedAt = t.Now
+		c.EndedAt = stamp(t.Now)
 	}
 	return c
 }

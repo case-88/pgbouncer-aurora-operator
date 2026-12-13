@@ -1,6 +1,8 @@
 package control
 
 import (
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,6 +34,14 @@ type bgEnv struct {
 	nameUnknown bool
 	// badName 에 든 source 이름(index)은 인계 뒤에도 blue member 에 닿는다(그 이름만 인계 증거 ⑤ 실패).
 	badName map[int]bool
+	// sharedReaderIP: target member green[2] 가 green[1] 과 같은 IP 로 resolve 된다.
+	sharedReaderIP bool
+	// steady 가 있으면 blue·green writer probe 의 지금 쓰기 상태가 그 시간 전에 시작됐다 — Edges 에 그때 끝난 반대
+	// 상태 구간의 마지막 표본을 둔다(Edges 는 구간마다 마지막 표본만 남긴다).
+	steady time.Duration
+	// greenGone: 이름 교체로 green member 의 신원이 바뀌어 target probe 가 모두 도달 실패다. 그 전에 본 마지막 응답은
+	// 읽기 전용이었다(steady 전).
+	greenGone bool
 }
 
 func targetInstances(ids []string) []observation.Instance {
@@ -45,6 +55,9 @@ func targetInstances(ids []string) []observation.Instance {
 func (e *bgEnv) gip(i int) string {
 	if i == 0 && e.movedWriterIP != "" {
 		return e.movedWriterIP
+	}
+	if i == 2 && e.sharedReaderIP {
+		return greenIP(1)
 	}
 	return greenIP(i)
 }
@@ -117,9 +130,23 @@ func (e *bgEnv) snapshot() Snapshot {
 
 	probe := func(lane observation.Lane, member string, kind observation.CoordinateKind, addr, expect, identity string, ro bool) {
 		k := observation.ProbeKey{Lane: lane, Member: member, Coordinate: observation.Coordinate{Kind: kind, Address: addr}}
-		s.Probes[k] = observation.Probe{Key: k, ExpectedIdentity: expect, ObservedAt: seen,
-			Last:  &observation.ProbeResult{ObservedAt: seen, Reachable: true, ReadOnly: ro, InRecovery: ro, Identity: identity},
+		last := observation.ProbeResult{ObservedAt: seen, Reachable: true, ReadOnly: ro, InRecovery: ro, Identity: identity}
+		p := observation.Probe{Key: k, ExpectedIdentity: expect, ObservedAt: seen, Last: &last,
 			Level: observation.Level{Reachable: true, Count: 100, Since: now.Add(-time.Hour)}}
+		if e.steady > 0 && (member == e.w.writer || member == e.green[0]) {
+			prev := last
+			prev.ObservedAt, prev.ReadOnly, prev.InRecovery = now.Add(-e.steady), !ro, !ro
+			p.Edges = []observation.ProbeResult{prev, last}
+		}
+		if lane == observation.LaneTarget && e.greenGone {
+			// 마지막 응답(읽기 전용)은 Edges 에 남고, 응답하지 못한 결과는 Edges 에 들어가지 않는다.
+			before := last
+			before.ObservedAt, before.ReadOnly, before.InRecovery = now.Add(-e.steady), true, true
+			p.Edges = []observation.ProbeResult{before}
+			p.Last = &observation.ProbeResult{ObservedAt: seen, Identity: strings.TrimSuffix(member, "-green")}
+			p.Level = observation.Level{Count: 100, Since: now.Add(-e.steady)}
+		}
+		s.Probes[k] = p
 	}
 	for i, id := range e.green {
 		ro := i > 0 || !e.greenWritable
@@ -668,6 +695,7 @@ func TestBlueGreenSuspectNeedsFreshSameDeploymentRound(t *testing.T) {
 	if d = e.step(t, true); phaseOf(d) != "Suspect/Started" || d.RefreshRDS.IsZero() {
 		t.Fatalf("an older round must not confirm: %s refresh=%v", phaseOf(d), d.RefreshRDS)
 	}
+	e.w.now = since.Add(100 * time.Millisecond)   // 하한(초로 올림한 Since) 뒤의 tick
 	e.rdsRound = inProgress("bgd-other", e.w.now) // 다른 배포
 	if d = e.step(t, true); phaseOf(d) != "Suspect/Started" {
 		t.Fatalf("another deployment must not confirm: %s", phaseOf(d))
@@ -678,15 +706,213 @@ func TestBlueGreenSuspectNeedsFreshSameDeploymentRound(t *testing.T) {
 	}
 }
 
-// payload 없는 Blue/Green cursor 는 그대로 둔다(panic 하지 않는다).
+// payload 없는 Blue/Green cursor 는 Manager 가 만들 수 없는 모양이다. 실패로 닫고 이유를 남긴다(panic 하지 않는다).
 func TestBlueGreenCursorWithoutPayload(t *testing.T) {
 	e := newBG()
 	e.step(t, true)
 	now := e.w.now
 	e.w.transition = &Cursor{Transition: TransitionBlueGreen, Phase: PhaseConfirm, Step: StepStarted, Since: now, OpenedAt: now}
 	d := Decide(e.snapshot())
-	if c := d.Status.Transition; c == nil || c.Phase != PhaseConfirm {
-		t.Fatalf("cursor without payload: %+v", c)
+	if c := d.Status.Transition; c == nil || c.Phase != PhaseConfirm || c.Exit != ExitFailed || c.Active() {
+		t.Fatalf("cursor without payload must be closed as failed: %+v", c)
+	}
+	if !hasReason(d, "transition closed as failed: blue/green cursor has no blue/green payload") {
+		t.Fatalf("reasons = %v", d.Gate.Reasons)
+	}
+}
+
+func hasReason(d Decision, want string) bool {
+	for _, r := range d.Gate.Reasons {
+		if strings.Contains(r, want) {
+			return true
+		}
+	}
+	return false
+}
+
+// 같은 IP 를 가진 target member 가 둘이면 그 IP 의 도달 판정은 map 순서를 타지 않는다 — 하나라도 닿으면 닿은 것이다.
+func TestHostReachableSharedTargetIP(t *testing.T) {
+	ev := Evidence{TargetHealth: map[string]MemberHealth{
+		"orders-2-green": {IP: CoordinateHealth{Address: "10.0.1.2", Known: true}},
+		"orders-3-green": {IP: CoordinateHealth{Address: "10.0.1.2", Known: true, Reachable: true}},
+	}}
+	for i := 0; i < 200; i++ {
+		if !hostReachable(ev, "10.0.1.2") {
+			t.Fatalf("iteration %d: a reachable member behind the shared IP was ignored", i)
+		}
+	}
+}
+
+// target member 둘이 같은 IP 로 resolve 되면 그 IP 는 한 번만 게시한다.
+func TestBlueGreenSharedTargetIPPublishedOnce(t *testing.T) {
+	e := newBG()
+	e.green = append(e.green, "orders-3-green")
+	e.sharedReaderIP = true
+	e.step(t, true)
+	e.status = observation.SwitchInitiated
+	e.step(t, true)
+	e.status, e.blueLocked = observation.SwitchInProgress, true
+	d := e.step(t, true)
+	if r := d.Publish[defaultReaderGroup]; phaseOf(d) != "Switch/Started" || !reflect.DeepEqual(r.Hosts, []string{greenIP(1)}) {
+		t.Fatalf("switch reader: %s %+v", phaseOf(d), r)
+	}
+}
+
+// suspectToSwitch 는 metadata 함수 없이(Suspect) 연 두방 전환을 Switch/Started(target IP 게시)까지 진행한다.
+func suspectToSwitch(t *testing.T, e *bgEnv) *Cursor {
+	t.Helper()
+	e.status, e.unsupported = "", true
+	e.step(t, true)
+	e.blueLocked = true
+	d := e.step(t, true)
+	if phaseOf(d) != "Suspect/Started" {
+		t.Fatalf("setup: %s", phaseOf(d))
+	}
+	e.w.now = d.Status.Transition.Since.Add(100 * time.Millisecond)
+	e.rdsRound = bgRound(e, observation.DeploymentSwitchoverInProgress, e.w.now)
+	if d = e.step(t, true); phaseOf(d) != "Switch/Started" || len(d.Status.Transition.BlueGreen.TargetIPPublished) == 0 {
+		t.Fatalf("setup: %s", phaseOf(d))
+	}
+	return d.Status.Transition
+}
+
+func bgRound(e *bgEnv, status observation.DeploymentStatus, started time.Time) *observation.RDSRound {
+	return &observation.RDSRound{StartedAt: started, ObservedAt: started, BlueGreen: observation.BlueGreen{
+		Checked: true, Exists: true, DeploymentIdentifier: "bgd-1", Status: status,
+		TargetWriterEndpoint: "orders-green.cluster-x", TargetPort: 5432, TargetInstances: targetInstances(e.green)}}
+}
+
+// 함수 없이 연 전환도 target IP 게시 뒤 Switch/Started 다음에 시작한 같은 배포의 RDS 회차가 SWITCHOVER_FAILED 면
+// RESUME 부터 내고 되돌린다(7.1). 그보다 앞선 회차의 값은 근거가 아니다.
+func TestBlueGreenSuspectSwitchoverFailedRollsBack(t *testing.T) {
+	e := newBG()
+	c := suspectToSwitch(t, e)
+	e.rdsRound = bgRound(e, observation.DeploymentSwitchoverFailed, c.Since.Add(-time.Second))
+	d := e.step(t, true)
+	if c := d.Status.Transition; c.Exit != "" || d.RefreshRDS.IsZero() {
+		t.Fatalf("an older round must not fail the switch: exit=%q refresh=%v", c.Exit, d.RefreshRDS)
+	}
+	e.w.now = c.Since.Add(100 * time.Millisecond)
+	e.rdsRound = bgRound(e, observation.DeploymentSwitchoverFailed, e.w.now)
+	d = e.step(t, false)
+	if c := d.Status.Transition; c.Exit != ExitFailed || d.Publish[writerGroup].Mode != ModeResume {
+		t.Fatalf("failed switchover: exit=%q writer=%+v", c.Exit, d.Publish[writerGroup])
+	}
+}
+
+// 함수 없이 연 전환에서 게시 뒤 blue writer 가 다시 쓰기 가능하고 green writer 는 닫힌 상태가 writerChangeTimeout
+// 동안 이어지면 AWS 가 되돌린 것으로 보고 되돌린다(7.1). 그보다 짧으면 기다린다.
+func TestBlueGreenSuspectBlueReopenedRollsBack(t *testing.T) {
+	e := newBG()
+	suspectToSwitch(t, e)
+	e.blueLocked = false
+	e.steady = writerChangeTimeout - 10*time.Second
+	d := e.step(t, true)
+	if c := d.Status.Transition; c.Exit != "" {
+		t.Fatalf("a short reopening must not fail the switch: exit=%q", c.Exit)
+	}
+	e.steady = writerChangeTimeout + time.Second
+	d = e.step(t, false)
+	if c := d.Status.Transition; c.Exit != ExitFailed || d.Publish[writerGroup].Mode != ModeResume {
+		t.Fatalf("blue reopened: exit=%q writer=%+v", c.Exit, d.Publish[writerGroup])
+	}
+}
+
+// green probe 가 기대한 신원으로 닿지 못하게 되면(이름 교체 뒤를 흉내 낸 fixture), 그 전에 본 읽기 전용은 잠김의
+// 근거가 아니다. blue 이름이 쓰기 가능하게 오래 이어져도 되돌리지 않는다(7.1).
+func TestBlueGreenSuspectRenamedGreenDoesNotRollBack(t *testing.T) {
+	e := newBG()
+	suspectToSwitch(t, e)
+	e.blueLocked, e.greenGone = false, true
+	e.steady = writerChangeTimeout + 15*time.Second
+	if d := e.step(t, true); d.Status.Transition.Exit != "" {
+		t.Fatalf("a renamed green writer must not fail the switch: exit=%q", d.Status.Transition.Exit)
+	}
+}
+
+// RESUME 의무가 있는 전환 중 gate 가 닫혀도(다른 그룹의 깨진 key) writer 의 RESUME 세대는 낸다. 단계는 움직이지 않고,
+// 그 세대가 key 에 닿은 tick 에 의무를 지운다. Kubernetes 를 모르는 tick 에는 내지 않는다. spec 이 거부된 tick 에는
+// 현행 key 를 이어 쓰라는 표시(ReuseCurrent)를 붙여 낸다 — 거부된 설정이 함께 나가지 않는다(§5.11 5단계).
+func TestBlueGreenResumeUnderClosedGate(t *testing.T) {
+	e := newBG()
+	twoWayToSwitchDone(t, e)
+	analytics := PgBouncerGroup{Role: RoleReader, Name: "analytics"}
+	closed := func() Snapshot {
+		s := e.snapshot()
+		s.Options.ReaderGroups = append(s.Options.ReaderGroups, ReaderGroupOptions{Name: "analytics"})
+		s.Kubernetes.Groups[analytics] = GroupFacts{ConfigMap: &ConfigMapFacts{Current: &PublishedFacts{Broken: true}}}
+		return s
+	}
+	d := Decide(closed())
+	w, ok := d.Publish[writerGroup]
+	if d.Gate.State != GateClosed || !ok || w.Mode != ModeResume || w.ReuseCurrent || len(d.Publish) != 1 || phaseOf(d) != "Switch/Done" {
+		t.Fatalf("gate=%s phase=%s publish=%v", d.Gate.State, phaseOf(d), d.Publish)
+	}
+	if !d.Status.Transition.BlueGreen.ResumeObligation {
+		t.Fatal("the obligation must stay until the RESUME generation is durable")
+	}
+	e.w.commit(d, false, 100*time.Millisecond)
+	d = Decide(closed())
+	if b := d.Status.Transition.BlueGreen; b.ResumeObligation || d.Publish[writerGroup].Generation != w.Generation {
+		t.Fatalf("durable RESUME: obligation=%v writer=%+v", b.ResumeObligation, d.Publish[writerGroup])
+	}
+
+	e2 := newBG()
+	twoWayToSwitchDone(t, e2)
+	s := e2.snapshot()
+	s.Kubernetes = nil
+	if d := Decide(s); d.Gate.State != GateClosed || len(d.Publish) != 0 {
+		t.Fatalf("kubernetes unknown: gate=%s publish=%v", d.Gate.State, d.Publish)
+	}
+
+	e3 := newBG()
+	twoWayToSwitchDone(t, e3)
+	s = e3.snapshot()
+	s.CR.SpecRejected = []string{"spec.pgbouncer.config: invalid"}
+	d = Decide(s)
+	if w, ok := d.Publish[writerGroup]; d.Gate.State != GateClosed || !ok || w.Mode != ModeResume || !w.ReuseCurrent || len(d.Publish) != 1 {
+		t.Fatalf("spec rejected: gate=%s publish=%+v", d.Gate.State, d.Publish)
+	}
+}
+
+// 두방에서 writer Ack 가 오지 않아 Switch/Started 에 머물러도 PAUSE 게시부터 switchResumeTimeout 이 지나면 RESUME 을
+// 낸다. PAUSE 를 붙드는 상한이 switchResumeTimeout 이다(6).
+func TestBlueGreenResumeWhileSwitchAckStalls(t *testing.T) {
+	e := newBG()
+	e.step(t, true)
+	e.status = observation.SwitchInitiated
+	e.step(t, true)
+	e.status, e.blueLocked = observation.SwitchInProgress, true
+	d := e.step(t, false)
+	started := d.Status.Transition.Since
+	e.w.now = started.Add(29 * time.Second)
+	if d = e.step(t, false); phaseOf(d) != "Switch/Started" {
+		t.Fatalf("before switchResumeTimeout: %s", phaseOf(d))
+	}
+	e.w.now = started.Add(30 * time.Second)
+	if d = e.step(t, false); phaseOf(d) != "Resume/Started" || d.Publish[writerGroup].Mode != ModeResume {
+		t.Fatalf("stalled acks must not hold PAUSE past switchResumeTimeout: %s %+v", phaseOf(d), d.Publish[writerGroup])
+	}
+}
+
+// switchResumeTimeout 은 Ack 수렴(Switch/Done)이 아니라 PAUSE 를 게시한 Switch/Started 부터 잰다(6).
+func TestBlueGreenSwitchResumeTimeoutFromPause(t *testing.T) {
+	e := newBG()
+	e.step(t, true)
+	e.status = observation.SwitchInitiated
+	e.step(t, true)
+	e.status, e.blueLocked = observation.SwitchInProgress, true
+	d := e.step(t, false)
+	started := d.Status.Transition.Since
+	e.w.now = started.Add(20 * time.Second) // PAUSE 의 Ack 가 늦게 왔다
+	e.w.acked[writerGroup] = e.w.published[writerGroup].Generation
+	e.w.acked[defaultReaderGroup] = e.w.published[defaultReaderGroup].Generation
+	if d = e.step(t, true); phaseOf(d) != "Switch/Done" {
+		t.Fatalf("setup: %s", phaseOf(d))
+	}
+	e.w.now = started.Add(30 * time.Second)
+	if d = e.step(t, true); phaseOf(d) != "Resume/Started" || d.Publish[writerGroup].Mode != ModeResume {
+		t.Fatalf("resume must come switchResumeTimeout after PAUSE: %s %+v", phaseOf(d), d.Publish[writerGroup])
 	}
 }
 

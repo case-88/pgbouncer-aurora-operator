@@ -389,6 +389,30 @@ func converged(t Tick, g PgBouncerGroup, contract int32, gen int64) bool {
 	return true
 }
 
+// windowConverged 는 writer 창의 Started → Done 수렴 확인이다(5.2). converged 와 같되, Ready 가 아니고 Ack 도 없는
+// (AckAbsent) Pod 는 기다리지 않는다 — 트래픽을 받지 않는 Pod(노드가 없어 Pending 인 Pod 등)가 창을 붙들면 그동안
+// 회수·교체·Blue/Green 입구가 함께 멈춘다. 그런 Pod 는 뜨면서 그때의 최신 게시를 읽는다.
+// serving Pod 가 하나도 없으면 수렴이 아니다(아직 Pod 가 만들어지지 않았다). Pod 가 있는데 모두 그런 Pod 면 트래픽을
+// 받는 Pod 가 없어 기다릴 것이 없으므로 수렴으로 본다.
+func windowConverged(t Tick, g PgBouncerGroup, contract int32, gen int64) bool {
+	if contract != t.ContractVersion {
+		return false
+	}
+	serving := t.Evidence.Serving[g]
+	if len(serving) == 0 {
+		return false
+	}
+	for _, p := range serving {
+		if !p.Ready && p.AckState == AckAbsent {
+			continue
+		}
+		if p.AckState != AckOK || p.AckGeneration != gen {
+			return false
+		}
+	}
+	return true
+}
+
 // openWriterChange 는 안정 상태에서 창을 열어야 하는지 본다(5.1).
 // 열면 Switch/Started cursor 를 돌려주고 d.Publish 에 writer 게시(기본 그룹에 필요하면 reader fallback)를 넣는다.
 // 열지 않으면 nil 이다.
@@ -439,7 +463,7 @@ func newWriterWindow(t Tick, d *Decision, host string) *Cursor {
 	}
 	return &Cursor{
 		Transition: TransitionWriterChange, Phase: PhaseSwitch, Step: StepStarted,
-		Since: t.Now, OpenedAt: t.Now, Writer: pay,
+		Since: stamp(t.Now), OpenedAt: stamp(t.Now), Writer: pay,
 	}
 }
 
@@ -480,13 +504,11 @@ func copyReceipts(m map[PgBouncerGroup]Receipt) map[PgBouncerGroup]Receipt {
 // writerScenario 는 활성 WriterChange cursor 를 한 단계만 전진시킨다(5.2~5.6).
 // t.Cursor 를 복사해 고친 cursor 를 돌려주고, 그 값이 status 에 커밋된다.
 // 창 안에서 또 다른 writer 가 확정되면 새 cursor 로 교체한다.
+// payload 와 (Phase, Step) 이 맞지 않는 cursor 는 topology 가 먼저 닫으므로 여기 오지 않는다.
 func writerScenario(t Tick, d *Decision) *Cursor {
 	ev := t.Evidence
 	c := copyCursor(t.Cursor)
 	w := c.Writer
-	if w == nil {
-		return c
-	}
 	// 5.6 창 안에서 또 다른 writer 가 확정되면 최신 writer 로 새 창을 연다.
 	// 비교 대상은 현행 게시가 아니라 이 창의 NewWriter 다. 게시가 아직 나가지 않은 사이 writer 가 원래 host 로
 	// 돌아오면 게시와는 같아 보이지만, 옛 Receipt(SQL 이 writer 가 아니라고 한 host)를 계속 재생하면 안 된다.
@@ -506,10 +528,10 @@ func writerScenario(t Tick, d *Decision) *Cursor {
 	switch {
 	case c.Phase == PhaseSwitch && c.Step == StepStarted:
 		replayReaders(t, d, w)
-		if hasWriter && converged(t, writerGroup, wr.ContractVersion, wpub.Generation) {
+		if hasWriter && windowConverged(t, writerGroup, wr.ContractVersion, wpub.Generation) {
 			wr.ConvergedGeneration = wpub.Generation
 			w.Published[writerGroup] = wr
-			c.Step, c.Since = StepDone, t.Now
+			c.Step, c.Since = StepDone, stamp(t.Now)
 		}
 	case c.Phase == PhaseSwitch && c.Step == StepDone:
 		windowReaders(t, d, w)
@@ -521,8 +543,11 @@ func writerScenario(t Tick, d *Decision) *Cursor {
 			break
 		}
 		lists := settleReaders(t, w, returned)
-		if len(lists) == 0 && len(t.Options.ReaderGroups) > 0 {
-			break // 게시할 목록이 하나도 없으면 Switch/Done 에 머문다(5.5). reader 그룹이 없는 CR 은 정리할 목록이 없다
+		if len(lists) == 0 && len(t.Options.ReaderGroups) > 0 && t.Now.Sub(c.Since) < writerChangeTimeout {
+			// 게시할 목록이 하나도 없으면 창이 만료될 때까지 Switch/Done 에 머문다(5.5). 만료 뒤에는 reader Receipt 없이
+			// Settle 로 가서 창을 끝낸다 — 현행 게시는 그대로 남고, 목록을 만들 수 없는 그룹 때문에 창이 영원히 열려
+			// 있지 않는다(D-68·D-90). reader 그룹이 없는 CR 은 정리할 목록이 없으므로 기다리지 않는다.
+			break
 		}
 		for g := range w.Published {
 			if g.Role == RoleReader {
@@ -534,10 +559,12 @@ func writerScenario(t Tick, d *Decision) *Cursor {
 			d.Publish[g] = pub
 			w.Published[g] = receiptOf(pub)
 		}
-		c.Phase, c.Step, c.Since = PhaseSettle, StepStarted, t.Now
+		c.Phase, c.Step, c.Since = PhaseSettle, StepStarted, stamp(t.Now)
 	case c.Phase == PhaseSettle && c.Step == StepStarted:
+		// 기다리는 것은 이 창이 Receipt 를 남긴 reader 그룹뿐이다. spec 에서 빠진 그룹의 Receipt 는 지우고 기다리지 않으며,
+		// 남은 Receipt 가 없으면(전부 빠졌거나 목록 없이 만료로 들어왔다) 바로 끝낸다 — 새로 더한 그룹은 이 창에 끼우지
+		// 않고 창이 끝난 뒤 평상시 경로가 게시한다.
 		all := true
-		readers := 0
 		for _, g := range SortedGroups(w.Published) {
 			if g.Role != RoleReader {
 				continue
@@ -546,20 +573,19 @@ func writerScenario(t Tick, d *Decision) *Cursor {
 				delete(w.Published, g) // spec 에서 빠진 그룹은 Pod 가 사라지므로 기다리지 않는다
 				continue
 			}
-			readers++
 			r := w.Published[g]
 			pub := replay(t, g, r)
 			d.Publish[g] = pub
 			r.Generation = pub.Generation
-			if converged(t, g, r.ContractVersion, pub.Generation) {
+			if windowConverged(t, g, r.ContractVersion, pub.Generation) {
 				r.ConvergedGeneration = pub.Generation
 			} else {
 				all = false
 			}
 			w.Published[g] = r
 		}
-		if all && (readers > 0 || len(t.Options.ReaderGroups) == 0) {
-			c.Step, c.Since, c.EndedAt = StepDone, t.Now, t.Now
+		if all {
+			c.Step, c.Since, c.EndedAt = StepDone, stamp(t.Now), stamp(t.Now)
 		}
 	}
 	return c
@@ -626,8 +652,8 @@ func writerWindowClosed(t Tick, d *Decision, c *Cursor, w *WriterChangePayload) 
 	switch {
 	case w.RefreshAfter.IsZero():
 		if since, absent := missingObserved(ev, oldID); absent {
-			w.RefreshAfter = since
-			d.RefreshRDS = since
+			w.RefreshAfter = stamp(since)
+			d.RefreshRDS = w.RefreshAfter
 		}
 	case !w.RefreshResolved:
 		r := ev.RDSSuccess
@@ -644,7 +670,8 @@ func writerWindowClosed(t Tick, d *Decision, c *Cursor, w *WriterChangePayload) 
 
 // settleReaders 는 Settle 단계의 그룹별 전체 reader 목록이다(5.5). key 는 PgBouncerGroup 이다.
 // oldWriterReturned 는 이전 writer 가 health gate 의 회복 조건을 통과해 돌아왔는지다.
-// 목록을 만들 수 없는 그룹은 map 에 없고, map 자체가 비면 Settle 로 넘어가지 않는다.
+// 목록을 만들 수 없는 그룹은 map 에 없다. map 자체가 비면 창이 만료될 때까지 Switch/Done 에 머물고, 만료 뒤에는
+// reader Receipt 없이 Settle 로 넘어간다(writerScenario).
 func settleReaders(t Tick, w *WriterChangePayload, oldWriterReturned bool) map[PgBouncerGroup][]string {
 	skip := ""
 	if !oldWriterReturned && w.OldWriter != "" {

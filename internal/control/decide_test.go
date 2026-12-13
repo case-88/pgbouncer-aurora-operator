@@ -405,8 +405,9 @@ func TestWriterFailoverSequence(t *testing.T) {
 	d = Decide(w.snapshot())
 	logDecision(t, d)
 	done := wantCursor(t, d, PhaseSwitch, StepDone)
-	if !done.Since.Equal(w.now) {
-		t.Fatalf("Switch/Done since = %s, want %s", done.Since, w.now)
+	// cursor 시각은 status 저장 정밀도(초)로 올림한 값이다. 이 tick 은 t0+200ms 다.
+	if !done.Since.Equal(t0.Add(time.Second)) {
+		t.Fatalf("Switch/Done since = %s, want %s", done.Since, t0.Add(time.Second))
 	}
 
 	w.commit(d, true, 100*time.Millisecond)
@@ -420,7 +421,7 @@ func TestWriterFailoverSequence(t *testing.T) {
 	d = Decide(w.snapshot())
 	logDecision(t, d)
 	end := wantCursor(t, d, PhaseSettle, StepDone)
-	if !end.EndedAt.Equal(w.now) || end.Exit != "" {
+	if !end.EndedAt.Equal(t0.Add(time.Second)) || end.Exit != "" {
 		t.Fatalf("Settle/Done ended=%s exit=%q", end.EndedAt, end.Exit)
 	}
 
@@ -611,5 +612,201 @@ func TestFirstCreateImages(t *testing.T) {
 	base.Manager = ManagerFacts{Image: "mgr:v1", ReadyLatestLeader: true}
 	if d := Decide(base); len(d.AgentImage) != 0 {
 		t.Fatalf("unknown kubernetes facts must not approve images: %v", d.AgentImage)
+	}
+}
+
+func addPod(s Snapshot, g PgBouncerGroup, p PodFacts) {
+	gf := s.Kubernetes.Groups[g]
+	gf.Pods = append(gf.Pods, p)
+	s.Kubernetes.Groups[g] = gf
+}
+
+// writer 창의 Ack 수렴은 Ready 가 아니고 Ack 도 없는 Pod(노드가 없어 Pending 인 Pod 등)를 기다리지 않는다.
+// Ready 인데 Ack 가 없는 Pod 는 트래픽을 받으므로 기다린다(5.2).
+func TestWriterWindowSkipsPendingPodWithoutAck(t *testing.T) {
+	w := failoverWorld()
+	d := Decide(w.snapshot())
+	wantCursor(t, d, PhaseSwitch, StepStarted)
+	w.commit(d, true, 100*time.Millisecond)
+
+	s := w.snapshot()
+	addPod(s, writerGroup, PodFacts{Name: "writer-b", Ready: true, AckState: AckAbsent})
+	wantCursor(t, Decide(s), PhaseSwitch, StepStarted)
+
+	s = w.snapshot()
+	addPod(s, writerGroup, PodFacts{Name: "writer-b", AckState: AckAbsent})
+	wantCursor(t, Decide(s), PhaseSwitch, StepDone)
+
+	// 그룹의 유일한 Pod 가 Pending(Ready 아님, Ack 없음)이어도 기다리지 않는다. 노드가 없는 그룹의 창이 끝나야 한다.
+	s = w.snapshot()
+	gf := s.Kubernetes.Groups[writerGroup]
+	gf.Pods = []PodFacts{{Name: "writer-p", AckState: AckAbsent}}
+	s.Kubernetes.Groups[writerGroup] = gf
+	wantCursor(t, Decide(s), PhaseSwitch, StepDone)
+}
+
+// cursor 시각과 RDS 하한은 status 저장 정밀도(초)로 올림해 적는다. status 를 다시 읽은 tick 도 같은 하한을 보고,
+// 이전 writer 가 사라지기 전에 시작한 RDS 회차를 "아직 있다" 의 근거로 받지 않는다(5.4).
+func TestWriterWindowTimesSurviveStatusRoundTrip(t *testing.T) {
+	w := failoverWorld()
+	w.readers = []string{"orders-3"} // 이전 writer orders-1 이 topology 에서 사라졌다
+	delete(w.health, "orders-1")
+	w.now = t0.Add(300 * time.Millisecond)
+	snapshot := func() Snapshot {
+		s := w.snapshot()
+		src := s.Discovery[observation.LaneSource]
+		src.Missing = map[string]observation.Missing{"orders-1": {Count: 1, Since: t0.Add(200 * time.Millisecond)}}
+		s.Discovery[observation.LaneSource] = src
+		return s
+	}
+	// commit 은 runtime 의 status 왕복을 흉내 낸다: metav1.Time 은 초 아래를 버린다.
+	commit := func(d Decision) {
+		w.commit(d, true, 100*time.Millisecond)
+		c := *w.transition
+		c.Since, c.OpenedAt = c.Since.Truncate(time.Second), c.OpenedAt.Truncate(time.Second)
+		wp := *c.Writer
+		wp.RefreshAfter = wp.RefreshAfter.Truncate(time.Second)
+		c.Writer = &wp
+		w.transition = &c
+	}
+	d := Decide(snapshot())
+	c := wantCursor(t, d, PhaseSwitch, StepStarted)
+	if want := t0.Add(time.Second); !c.Since.Equal(want) || !c.OpenedAt.Equal(want) {
+		t.Fatalf("since=%s opened=%s, want both %s", c.Since, c.OpenedAt, want)
+	}
+	commit(d)
+	d = Decide(snapshot())
+	wantCursor(t, d, PhaseSwitch, StepDone)
+	commit(d)
+	d = Decide(snapshot())
+	if c = wantCursor(t, d, PhaseSwitch, StepDone); !c.Writer.RefreshAfter.Equal(t0.Add(time.Second)) {
+		t.Fatalf("refresh lower bound = %s, want %s", c.Writer.RefreshAfter, t0.Add(time.Second))
+	}
+	commit(d)
+	// 부재를 본 시각보다 앞서, 같은 초 안에서 시작한 회차. 그때의 inventory 에는 orders-1 이 아직 있다.
+	w.rds = &observation.RDS{LastSuccess: &observation.RDSRound{Outcome: observation.RDSSuccess,
+		StartedAt: t0.Add(100 * time.Millisecond), ObservedAt: t0.Add(150 * time.Millisecond),
+		Instances: []observation.Instance{{Identifier: "orders-1", Status: "available"},
+			{Identifier: "orders-2", Status: "available"}, {Identifier: "orders-3", Status: "available"}}}}
+	d = Decide(snapshot())
+	if c = wantCursor(t, d, PhaseSwitch, StepDone); c.Writer.RefreshResolved || d.RefreshRDS.IsZero() {
+		t.Fatalf("a round started before the absence must not resolve the refresh: resolved=%v refresh=%v",
+			c.Writer.RefreshResolved, d.RefreshRDS)
+	}
+}
+
+// Switch/Done 에서 어느 reader 그룹도 목록을 만들 수 없으면 창이 만료될 때까지 기다린 뒤 reader Receipt 없이 Settle 로
+// 가서 끝낸다. 현행 reader 게시는 그대로 남는다(5.5, D-90).
+func TestWriterWindowEndsWithoutReaderListsAfterExpiry(t *testing.T) {
+	w := failoverWorld()
+	d := Decide(w.snapshot())
+	w.commit(d, true, 100*time.Millisecond)
+	d = Decide(w.snapshot())
+	done := wantCursor(t, d, PhaseSwitch, StepDone)
+	// reader 도, fallback 할 writer 도 닿지 않는다. 이전 writer 의 health 는 모른다.
+	delete(w.health, "orders-1")
+	down := probeState{reachable: false, steadySince: t0.Add(-time.Hour)}
+	w.health["orders-2"], w.health["orders-3"] = down, down
+	w.commit(d, true, 100*time.Millisecond)
+	d = Decide(w.snapshot())
+	wantCursor(t, d, PhaseSwitch, StepDone)
+
+	w.commit(d, true, 0)
+	w.now = done.Since.Add(writerChangeTimeout)
+	d = Decide(w.snapshot())
+	c := wantCursor(t, d, PhaseSettle, StepStarted)
+	for g := range c.Writer.Published {
+		if g.Role == RoleReader {
+			t.Fatalf("no reader Receipt expected: %v", SortedGroups(c.Writer.Published))
+		}
+	}
+	if _, ok := d.Publish[defaultReaderGroup]; ok {
+		t.Fatal("the current reader list must stay as published")
+	}
+	w.commit(d, true, 100*time.Millisecond)
+	d = Decide(w.snapshot())
+	if c = wantCursor(t, d, PhaseSettle, StepDone); c.EndedAt.IsZero() {
+		t.Fatal("the window must end")
+	}
+}
+
+// Settle 중 Receipt 를 남긴 reader 그룹이 모두 spec 에서 빠지면 새로 더한 그룹을 기다리지 않고 창을 끝낸다(5.5).
+func TestSettleEndsWhenEveryReceiptGroupLeftSpec(t *testing.T) {
+	w := failoverWorld()
+	d := Decide(w.snapshot())
+	for i := 0; i < 2; i++ {
+		w.commit(d, true, 100*time.Millisecond)
+		d = Decide(w.snapshot())
+	}
+	wantCursor(t, d, PhaseSettle, StepStarted)
+	w.commit(d, false, 100*time.Millisecond)
+	// 기본 reader 를 끄고 analytics 를 지운 뒤 reporting 그룹을 새로 더했다.
+	w.groups = []ReaderGroupOptions{{Name: "reporting"}}
+	delete(w.published, defaultReaderGroup)
+	delete(w.published, analyticsGroup)
+	d = Decide(w.snapshot())
+	wantCursor(t, d, PhaseSettle, StepDone)
+}
+
+// ReaderFallback 은 이번 tick 의 게시 의도가 아니라 기본 reader 그룹의 실제 게시(현행 key)를 따른다.
+func TestReaderFallbackFollowsPublishedKey(t *testing.T) {
+	// 현행 key 가 writer 하나뿐이면 게시하지 않는 tick(gate 닫힘)에도 참이다.
+	w := stableWorld()
+	w.published[defaultReaderGroup] = pubf(5, "orders-1")
+	w.acked[defaultReaderGroup] = 5
+	s := w.snapshot()
+	s.CR.SpecRejected = []string{"spec.pgbouncer.config: invalid"}
+	if c := condition(Decide(s), CondReaderFallback); !c.Status || c.Reason != ReasonWriterInReaders {
+		t.Fatalf("published fallback under a closed gate: %+v", c)
+	}
+	// 의도만 fallback 으로 바뀐 tick 에는 아직 거짓이다. 게시가 key 에 닿은 다음 tick 부터 참이다.
+	w = stableWorld()
+	down := probeState{reachable: false, steadySince: t0.Add(-time.Hour)}
+	w.health["orders-2"], w.health["orders-3"] = down, down
+	d := Decide(w.snapshot())
+	wantPublish(t, d, defaultReaderGroup, 5, "orders-1")
+	if c := condition(d, CondReaderFallback); c.Status {
+		t.Fatalf("fallback before the key is written: %+v", c)
+	}
+	w.commit(d, true, time.Second)
+	if c := condition(Decide(w.snapshot()), CondReaderFallback); !c.Status {
+		t.Fatalf("fallback after the key is written: %+v", c)
+	}
+}
+
+// Manager 가 만들 수 없는 모양의 cursor(종류에 맞는 payload 없음·writer 창이 갖지 않는 단계·모르는 종류)는 실패로 닫고
+// 이유를 남긴다. 그대로 두면 어느 시나리오도 전진시키지 못해 failover 추종·회수·교체가 함께 멈춘다.
+func TestMalformedCursorClosedAsFailed(t *testing.T) {
+	for name, c := range map[string]*Cursor{
+		"writer change without payload": {Transition: TransitionWriterChange, Phase: PhaseSwitch, Step: StepStarted},
+		"writer change at a blue/green step": {Transition: TransitionWriterChange, Phase: PhaseResume, Step: StepStarted,
+			Writer: &WriterChangePayload{NewWriter: host("orders-1")}},
+		"unknown kind": {Transition: "Mystery", Phase: PhaseSwitch, Step: StepStarted},
+	} {
+		w := stableWorld()
+		c.Since, c.OpenedAt = t0, t0
+		w.transition = c
+		d := Decide(w.snapshot())
+		if got := d.Status.Transition; got.Active() || got.Exit != ExitFailed || !hasReason(d, "transition closed as failed") {
+			t.Fatalf("%s: cursor=%+v reasons=%v", name, got, d.Gate.Reasons)
+		}
+	}
+}
+
+// spec 밖 그룹(apply 가 지울 정리 대상)의 깨진 key·옛 Contract Pod 는 gate 와 불일치의 근거가 아니다(D-91).
+func TestSpecOutsideGroupIgnored(t *testing.T) {
+	s := stableWorld().snapshot()
+	legacy := PgBouncerGroup{Role: RoleReader, Name: "legacy"}
+	s.Kubernetes.Groups[legacy] = GroupFacts{
+		ConfigMap:  &ConfigMapFacts{Current: &PublishedFacts{Broken: true}},
+		Deployment: &DeploymentFacts{},
+		Pods:       []PodFacts{{Name: "legacy-a", Ready: true, AckState: AckVersion}},
+	}
+	d := Decide(s)
+	if d.Gate.State != GateOpen || !d.Workload {
+		t.Fatalf("gate=%s reasons=%v", d.Gate.State, d.Gate.Reasons)
+	}
+	if _, ok := d.Publish[legacy]; ok {
+		t.Fatal("published a group outside the spec")
 	}
 }

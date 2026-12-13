@@ -42,6 +42,12 @@ type MemberHealth struct {
 	// Level 만 보면 방금 잠긴 writer 와 원래부터 reader 였던 인스턴스를 구분할 수 없다.
 	BecameReadOnly bool
 	BecameWritable bool
+	// WritableFor·LockedFor 는 "지금 쓰기 상태가 끊기지 않고 이어졌다고 말할 수 있는 시간" 이다. 현재 좌표(이름·IP)
+	// 중 기대한 신원으로 도달한 좌표마다 재고, 지금 상태(쓰기 가능 / 읽기 전용·복구 중)별로 가장 긴 값을 둔다.
+	// 도달 실패는 어느 쪽의 근거도 아니다 — 그 동안은 쓰기 상태를 모르므로 구간을 끊는다. 최대값은 observation.EdgeWindow 다.
+	// "어떤 상태가 일정 시간 이어졌다" 를 status 에 시각을 따로 남기지 않고 판정하는 재료다(§5.11b 7.1).
+	WritableFor time.Duration
+	LockedFor   time.Duration
 
 	// failed·recovered 는 health gate 의 두 방향 조건이다. 그룹마다 "게시 목록 안/밖" 이 달라
 	// Healthy 하나로는 그룹별 판정을 못 하므로 healthyIn 이 이 둘로 다시 계산한다.
@@ -88,18 +94,20 @@ type Evidence struct {
 
 	// ── Kubernetes
 	// KubernetesKnown 은 Snapshot.Kubernetes 가 있었는지다. false 면 gate 는 Closed 다.
+	// 아래 그룹별 map 은 spec 이 정한 그룹만 담는다(D-91). runtime 이 label·owner 로 찾은 spec 밖 그룹(apply 가 지울
+	// 정리 대상)은 불일치·게시·회수·gate 의 근거가 아니다 — 그 그룹 때문에 gate 가 닫히면 그 그룹의 정리도 막힌다.
 	KubernetesKnown bool
 	// Published 는 그룹별 현행 Contract key 의 게시물이다. 그 key 가 없으면 항목이 nil 이다.
 	Published map[PgBouncerGroup]*PublishedFacts
 	// RetainedKeys 는 그룹별로 남아 있는 현행 아닌 Contract 버전이다. 오름차순이다.
 	RetainedKeys map[PgBouncerGroup][]int32
-	// ContractMismatch 는 serving Pod 중 AckVersion·AckBroken 이 하나라도 있는지다.
+	// ContractMismatch 는 spec 그룹의 serving Pod 중 AckVersion·AckBroken 이 하나라도 있는지다.
 	// AckAbsent 는 여기 들어가지 않는다. 그것은 새 Pod 의 정상 대기이고 회수가 다룬다.
 	ContractMismatch bool
 	// Serving 은 그룹별 serving Pod 다. GroupFacts.Pods 에서 Deleting=false 만 걸러 낸 것이다.
+	// 수렴·회수·Ready 계산과 Agent 교체의 "옛 image Pod 가 남았는가" 가 모두 이 목록을 본다. 삭제 중(Terminating)인
+	// Pod 는 넣지 않는다 — 도달할 수 없는 노드에 남은 종료 중 Pod 하나가 교체를 끝없이 붙들지 않게 한다(§5.11c 5.2).
 	Serving map[PgBouncerGroup][]PodFacts
-	// AllPods 는 그룹별 Pod 전부다(삭제 중 포함). "옛 Contract Pod 가 사라졌는가" 만 이 목록으로 판정한다.
-	AllPods map[PgBouncerGroup][]PodFacts
 	// SelfResumed 는 Ack 에 selfResumed=true 를 남긴 Pod 이름이다(정렬).
 	SelfResumed []string
 	// SettingsChanged 는 그룹별로 "게시할 내용의 설정 부분이 바뀌었나" 다.
@@ -244,16 +252,19 @@ func refineKubernetes(s Snapshot, ev *Evidence) {
 		return
 	}
 	ev.KubernetesKnown = true
-	n := len(k.Groups)
+	groups := specGroups(s.Options)
+	n := len(groups)
 	ev.Published = make(map[PgBouncerGroup]*PublishedFacts, n)
 	ev.RetainedKeys = make(map[PgBouncerGroup][]int32, n)
 	ev.Serving = make(map[PgBouncerGroup][]PodFacts, n)
-	ev.AllPods = make(map[PgBouncerGroup][]PodFacts, n)
 	ev.SettingsChanged = make(map[PgBouncerGroup]bool, n)
 	ev.SpecServerTLS = make(map[PgBouncerGroup]string, n)
 	ev.AgentConfigDrift = make(map[PgBouncerGroup]bool, n)
-	for _, g := range SortedGroups(k.Groups) {
-		gf := k.Groups[g]
+	for _, g := range groups {
+		gf, ok := k.Groups[g]
+		if !ok {
+			continue // 항목 없음은 "이번 tick 에 확인하지 않음" 이다. 없는 자원으로 읽지 않는다(§5.11 nil 과 빈 값)
+		}
 		ev.SpecServerTLS[g] = gf.SpecServerTLSMode
 		if cm := gf.ConfigMap; cm != nil {
 			ev.Published[g] = cm.Current
@@ -274,7 +285,6 @@ func refineKubernetes(s Snapshot, ev *Evidence) {
 		if d := gf.Deployment; d != nil && d.AgentConfigHash != "" && gf.SpecAgentConfigHash != "" {
 			ev.AgentConfigDrift[g] = d.AgentConfigHash != gf.SpecAgentConfigHash
 		}
-		ev.AllPods[g] = gf.Pods
 		serving := make([]PodFacts, 0, len(gf.Pods))
 		for _, p := range gf.Pods {
 			if p.Deleting {
@@ -314,6 +324,7 @@ type coordinate struct {
 	health CoordinateHealth
 	last   *observation.ProbeResult
 	level  observation.Level
+	edges  []observation.ProbeResult
 }
 
 func classifyProbe(p observation.Probe, now time.Time, window time.Duration) coordinate {
@@ -329,6 +340,7 @@ func classifyProbe(p observation.Probe, now time.Time, window time.Duration) coo
 	c.health.Reachable = p.Last.Reachable
 	c.last = p.Last
 	c.level = p.Level
+	c.edges = p.Edges
 	return c
 }
 
@@ -385,10 +397,48 @@ func laneHealth(s Snapshot, lane observation.Lane, members []string, endpoints m
 		}
 		mh.failed, mh.recovered = gateFlags(o, s.Now, name, ip)
 		mh.BecameReadOnly, mh.BecameWritable = writableEdges(s.Probes, lane, id, s.Now)
+		mh.WritableFor, mh.LockedFor = steadyRuns(s.Now, name, ip)
 		mh.Healthy = healthyIn(mh, inList[host])
 		out[id] = mh
 	}
 	return out
+}
+
+// steadyRuns 는 MemberHealth.WritableFor·LockedFor 다. 좌표마다 heldFor 를 재고 지금 상태별로 가장 긴 값을 고른다.
+func steadyRuns(now time.Time, cs ...coordinate) (writableFor, lockedFor time.Duration) {
+	for _, c := range cs {
+		held := heldFor(c, now)
+		if held <= 0 {
+			continue
+		}
+		if c.last.ReadOnly || c.last.InRecovery {
+			lockedFor = max(lockedFor, held)
+		} else {
+			writableFor = max(writableFor, held)
+		}
+	}
+	return writableFor, lockedFor
+}
+
+// heldFor 는 좌표 하나에서 지금의 쓰기 상태가 이어졌다고 말할 수 있는 시간이다. 지금 결과가 모름·도달 실패면 0 이다.
+// Edges 는 쓰기 상태가 이어진 구간마다 마지막 표본만 남기고 응답하지 못한 표본은 넣지 않는다(observation.Probe.Edges).
+// 그래서 구간의 시작은 두 시각 중 늦은 쪽으로 막는다 — Level.Since 뒤로는 모든 표본이 기대한 신원으로 도달했고,
+// 반대 상태 구간의 마지막 표본 뒤로는 모든 응답이 지금 상태였다. 창보다 오래된 일은 모르므로 창 길이에서 자른다.
+func heldFor(c coordinate, now time.Time) time.Duration {
+	if !c.health.Known || !c.health.Reachable || c.last == nil || !c.level.Reachable {
+		return 0
+	}
+	locked := c.last.ReadOnly || c.last.InRecovery
+	start := now.Add(-observation.EdgeWindow)
+	if c.level.Since.After(start) {
+		start = c.level.Since
+	}
+	for _, e := range c.edges {
+		if e.Reachable && (e.ReadOnly || e.InRecovery) != locked && e.ObservedAt.After(start) {
+			start = e.ObservedAt
+		}
+	}
+	return now.Sub(start)
 }
 
 // refineTarget 은 target lane 의 discovery 사본과 member 별 health 다(Blue/Green 일 때만).
@@ -511,11 +561,21 @@ func memberByHost(ev Evidence, host string) string {
 
 // hostReachable 은 게시 host 하나가 Known && Reachable 인지다. Blue/Green 중 target IP 를 게시한 그룹은 host 가
 // IP 이므로 target lane 의 IP 좌표로 찾는다. 이름 host 는 source lane 의 member 로 찾는다.
+// 같은 IP 를 가진 target member 가 둘 이상이면 그 IP 로 Fresh 하게 도달한 member 가 하나라도 있을 때 참이다 —
+// map 순회 순서가 판정을 바꾸지 않게 OR 로 합친다.
 func hostReachable(ev Evidence, host string) bool {
+	matched := false
 	for _, mh := range ev.TargetHealth {
-		if mh.IP.Address == host {
-			return mh.IP.Known && mh.IP.Reachable
+		if mh.IP.Address != host {
+			continue
 		}
+		if mh.IP.Known && mh.IP.Reachable {
+			return true
+		}
+		matched = true
+	}
+	if matched {
+		return false
 	}
 	mh, ok := ev.Health[memberByHost(ev, host)]
 	return ok && mh.Known && mh.Reachable

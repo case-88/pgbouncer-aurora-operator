@@ -2,6 +2,7 @@ package control
 
 import (
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,7 +32,7 @@ func Decide(s Snapshot) Decision {
 	groups := specGroups(s.Options)
 	bundle := prepareBundle(t)
 	t.Collect.BlueGreen = bundle
-	cursor, fallback := topology(s, t, groups, &d)
+	cursor, closedWhy := topology(s, t, groups, &d)
 	if z := zoneRefresh(t); !z.IsZero() && (d.RefreshRDS.IsZero() || z.Before(d.RefreshRDS)) {
 		d.RefreshRDS = z
 	}
@@ -59,6 +60,9 @@ func Decide(s Snapshot) Decision {
 	// 재결속 tick(cutoverDone) 도 AgentCutoverOnly 다 — 마지막 정리 tick 에 일반 workload 변경이 섞이지 않는다(§5.11c 6.5).
 	cutoverReady := (agent.rollout != nil && len(agent.rollout.CutoverDesired) > 0) || agent.cutoverDone
 	d.Gate = gate(s, ev, cutoverReady)
+	if closedWhy != "" {
+		d.Gate.Reasons = append(d.Gate.Reasons, closedWhy)
+	}
 	if createWhy != "" {
 		d.Gate.Reasons = append(d.Gate.Reasons, "first deployment not created: "+createWhy)
 	}
@@ -66,18 +70,25 @@ func Decide(s Snapshot) Decision {
 	switch d.Gate.State {
 	case GateOpen:
 		d.Workload = true
-		// 6단계: Pod 회수. 교체가 일시정지된 동안(D-83)에는 회수도 멈춘다.
-		if !agent.paused {
-			refs, soonest := reclaim(t, topologyOpen)
-			d.Reclaim = refs
-			reclaimNext = soonest
-		}
+		// 6단계: Pod 회수.
+		refs, soonest := reclaim(t, topologyOpen)
+		d.Reclaim = refs
+		reclaimNext = soonest
 	case GateAgentCutoverOnly:
 		clear(d.Publish)
 		d.Reclaim = nil
-		// cutover 에 속하고 현행 key 가 고정 내용과 같은 그룹의 image patch 만 남긴다(§5.11 5단계).
+		// cutover 에 속하고 현행 key 가 고정 내용과 같은 그룹, 그리고 고정 내용에 없는 첫 게시 전 그룹(Deployment 가
+		// 있다)의 image patch 만 남긴다(§5.11 5단계). 첫 생성(Deployment 없음)은 cutover 동안 하지 않는다.
+		// cutover 가 끝나는 tick 에는 rollout 이 nil 이다. 그 tick 에 남은 image 는 cutover 것이 아니므로(첫 생성뿐) 모두 지운다.
+		var fixed map[PgBouncerGroup]Publication
+		if agent.rollout != nil {
+			fixed = agent.rollout.CutoverDesired
+		}
 		for g := range d.AgentImage {
-			if _, ok := agent.rollout.CutoverDesired[g]; !ok || !s.Kubernetes.Groups[g].CutoverMatchesCurrent {
+			_, inCutover := fixed[g]
+			keep := inCutover && s.Kubernetes.Groups[g].CutoverMatchesCurrent ||
+				!inCutover && agent.rollout != nil && awaitingFirstKey(ev, s.Kubernetes, g)
+			if !keep {
 				delete(d.AgentImage, g)
 			}
 		}
@@ -86,6 +97,12 @@ func Decide(s Snapshot) Decision {
 		clear(d.AgentImage)
 		clear(d.Cutover)
 		d.Reclaim = nil
+		// 예외 하나: PAUSE 가 걸려 있을 수 있는 Blue/Green 전환이면 writer 그룹의 RESUME 세대는 낸다(5단계 표).
+		// spec 이 거부된 tick 이면 현행 key 의 내용을 이어 쓰게 한다(ReuseCurrent) — 이번 spec 으로 렌더하면 거부된
+		// 설정이 writer key 로 나간다.
+		if bgResumeUnderClosedGate(t, cursor, &d, len(s.CR.SpecRejected) > 0) {
+			d.Gate.Reasons = append(d.Gate.Reasons, "blue/green resume obligation: writer RESUME published despite the closed gate")
+		}
 	}
 	for g, p := range d.Publish {
 		if len(p.Hosts) == 0 {
@@ -122,7 +139,7 @@ func Decide(s Snapshot) Decision {
 		Transition: cursor,
 		Collect:    collect,
 		Report:     report(s, ev, groups, d.Gate.State, verdicts, allBad),
-		Conditions: conditions(s, t, groups, intents, cursor, fallback),
+		Conditions: conditions(s, t, groups, intents, cursor),
 	}
 	return d
 }
@@ -138,22 +155,45 @@ func specGroups(o Options) []PgBouncerGroup {
 	return out
 }
 
+// inSpec 은 그룹이 spec 이 정한 그룹 집합에 있는지다. writer 그룹은 언제나 있다.
+func inSpec(o Options, g PgBouncerGroup) bool {
+	if g.Role == RoleWriter {
+		return g == writerGroup
+	}
+	_, ok := readerOptions(o, g)
+	return ok
+}
+
+// stamp 는 cursor 에 적는 시각(Since·OpenedAt·EndedAt·RefreshAfter)이다. CR status 는 시각을 초 단위로 내림해
+// 저장하므로(metav1.Time) 초 단위로 올림한 값을 적는다. 그래야 적은 tick 과 status 를 다시 읽은 tick 이 같은 값을
+// 보고, "하한 뒤에 시작한 RDS 회차" 가 하한보다 앞서 시작한 회차를 받지 않는다. 만료는 최대 1초 늦어질 뿐이다.
+func stamp(t time.Time) time.Time {
+	r := t.Truncate(time.Second)
+	if r.Before(t) {
+		r = r.Add(time.Second)
+	}
+	return r
+}
+
 // topology 는 시나리오 하나만 판단한다(3단계). 돌려주는 cursor 가 status 에 커밋된다.
-// fallback 은 기본 reader 그룹이 writer 하나로 채워졌는지다(ReaderFallback condition).
-func topology(s Snapshot, t Tick, groups []PgBouncerGroup, d *Decision) (*Cursor, bool) {
+// closedWhy 는 Manager 가 만들 수 없는 모양의 cursor 를 실패로 닫았을 때의 이유다(Gate.Reasons 로 나간다).
+func topology(s Snapshot, t Tick, groups []PgBouncerGroup, d *Decision) (*Cursor, string) {
 	prev := copyCursor(s.Transition)
 	ev := t.Evidence
 	// spec 거부·삭제 중·Contract 불일치에서는 새 시나리오를 열지도, 활성 cursor 를 전진시키지도 않는다.
 	if len(s.CR.SpecRejected) > 0 || s.CR.Deleting || ev.ContractMismatch || cutoverActive(s.Collect.AgentRollout) {
-		return prev, false
+		return prev, ""
 	}
 	if prev.Active() {
+		if why := malformedCursor(prev); why != "" {
+			prev.Exit, prev.EndedAt = ExitFailed, stamp(t.Now)
+			return prev, "transition closed as failed: " + why
+		}
 		switch prev.Transition {
 		case TransitionWriterChange:
-			c := writerScenario(t, d)
-			return c, publishedFallback(t, d)
+			return writerScenario(t, d), ""
 		default:
-			return bgScenario(t, groups, d), false
+			return bgScenario(t, groups, d), ""
 		}
 	}
 	// Blue/Green 입구가 writer 전환보다 먼저다. 전환 중 blue writer 의 잠김을 writer 교체로 읽지 않는다.
@@ -161,33 +201,51 @@ func topology(s Snapshot, t Tick, groups []PgBouncerGroup, d *Decision) (*Cursor
 		if c.Phase == PhaseSuspect {
 			d.RefreshRDS = c.Since
 		}
-		return c, false
+		return c, ""
 	}
 	if c := openWriterChange(t, d); c != nil {
-		return c, publishedFallback(t, d)
+		return c, ""
 	}
-	fallback := false
 	for g, p := range readerPublications(t, groups) {
 		d.Publish[g] = *p
-	}
-	if _, fb, ok := readerCandidates(t, defaultReaderGroup); ok && fb {
-		fallback = true
 	}
 	// port 를 모르는 tick(source current 가 없는 회차)에는 writer 를 다시 쓰지 않는다. port 0 게시는 codec 이 거부한다.
 	if cur := ev.Published[writerGroup]; cur != nil && !cur.Broken && len(cur.Hosts) > 0 && ev.Port != 0 {
 		d.Publish[writerGroup] = writerPublication(t)
 	}
-	return prev, fallback
+	return prev, ""
 }
 
-// publishedFallback 은 이번 tick 의 기본 reader 게시가 writer 하나로만 채워졌는지다.
-func publishedFallback(t Tick, d *Decision) bool {
-	p, ok := d.Publish[defaultReaderGroup]
-	if !ok || len(p.Hosts) != 1 {
-		return false
+// malformedCursor 는 활성 cursor 가 Manager 가 만들 수 없는 모양인지와 그 이유다 — 종류에 맞는 payload 가 없거나,
+// writer 창이 갖지 않는 (Phase, Step) 에 있거나, 모르는 종류다(status 손 편집이 만드는 모양이다). 어느 시나리오도
+// 이런 cursor 를 전진시키지 못하므로 열어 두면 failover 추종·회수·교체가 함께 멈춘다. 빈 값이면 정상이다.
+func malformedCursor(c *Cursor) string {
+	switch c.Transition {
+	case TransitionWriterChange:
+		if c.Writer == nil {
+			return "writer change cursor has no writer payload"
+		}
+		if (c.Phase == PhaseSwitch && (c.Step == StepStarted || c.Step == StepDone)) ||
+			(c.Phase == PhaseSettle && c.Step == StepStarted) {
+			return ""
+		}
+		return "writer change cursor is at unknown step " + string(c.Phase) + "/" + string(c.Step)
+	case TransitionBlueGreen:
+		if c.BlueGreen == nil {
+			return "blue/green cursor has no blue/green payload"
+		}
+		return ""
 	}
-	w := t.Evidence.Endpoints[t.Evidence.Writer]
-	return w != "" && p.Hosts[0] == w
+	return "unknown transition kind " + strconv.Quote(string(c.Transition))
+}
+
+// readerFallback 은 기본 reader 그룹의 현행 게시가 지금 writer 하나뿐인지다(ReaderFallback condition).
+// 이번 tick 의 게시 의도가 아니라 실제 게시(현행 key)를 본다 — 게시하지 않는 tick(창 안·gate 가 닫힌 tick)에도
+// 실제로 writer 가 읽기를 받는 동안은 참이고, 의도만 바뀐 tick 에 흔들리지 않는다.
+func readerFallback(ev Evidence) bool {
+	p := ev.Published[defaultReaderGroup]
+	w := ev.Endpoints[ev.Writer]
+	return w != "" && p != nil && !p.Broken && len(p.Hosts) == 1 && p.Hosts[0] == w
 }
 
 // gate 는 이번 tick 의 외부 효과 범위다(5단계). 위에서 먼저 맞는 것이 이긴다.
@@ -299,7 +357,7 @@ func report(s Snapshot, ev Evidence, groups []PgBouncerGroup, gs GateState, verd
 }
 
 // conditions 는 다섯 condition 을 항상 만든다(9단계).
-func conditions(s Snapshot, t Tick, groups []PgBouncerGroup, intents map[PgBouncerGroup]Publication, c *Cursor, fallback bool) []Condition {
+func conditions(s Snapshot, t Tick, groups []PgBouncerGroup, intents map[PgBouncerGroup]Publication, c *Cursor) []Condition {
 	ev := t.Evidence
 	out := make([]Condition, 0, 5)
 
@@ -318,7 +376,7 @@ func conditions(s Snapshot, t Tick, groups []PgBouncerGroup, intents map[PgBounc
 
 	out = append(out, readyCondition(t, groups, intents))
 
-	if fallback {
+	if readerFallback(ev) {
 		out = append(out, Condition{Type: CondReaderFallback, Status: true, Reason: ReasonWriterInReaders,
 			Message: "no healthy reader in the default reader group; the writer serves reads"})
 	} else {

@@ -62,7 +62,7 @@ const (
 	ApplyPauseReloadResume ApplyMode = "pauseReloadResume"
 	// ApplyPauseReloadKillResume: 위와 같고 sweep 이 붙는다.
 	ApplyPauseReloadKillResume ApplyMode = "pauseReloadKillResume"
-	// ApplyResume: 파일을 바꾸지 않고 RESUME. pause 계열 세대를 닫는다.
+	// ApplyResume: 디스크가 이 세대 렌더와 다르면 파일 교체 → RELOAD 뒤 RESUME, 같으면 RESUME 만. pause 계열 세대를 닫는다.
 	ApplyResume ApplyMode = "resume"
 )
 
