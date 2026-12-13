@@ -327,7 +327,7 @@ func discoveryRound(t *testing.T, mode observation.Mode, byHost map[string]*fake
 		if c, ok := byHost[tg.Host]; ok {
 			return c, nil
 		}
-		return nil, errors.New(strings.TrimSuffix(tg.Host, "-ro") + " refused")
+		return nil, errors.New(tg.Host + " refused")
 	}}
 	deps := testDeps(clock, d)
 	deps.Resolver = resolver
@@ -383,7 +383,7 @@ func TestDiscoveryFallsBackToReaderThenRecordsFailure(t *testing.T) {
 
 	r = discoveryRound(t, observation.ModeNormal, map[string]*fakeConn{}, nil)
 	t.Logf("both failed: checked=%v successNil=%v err=%q", r.Attempt.Checked, r.Success == nil, r.Attempt.Err)
-	if r.Success != nil || r.Attempt.Checked || !strings.Contains(r.Attempt.Err, "cluster refused") {
+	if r.Success != nil || r.Attempt.Checked || r.Attempt.Err != "cluster refused\ncluster-ro refused" {
 		t.Fatalf("both failed = %+v", r)
 	}
 
