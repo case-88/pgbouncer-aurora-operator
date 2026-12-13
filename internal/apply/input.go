@@ -1,7 +1,6 @@
 package apply
 
 import (
-	"errors"
 	"fmt"
 	"path"
 	"sort"
@@ -10,12 +9,10 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
-	"github.com/case-88/pgbouncer-aurora-operator/internal/observation"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/pgbouncer"
 )
 
@@ -48,21 +45,6 @@ type RenderInput struct {
 	ContractVersion int32 // 이 Manager 의 현행 Contract. contract.Version 을 그대로 옮긴다
 }
 
-// Clock 은 observation.Clock 과 같은 타입이다(D-45). 이 패키지는 Now 만 쓴다.
-type Clock = observation.Clock
-
-// Executor 는 Kubernetes 쓰기를 맡는다. Client 는 cmd 가 만든 Manager client 다(읽기는 informer cache).
-type Executor struct {
-	Client client.Client
-	Clock  Clock
-}
-
-// ErrStale 은 status 커밋 시점에 CR 이 판단 때와 다른 객체·버전이라 쓰지 않았다는 뜻이다.
-var ErrStale = errors.New("apply: CR changed since snapshot")
-
-// ErrGenerationConflict 는 실제 key 의 generation 이 control 이 준 번호보다 앞서 있어 그 후보를 쓸 수 없다는 뜻이다.
-var ErrGenerationConflict = errors.New("apply: desired generation conflict")
-
 // CRD 기본값과 같은 값의 렌더 그물이다. API server 의 defaulting 을 지난 CR 에서는 발동하지 않는다.
 // 두 값이 다르면 사용자가 kubectl 로 본 값과 실제 동작이 갈리므로 CRD marker 와 같은 값을 둔다.
 const (
@@ -88,8 +70,6 @@ var operatorLabelKeys = map[string]bool{
 	"app.kubernetes.io/instance":   true,
 	"app.kubernetes.io/component":  true,
 }
-
-const operatorLabelPrefix = "pgbouncer-aurora.io/"
 
 var (
 	reservedVolumes    = []string{contract.VolumeConfig, contract.VolumeManagerSecret, contract.VolumeUserSecret, contract.VolumeSocket}
@@ -345,7 +325,7 @@ func checkOverride(rj *rejects, prefix string, o *v1alpha1.WorkloadOverrideSpec)
 
 func checkLabels(rj *rejects, prefix string, labels map[string]string) {
 	for k := range labels {
-		if operatorLabelKeys[k] || strings.HasPrefix(k, operatorLabelPrefix) {
+		if operatorLabelKeys[k] || strings.HasPrefix(k, LabelPrefix) {
 			rj.add(prefix+"."+k, "operator-owned label")
 		}
 	}

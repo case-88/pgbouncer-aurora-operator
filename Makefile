@@ -18,10 +18,13 @@ generate: ## deepcopy 와 CRD 매니페스트를 다시 만든다
 	go tool controller-gen crd paths=./api/... output:crd:dir=deploy
 	go run ./hack/trimcrd deploy/pgbouncer-aurora.io_pgbouncerauroras.yaml && mv deploy/pgbouncer-aurora.io_pgbouncerauroras.yaml deploy/crd.yaml
 
+ENVTEST_K8S_VERSION ?= 1.34.1
+
 .PHONY: test
 test:
 	go vet ./...
-	go test -race ./...
+	KUBEBUILDER_ASSETS="$$(go tool setup-envtest use -p path $(ENVTEST_K8S_VERSION))" \
+	  go test -race ./...
 
 .PHONY: diagrams
 diagrams: ## workspace.dsl 과 .blueprint 문서의 그림 블록이 일치하는지 확인한다

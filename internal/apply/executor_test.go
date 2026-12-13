@@ -1,0 +1,180 @@
+package apply
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"testing"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
+
+	"github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observation/clocktest"
+)
+
+// k8s 는 TestMain 이 띄운 envtest API server 의 client 다. 조건부 쓰기는 진짜 API server 만 검사한다.
+var k8s client.Client
+
+func TestMain(m *testing.M) {
+	env := &envtest.Environment{CRDDirectoryPaths: []string{"../../deploy"}, ErrorIfCRDPathMissing: true}
+	cfg, err := env.Start()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "envtest:", err)
+		os.Exit(1)
+	}
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, appsv1.AddToScheme, policyv1.AddToScheme, v1alpha1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			fmt.Fprintln(os.Stderr, "scheme:", err)
+			os.Exit(1)
+		}
+	}
+	k8s, err = client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "client:", err)
+		os.Exit(1)
+	}
+	code := m.Run()
+	if err := env.Stop(); err != nil {
+		fmt.Fprintln(os.Stderr, "envtest stop:", err)
+	}
+	os.Exit(code)
+}
+
+var nsSeq int
+
+// createCR 는 테스트마다 새 namespace 에 예시 CR 을 만들고 API server 가 돌려준 사본을 준다.
+func createCR(t *testing.T) *v1alpha1.PgBouncerAurora {
+	t.Helper()
+	ctx := context.Background()
+	nsSeq++
+	ns := fmt.Sprintf("apply-%d", nsSeq)
+	if err := k8s.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
+		t.Fatal(err)
+	}
+	cr := exampleCR(t)
+	cr.Namespace = ns
+	cr.ResourceVersion, cr.UID = "", ""
+	if err := k8s.Create(ctx, cr); err != nil {
+		t.Fatal(err)
+	}
+	return cr
+}
+
+func writerPublication() control.Publication {
+	return control.Publication{ContractVersion: contract.Version, Generation: 1,
+		Hosts: []string{"orders-1.c9x1.rds"}, Port: 5432, Mode: control.ModeReload}
+}
+
+func TestPublish(t *testing.T) {
+	ctx := context.Background()
+	cr := createCR(t)
+	in, rejects := Merge(cr)
+	if len(rejects) > 0 {
+		t.Fatalf("rejects: %v", rejects)
+	}
+	e := Executor{Client: k8s, Clock: clocktest.New(time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC))}
+	writer := control.PgBouncerGroup{Role: control.RoleWriter}
+	d := control.Decision{Publish: map[control.PgBouncerGroup]control.Publication{writer: writerPublication()}}
+
+	cms, err := e.Precheck(ctx, cr)
+	if err != nil || cms[writer] != nil {
+		t.Fatalf("first precheck: %v %v", cms, err)
+	}
+	if err := e.Effects(ctx, in, d, cms, nil); err != nil {
+		t.Fatal(err)
+	}
+	var cm corev1.ConfigMap
+	name := contract.ConfigMapName(cr.Name, writer.String())
+	if err := k8s.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: name}, &cm); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cm.Data[contract.CurrentKey]; !ok || cm.Annotations[PublishedAtAnnotation(contract.CurrentKey)] != "2026-10-20T12:00:00Z" ||
+		len(cm.OwnerReferences) != 1 || cm.OwnerReferences[0].UID != cr.UID {
+		t.Fatalf("configmap = %+v", cm)
+	}
+	rv := cm.ResourceVersion
+
+	// 두 번째 tick: Precheck 를 다시 읽고 같은 내용이면 쓰지 않는다
+	cms, err = e.Precheck(ctx, cr)
+	if err != nil || cms[writer] == nil {
+		t.Fatalf("second precheck: %v %v", cms, err)
+	}
+	if err := e.Effects(ctx, in, d, cms, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := k8s.Get(ctx, client.ObjectKeyFromObject(&cm), &cm); err != nil || cm.ResourceVersion != rv {
+		t.Fatalf("same content rewrote the configmap: rv %s -> %s (%v)", rv, cm.ResourceVersion, err)
+	}
+
+	// 남의 ConfigMap(같은 이름, owner 없음)은 덮지 않는다
+	other := createCR(t)
+	foreign := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: other.Namespace,
+		Labels: GroupLabels(other.Name, writer)}}
+	if err := k8s.Create(ctx, foreign); err != nil {
+		t.Fatal(err)
+	}
+	in2, _ := Merge(other)
+	cms, _ = e.Precheck(ctx, other)
+	if err := e.Effects(ctx, in2, d, cms, nil); err == nil {
+		t.Fatal("wrote into a configmap this CR does not own")
+	}
+}
+
+func TestCommitStatusStale(t *testing.T) {
+	ctx := context.Background()
+	cr := createCR(t)
+	a, b := cr.DeepCopy(), cr.DeepCopy()
+	e := Executor{Client: k8s, Clock: clocktest.New(time.Now())}
+	if err := e.CommitStatus(ctx, a, v1alpha1.PgBouncerAuroraStatus{ObservedGeneration: 1}); err != nil {
+		t.Fatal(err)
+	}
+	err := e.CommitStatus(ctx, b, v1alpha1.PgBouncerAuroraStatus{ObservedGeneration: 2})
+	t.Logf("stale commit: %v", err)
+	if !errors.Is(err, ErrStale) {
+		t.Fatalf("stale copy committed: %v", err)
+	}
+
+	// 같은 이름으로 다시 만든 CR(UID 다름)에도 옛 사본은 쓰지 못한다
+	if err := k8s.Delete(ctx, cr); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.CommitStatus(ctx, cr, v1alpha1.PgBouncerAuroraStatus{}); !errors.Is(err, ErrStale) {
+		t.Fatalf("commit on a deleted CR: %v", err)
+	}
+}
+
+func TestPrecheck(t *testing.T) {
+	ctx := context.Background()
+	cr := createCR(t)
+	e := Executor{Client: k8s, Clock: clocktest.New(time.Now())}
+	reader := control.PgBouncerGroup{Role: control.RoleReader}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: contract.ConfigMapName(cr.Name, reader.String()),
+		Namespace: cr.Namespace, Labels: GroupLabels(cr.Name, reader)}}
+	if err := k8s.Create(ctx, cm); err != nil {
+		t.Fatal(err)
+	}
+	bogus := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "bogus", Namespace: cr.Namespace,
+		Labels: map[string]string{LabelName: AppName, LabelCR: cr.Name, LabelGroup: "Not_A_Group"}}}
+	if err := k8s.Create(ctx, bogus); err != nil {
+		t.Fatal(err)
+	}
+	cms, err := e.Precheck(ctx, cr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cms) != 1 || cms[reader] == nil || cms[control.PgBouncerGroup{Role: control.RoleWriter}] != nil {
+		t.Fatalf("precheck = %v", cms)
+	}
+}
