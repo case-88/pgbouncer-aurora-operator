@@ -9,6 +9,7 @@ package rds
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"testing"
 	"time"
@@ -22,8 +23,10 @@ import (
 
 func emulatorClient(t *testing.T) *awsrds.Client {
 	t.Helper()
-	if os.Getenv("AWS_ENDPOINT_URL") == "" {
-		t.Skip("AWS_ENDPOINT_URL is not set; start AWS Emulator first")
+	// 이 테스트는 cluster·Blue/Green 배포를 만든다. 실제 AWS 로 나가면 과금 자원이 생기므로 로컬 endpoint 만 받는다.
+	u, err := url.Parse(os.Getenv("AWS_ENDPOINT_URL"))
+	if err != nil || (u.Hostname() != "127.0.0.1" && u.Hostname() != "localhost") {
+		t.Skip("AWS_ENDPOINT_URL must point at a local AWS Emulator (127.0.0.1 or localhost); run make emulator-up test-emulator")
 	}
 	cfg, err := config.LoadDefaultConfig(context.Background())
 	if err != nil {
@@ -150,6 +153,8 @@ func TestEmulatorRDSRounds(t *testing.T) {
 	if !b.Exists || b.DeploymentIdentifier != id || b.Status != observation.DeploymentAvailable || b.TargetClusterIdentifier == "" {
 		t.Fatalf("prepared round bluegreen = %+v", b)
 	}
+	// emulator 의 SwitchoverDetails 는 cluster 행만 주고 green instance 도 만들지 않는다(실제 AWS 는 instance 행을 준다).
+	// 그래서 여기서 Relations·TargetInstances 는 비어 있을 수 있다. 어댑터를 emulator 에 맞추지 않는다.
 	t.Logf("prepared: target=%s instances=%d relations=%d partial=%v writer=%q port=%d",
 		b.TargetClusterIdentifier, len(b.TargetInstances), len(b.Relations), b.Partial, b.TargetWriterEndpoint, b.TargetPort)
 
