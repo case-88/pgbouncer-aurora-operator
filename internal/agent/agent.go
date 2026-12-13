@@ -223,7 +223,7 @@ func Run(ctx context.Context, env Env, k Kube, p Paths, opt Options, clock func(
 		return err
 	}
 	ap.group, ap.role, ap.dialTimeout = env.Group, env.Role, opt.DialTimeout
-	disp.OnSelfResume = ap.MarkSelfResumed
+	disp.OnSelfResume, disp.CurrentAck = ap.MarkSelfResumed, ap.Current
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

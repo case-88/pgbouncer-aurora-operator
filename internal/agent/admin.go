@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -33,8 +35,10 @@ type SocketDialer struct {
 	Timeout time.Duration // Options.DialTimeout
 }
 
-// Dial 은 pgx 기본 context watcher(DeadlineContextWatcherHandler)를 그대로 쓴다.
-// CancelRequest 는 PgBouncer Admin console 에서 pause 해제이므로 보내는 handler 로 바꾸지 않는다.
+// Dial 은 CancelRequest 가 나갈 길을 막은 연결을 연다. PgBouncer Admin console 에서 cancel 은 pause 해제다.
+// pgconn 은 읽기 오류나 ctx 마감으로 끊긴 질의를 asyncClose 로 닫으면서 스스로 CancelRequest 를 보내고(v5.10.0
+// pgconn.go:787), 그 cancel 연결을 config.DialFunc 로 연다(pgconn.go:1104). context watcher 를 바꾸는 것으로는
+// 막지 못하므로 DialFunc 가 이 연결의 첫 dial 하나만 허용한다.
 func (d SocketDialer) Dial(ctx context.Context) (Admin, error) {
 	s, err := d.Secrets()
 	if err != nil {
@@ -54,11 +58,27 @@ func (d SocketDialer) Dial(ctx context.Context) (Admin, error) {
 		// password 가 들어 있는 문자열이므로 원문 오류를 감싸지 않는다.
 		return nil, errors.New("admin dial: invalid connection settings")
 	}
+	cfg.DialFunc = firstDialOnly(cfg.DialFunc)
 	c, err := pgconn.ConnectConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("admin dial: %w", err)
 	}
 	return pgAdmin{c: c}, nil
+}
+
+// errCancelDial 은 cancel 용 두 번째 dial 을 거절한 오류다.
+var errCancelDial = errors.New("admin connection never opens a cancel request connection")
+
+// firstDialOnly 는 처음 한 번만 dial 하고 그 뒤로는 거절한다. 첫 dial 은 이 연결 자체이고,
+// 그 뒤의 dial 은 pgconn 이 CancelRequest 를 보내려는 것뿐이다.
+func firstDialOnly(dial pgconn.DialFunc) pgconn.DialFunc {
+	var used atomic.Bool
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if used.Swap(true) {
+			return nil, errCancelDial
+		}
+		return dial(ctx, network, addr)
+	}
 }
 
 // dsnQuote 는 keyword/value 연결 문자열의 값 하나를 작은따옴표로 감싼다.

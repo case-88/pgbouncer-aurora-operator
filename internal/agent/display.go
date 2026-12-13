@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 )
 
 // AnnotationStore 는 표시용 state·stats annotation 쓰기다.
@@ -30,6 +32,8 @@ type State struct {
 
 	active, paused string    // 마지막 SHOW STATE 의 값
 	observedAt     time.Time // 그 관측 시각
+
+	alreadyResumedAt time.Time // RESUME 이 검증된 "이미 해제됨" 으로 끝난 마지막 시각. 실패 목록과 구분해 표시한다(D-72)
 }
 
 func appendRecent(list []string, msg string) []string {
@@ -58,6 +62,13 @@ func (s *State) applied(cv int32, gen int64, mode string, at time.Time) {
 	s.mu.Unlock()
 }
 
+// resumedAlready 는 RESUME 이 검증된 "이미 해제됨" 으로 성공한 것을 표시한다.
+func (s *State) resumedAlready(at time.Time) {
+	s.mu.Lock()
+	s.alreadyResumedAt = at
+	s.mu.Unlock()
+}
+
 func (s *State) observed(active, paused string, at time.Time) {
 	s.mu.Lock()
 	s.active, s.paused, s.observedAt = active, paused, at.UTC()
@@ -74,6 +85,7 @@ type stateDoc struct {
 	LastAppliedAt    time.Time `json:"lastAppliedAt,omitzero"`
 	ApplyErrors      []string  `json:"applyErrors,omitempty"`
 	BestEffortErrors []string  `json:"bestEffortErrors,omitempty"`
+	AlreadyResumedAt time.Time `json:"alreadyResumedAt,omitzero"`
 }
 
 func (s *State) json() string {
@@ -83,6 +95,7 @@ func (s *State) json() string {
 		LastContract: s.lastContract, LastGeneration: s.lastGeneration, LastMode: s.lastMode, LastAppliedAt: s.lastAppliedAt,
 		ApplyErrors:      append([]string(nil), s.applyErrors...),
 		BestEffortErrors: append([]string(nil), s.bestEffortErrors...),
+		AlreadyResumedAt: s.alreadyResumedAt,
 	}
 	s.mu.Unlock()
 	b, _ := json.Marshal(doc)
@@ -105,20 +118,32 @@ type Display struct {
 	Clock           func() time.Time
 	Log             Logger
 	SelfResumeAfter time.Duration
-	OnSelfResume    func(ctx context.Context) error // Ack.selfResumed 를 남긴다
-	ReadEvery       time.Duration
-	PublishEvery    time.Duration
+	// OnSelfResume 은 pause 를 건 세대(tuple)의 Ack 에 selfResumed 를 남긴다. 그 사이 다른 세대가 Ack 됐으면 남기지 않는다.
+	OnSelfResume func(ctx context.Context, tuple contract.Ack) error
+	// CurrentAck 는 이 Pod 의 현재 Ack 다. 재시작 경로에서 발견한 pause 를 어느 세대에 묶을지 정한다.
+	CurrentAck   func() (contract.Ack, bool)
+	ReadEvery    time.Duration
+	PublishEvery time.Duration
+
+	// pauseMu 는 PAUSE 발행과 자가 RESUME 을 직렬로 만든다. 자가 RESUME 이 방금 나간 새 세대의 PAUSE 를 풀지 않게 한다.
+	pauseMu sync.Mutex
 
 	mu          sync.Mutex
-	pausedSince time.Time // zero 면 재고 있지 않다
+	pausedSince time.Time     // zero 면 재고 있지 않다
+	pausedFor   contract.Ack  // pause 를 건 세대. 같은 세대의 재시도는 시계를 밀지 않는다
+	pendingMark *contract.Ack // 자가 RESUME 뒤 아직 기록하지 못한 selfResumed 의 세대
 	stats       statsDoc
 	lastPublish time.Time
 }
 
-// notePause 는 Applier 가 PAUSE 를 발행한 시각을 알린다(정상 경로의 측정 시작).
-func (d *Display) notePause(at time.Time) {
+// notePause 는 Applier 가 세대 tuple 의 PAUSE 를 발행하는 시각을 알린다. pauseMu 를 잡은 채 부른다.
+// 같은 세대의 재시도는 측정을 다시 시작하지 않는다 — 재시도마다 밀면 자가 RESUME 이 영원히 오지 않는다.
+// 새 세대의 PAUSE 는 Manager 가 살아 있다는 뜻이므로 그 시각부터 다시 잰다.
+func (d *Display) notePause(at time.Time, tuple contract.Ack) {
 	d.mu.Lock()
-	d.pausedSince = at
+	if d.pausedSince.IsZero() || d.pausedFor != tuple {
+		d.pausedSince, d.pausedFor = at, tuple
+	}
 	d.mu.Unlock()
 }
 
@@ -185,6 +210,12 @@ func (d *Display) read(ctx context.Context, now time.Time) {
 	switch {
 	case paused == "yes" && d.pausedSince.IsZero():
 		d.pausedSince = now // 재시작 경로: 실제 시작 시각을 추측하지 않고 발견한 시각부터 잰다
+		d.pausedFor = contract.Ack{}
+		if d.CurrentAck != nil {
+			if a, ok := d.CurrentAck(); ok {
+				d.pausedFor = contract.Ack{ContractVersion: a.ContractVersion, AppliedGeneration: a.AppliedGeneration}
+			}
+		}
 	case paused != "yes":
 		d.pausedSince = time.Time{}
 	}
@@ -220,13 +251,24 @@ func (d *Display) read(ctx context.Context, now time.Time) {
 
 // watchdog 은 pause 가 SelfResumeAfter 를 넘기면 B 로 RESUME 을 보낸다. Manager 부재만 완화한다.
 func (d *Display) watchdog(ctx context.Context, now time.Time) {
+	d.retryMark(ctx)
 	d.mu.Lock()
-	since := d.pausedSince
+	since, tuple := d.pausedSince, d.pausedFor
 	d.mu.Unlock()
 	if since.IsZero() || now.Sub(since) < d.SelfResumeAfter {
 		return
 	}
+	// PAUSE 발행과 직렬로 만든 뒤 다시 확인한다. 그 사이 새 세대의 PAUSE 가 나갔으면 그 pause 는 풀지 않는다.
+	d.pauseMu.Lock()
+	d.mu.Lock()
+	same := d.pausedSince.Equal(since) && d.pausedFor == tuple
+	d.mu.Unlock()
+	if !same {
+		d.pauseMu.Unlock()
+		return
+	}
 	err := d.B.exec(ctx, "RESUME")
+	d.pauseMu.Unlock()
 	if alreadyResumed(err) {
 		// 다른 경로가 먼저 풀었다. 이 Agent 가 푼 것이 아니므로 selfResumed 를 남기지 않는다.
 		d.clearPause()
@@ -241,9 +283,29 @@ func (d *Display) watchdog(ctx context.Context, now time.Time) {
 	}
 	d.clearPause()
 	d.Log.Info("self resumed after pause timeout", "pausedSince", since.UTC())
-	if d.OnSelfResume != nil {
-		if err := d.OnSelfResume(ctx); err != nil && ctx.Err() == nil {
+	d.mu.Lock()
+	d.pendingMark = &tuple
+	d.mu.Unlock()
+	d.retryMark(ctx)
+}
+
+// retryMark 는 아직 남기지 못한 selfResumed 를 다시 기록한다. 실패하면 다음 tick 에 또 시도한다.
+func (d *Display) retryMark(ctx context.Context) {
+	d.mu.Lock()
+	p := d.pendingMark
+	d.mu.Unlock()
+	if p == nil || d.OnSelfResume == nil {
+		return
+	}
+	if err := d.OnSelfResume(ctx, *p); err != nil {
+		if ctx.Err() == nil {
 			d.Log.Error("record selfResumed", err)
 		}
+		return
 	}
+	d.mu.Lock()
+	if d.pendingMark == p {
+		d.pendingMark = nil
+	}
+	d.mu.Unlock()
 }

@@ -29,8 +29,8 @@ func Deployment(in RenderInput, g control.PgBouncerGroup, agentImage string) *ap
 	w, spec := gi.Workload, cr.Spec
 
 	agentEnv := []corev1.EnvVar{
-		{Name: contract.EnvNamespace, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}},
-		{Name: contract.EnvPodName, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
+		{Name: contract.EnvNamespace, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.namespace"}}},
+		{Name: contract.EnvPodName, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.name"}}},
 		{Name: contract.EnvGroup, Value: g.String()},
 		{Name: contract.EnvRole, Value: string(g.Role)},
 		{Name: contract.EnvConfigMap, Value: contract.ConfigMapName(cr.Name, g.String())},
@@ -84,11 +84,11 @@ func Deployment(in RenderInput, g control.PgBouncerGroup, agentImage string) *ap
 	volumes := []corev1.Volume{
 		{Name: contract.VolumeConfig, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 		{Name: contract.VolumeSocket, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
-		{Name: contract.VolumeManagerSecret, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: spec.Secrets.Manager}}},
+		{Name: contract.VolumeManagerSecret, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: spec.Secrets.Manager, DefaultMode: ptr.To(secretDefaultMode)}}},
 	}
 	if spec.Secrets.User != "" {
 		volumes = append(volumes, corev1.Volume{Name: contract.VolumeUserSecret, VolumeSource: corev1.VolumeSource{
-			Secret: &corev1.SecretVolumeSource{SecretName: spec.Secrets.User, Optional: ptr.To(true)}}})
+			Secret: &corev1.SecretVolumeSource{SecretName: spec.Secrets.User, Optional: ptr.To(true), DefaultMode: ptr.To(secretDefaultMode)}}})
 	}
 	for i := range w.Volumes {
 		volumes = append(volumes, *w.Volumes[i].DeepCopy())
@@ -230,8 +230,12 @@ func Service(in RenderInput, g control.PgBouncerGroup) *corev1.Service {
 	gi := in.Groups[g]
 	sel := SelectorLabels(in.CR.Name, g)
 	sel[LabelTraffic] = "true"
-	svc := baseService(in, gi, control.GroupName(in.CR.Name, g), GroupLabels(in.CR.Name, g), sel)
-	return svc
+	if g.Role == control.RoleReader {
+		// reader 그룹은 spec.services.reader 한 벌을 대표 Service 와 공유한다. 고정 nodePort 는 클러스터에 하나뿐이므로
+		// 대표 Service 만 가진다 — 그룹 Service 에도 복사하면 할당이 충돌해 Effects 가 매 tick 실패한다.
+		gi.Service.NodePort, gi.Service.HealthCheckNodePort = nil, nil
+	}
+	return baseService(in, gi, control.GroupName(in.CR.Name, g), GroupLabels(in.CR.Name, g), sel)
 }
 
 // ReaderService 는 대표 reader Service <cr>-reader 다. 편입 그룹이 하나도 없으면 nil 이다(D-98).
@@ -294,7 +298,29 @@ func baseService(in RenderInput, gi GroupInput, name string, labels, selector ma
 	if len(svc.Spec.LoadBalancerSourceRanges) == 0 {
 		svc.Spec.LoadBalancerSourceRanges = nil
 	}
+	defaultServiceSpec(&svc.Spec)
 	return svc
+}
+
+// secretDefaultMode 는 API server 가 Secret volume 에 채우는 기본값(0644)이다. 명시해야 비교가 매 tick 다르지 않다.
+const secretDefaultMode = int32(0o644)
+
+// defaultServiceSpec 은 API server 가 채우는 기본값을 렌더에 명시한다. 그래야 비교가 정확 일치로 되고,
+// CR 에서 값을 지웠을 때 기본값으로 되돌아간다(비교에서 빈 값을 "모름" 으로 건너뛰지 않는다).
+func defaultServiceSpec(s *corev1.ServiceSpec) {
+	if s.SessionAffinity == "" {
+		s.SessionAffinity = corev1.ServiceAffinityNone
+	}
+	if s.InternalTrafficPolicy == nil {
+		s.InternalTrafficPolicy = ptr.To(corev1.ServiceInternalTrafficPolicyCluster)
+	}
+	external := s.Type == corev1.ServiceTypeNodePort || s.Type == corev1.ServiceTypeLoadBalancer
+	if external && s.ExternalTrafficPolicy == "" {
+		s.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyCluster
+	}
+	if s.Type == corev1.ServiceTypeLoadBalancer && s.AllocateLoadBalancerNodePorts == nil {
+		s.AllocateLoadBalancerNodePorts = ptr.To(true)
+	}
 }
 
 // PDB 는 podDisruptionBudget 이 nil 이면 nil 이다. selector 에 LabelTraffic 을 넣지 않는다.

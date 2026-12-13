@@ -180,7 +180,7 @@ func deploymentEqual(cur, want *appsv1.Deployment) bool {
 		}
 	}
 	for i := range ws.Volumes {
-		if cs.Volumes[i].Name != ws.Volumes[i].Name || !equality.Semantic.DeepEqual(cs.Volumes[i].VolumeSource, ws.Volumes[i].VolumeSource) {
+		if cs.Volumes[i].Name != ws.Volumes[i].Name || !equality.Semantic.DeepDerivative(ws.Volumes[i].VolumeSource, cs.Volumes[i].VolumeSource) {
 			return false
 		}
 	}
@@ -189,26 +189,20 @@ func deploymentEqual(cur, want *appsv1.Deployment) bool {
 
 // containerEqual 은 API server 기본값(terminationMessagePath 등)을 보지 않고 우리가 적은 field 만 견준다.
 func containerEqual(a, b *corev1.Container) bool {
-	if a.Name != b.Name || a.Image != b.Image || (b.ImagePullPolicy != "" && a.ImagePullPolicy != b.ImagePullPolicy) {
+	// want(b)가 정한 field 는 모두 같아야 하고, want 가 비운 field 는 API server 기본값을 인정한다(DeepDerivative).
+	// container 전체를 보므로 securityContext·envFrom·lifecycle 같은 사용자 field 의 변경도 수렴한다.
+	// 목록 길이는 따로 본다 — DeepDerivative 는 want 의 빈 slice 를 "모름" 으로 건너뛴다.
+	if len(a.Ports) != len(b.Ports) || len(a.Env) != len(b.Env) || len(a.VolumeMounts) != len(b.VolumeMounts) || len(a.EnvFrom) != len(b.EnvFrom) {
 		return false
 	}
-	if !equality.Semantic.DeepEqual(a.Command, b.Command) || !equality.Semantic.DeepEqual(a.Args, b.Args) {
-		return false
-	}
-	if len(a.Ports) != len(b.Ports) {
-		return false
-	}
-	for i := range b.Ports {
-		if a.Ports[i].Name != b.Ports[i].Name || a.Ports[i].ContainerPort != b.Ports[i].ContainerPort || a.Ports[i].Protocol != b.Ports[i].Protocol {
-			return false
-		}
-	}
-	return equality.Semantic.DeepEqual(a.Env, b.Env) &&
-		equality.Semantic.DeepEqual(a.VolumeMounts, b.VolumeMounts) &&
-		equality.Semantic.DeepEqual(a.Resources, b.Resources) &&
-		probeEqual(a.LivenessProbe, b.LivenessProbe) &&
-		probeEqual(a.ReadinessProbe, b.ReadinessProbe) &&
-		probeEqual(a.StartupProbe, b.StartupProbe)
+	// probe 는 지운 경우도 수렴해야 하므로 따로 본다(readiness 기본값을 렌더가 늘 채운다).
+	// DeepDerivative 는 want 의 int 0 을 "모름" 으로 건너뛰지 않으므로, API server 가 int 기본값을 채우는 probe 는
+	// 떼어 내고 probeEqual 로 따로 본다.
+	wb, ab := *b, *a
+	wb.LivenessProbe, wb.ReadinessProbe, wb.StartupProbe = nil, nil, nil
+	ab.LivenessProbe, ab.ReadinessProbe, ab.StartupProbe = nil, nil, nil
+	return equality.Semantic.DeepDerivative(wb, ab) &&
+		probeEqual(a.LivenessProbe, b.LivenessProbe) && probeEqual(a.ReadinessProbe, b.ReadinessProbe) && probeEqual(a.StartupProbe, b.StartupProbe)
 }
 
 // probeEqual 은 API server 가 채우는 probe 기본값(timeout·success·failure threshold)을 want 가 비워 둔 자리에서는 보지 않는다.
@@ -275,14 +269,16 @@ func serviceEqual(cur, want *corev1.Service) bool {
 	if cp.Name != wp.Name || cp.Port != wp.Port || cp.TargetPort != wp.TargetPort || cp.Protocol != wp.Protocol || cp.NodePort != wp.NodePort {
 		return false
 	}
-	return (w.ExternalTrafficPolicy == "" || c.ExternalTrafficPolicy == w.ExternalTrafficPolicy) &&
-		(w.InternalTrafficPolicy == nil || equality.Semantic.DeepEqual(c.InternalTrafficPolicy, w.InternalTrafficPolicy)) &&
-		(w.SessionAffinity == "" || c.SessionAffinity == w.SessionAffinity) &&
+	// 기본값은 렌더가 명시했다(defaultServiceSpec). 그래서 정확히 견준다 — CR 에서 지운 값도 기본값으로 수렴한다.
+	// 할당값(nodePort·healthCheckNodePort)은 렌더가 비면 서버 값을 잇는다(upsertService).
+	return c.ExternalTrafficPolicy == w.ExternalTrafficPolicy &&
+		equality.Semantic.DeepEqual(c.InternalTrafficPolicy, w.InternalTrafficPolicy) &&
+		c.SessionAffinity == w.SessionAffinity &&
 		(w.SessionAffinityConfig == nil || equality.Semantic.DeepEqual(c.SessionAffinityConfig, w.SessionAffinityConfig)) &&
 		c.HealthCheckNodePort == w.HealthCheckNodePort &&
 		equality.Semantic.DeepEqual(c.LoadBalancerClass, w.LoadBalancerClass) &&
 		equality.Semantic.DeepEqual(c.LoadBalancerSourceRanges, w.LoadBalancerSourceRanges) &&
-		(w.AllocateLoadBalancerNodePorts == nil || equality.Semantic.DeepEqual(c.AllocateLoadBalancerNodePorts, w.AllocateLoadBalancerNodePorts)) &&
+		equality.Semantic.DeepEqual(c.AllocateLoadBalancerNodePorts, w.AllocateLoadBalancerNodePorts) &&
 		equality.Semantic.DeepEqual(c.TrafficDistribution, w.TrafficDistribution)
 }
 

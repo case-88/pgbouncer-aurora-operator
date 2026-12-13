@@ -25,7 +25,7 @@ import (
 )
 
 // k8s 는 TestMain 이 띄운 envtest API server 의 client 다. 조건부 쓰기는 진짜 API server 만 검사한다.
-var k8s client.Client
+var k8s client.WithWatch
 
 func TestMain(m *testing.M) {
 	env := &envtest.Environment{CRDDirectoryPaths: []string{"../../deploy"}, ErrorIfCRDPathMissing: true}
@@ -41,7 +41,7 @@ func TestMain(m *testing.M) {
 			os.Exit(1)
 		}
 	}
-	k8s, err = client.New(cfg, client.Options{Scheme: scheme})
+	k8s, err = client.NewWithWatch(cfg, client.Options{Scheme: scheme})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "client:", err)
 		os.Exit(1)

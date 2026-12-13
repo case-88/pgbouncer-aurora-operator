@@ -51,6 +51,9 @@ type Applier struct {
 	// group·role 은 Env 의 두 값이다. 게시물의 신원과 각각 견준다.
 	group, role string
 
+	// reloadOwed 는 파일을 바꾼 뒤 RELOAD 가 아직 성공하지 않았다는 빚이다. Apply 를 부르는 goroutine 하나만 만진다.
+	reloadOwed bool
+
 	mu          sync.Mutex
 	ack         contract.Ack // 이 Pod 가 마지막으로 보고한 값
 	hasAck      bool         // false 면 이 Pod 는 아직 Ack 가 없다(새 Pod)
@@ -91,11 +94,12 @@ func (a *Applier) Current() (contract.Ack, bool) {
 	return a.ack, a.hasAck
 }
 
-// MarkSelfResumed 는 현재 세대의 Ack 에 selfResumed 를 남긴다. Ack 가 없는 Pod 에는 남길 세대가 없다.
-func (a *Applier) MarkSelfResumed(ctx context.Context) error {
+// MarkSelfResumed 는 tuple 세대의 Ack 에 selfResumed 를 남긴다. 그 사이 다른 세대가 Ack 됐거나 Ack 가 없으면
+// 남길 세대가 없다 — 다음 세대에 붙이면 그 세대가 스스로 풀린 것처럼 보인다.
+func (a *Applier) MarkSelfResumed(ctx context.Context, tuple contract.Ack) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if !a.hasAck || a.ack.SelfResumed {
+	if !a.hasAck || a.ack.SelfResumed || a.ack.ContractVersion != tuple.ContractVersion || a.ack.AppliedGeneration != tuple.AppliedGeneration {
 		return nil
 	}
 	next := a.ack
@@ -167,38 +171,26 @@ func (a *Applier) Apply(ctx context.Context, raw []byte) Outcome {
 		return OutcomeFailed
 	}
 	unchanged := !iniChanged && !ulChanged
+	if !unchanged {
+		// 파일을 바꿨으면 RELOAD 가 성공할 때까지 빚이 남는다. 재시도에서 파일이 "그대로" 가 돼도 생략하지 않는다.
+		a.reloadOwed = true
+	}
+	tuple := contract.Ack{ContractVersion: d.ContractVersion, AppliedGeneration: d.DesiredGeneration}
 
 	// 부가: PAUSE 는 RELOAD 보다 먼저 간다. 실패해도 이 세대를 Ack 할 수 있다.
 	pauseSent := false
 	if d.ApplyMode.Pauses() {
-		var dialErr bool
-		pauseSent, dialErr = true, false
-		if err := pauseFireAndForget(ctx, a.Dial, a.dialTimeout); err != nil {
-			var de *dialError
-			dialErr = errors.As(err, &de)
-			a.state().bestEffortError(err.Error())
-		}
-		if dialErr {
-			pauseSent = false // 연결이 없었으면 PAUSE 는 나가지 않았다
-		} else if a.Display != nil {
-			a.Display.notePause(a.Clock())
-		}
+		pauseSent = a.pause(ctx, tuple)
 	}
 
-	if !a.skipReload(d, cur, has, unchanged) {
+	if a.reloadOwed || !a.skipReload(d, cur, has, unchanged) {
 		if err := a.B.exec(ctx, "RELOAD"); err != nil {
-			if pauseSent {
-				// A 를 닫는 것만으로는 pause 가 풀리지 않는다. 정리 RESUME 의 성패는 실패의 뜻을 바꾸지 않는다.
-				if rerr := a.B.exec(ctx, "RESUME"); rerr != nil {
-					a.state().bestEffortError("cleanup RESUME: " + rerr.Error())
-				} else if a.Display != nil {
-					a.Display.clearPause()
-				}
-			}
+			a.cleanupResume(ctx, pauseSent)
 			a.Log.Error("RELOAD failed", err, log...)
 			a.state().applyError("RELOAD: " + err.Error())
 			return OutcomeFailed
 		}
+		a.reloadOwed = false
 	}
 
 	if d.ApplyMode.Kills() {
@@ -206,7 +198,45 @@ func (a *Applier) Apply(ctx context.Context, raw []byte) Outcome {
 			a.state().bestEffortError("KILL_CLIENT sweep: " + err.Error())
 		}
 	}
-	return a.ackGeneration(ctx, d, log)
+	out := a.ackGeneration(ctx, d, log)
+	if out == OutcomeFailed {
+		// PAUSE 뒤 Ack 를 남기지 못한 것도 실패 경로다. pause 를 남겨 둔 채 재시도하지 않는다.
+		a.cleanupResume(ctx, pauseSent)
+	}
+	return out
+}
+
+// pause 는 PAUSE 를 A 로 보내고 보내졌는지를 돌려준다. 실패해도 이 세대를 Ack 할 수 있다(부가).
+// Display 가 있으면 발행 전에 측정을 시작하고, 자가 RESUME 과 직렬로 만든다.
+func (a *Applier) pause(ctx context.Context, tuple contract.Ack) bool {
+	if a.Display != nil {
+		a.Display.pauseMu.Lock()
+		defer a.Display.pauseMu.Unlock()
+		a.Display.notePause(a.Clock(), tuple)
+	}
+	if err := pauseFireAndForget(ctx, a.Dial, a.dialTimeout); err != nil {
+		a.state().bestEffortError(err.Error())
+		var de *dialError
+		if errors.As(err, &de) {
+			return false // 연결이 없었으면 PAUSE 는 나가지 않았다. 측정은 읽기 loop 가 paused=no 를 보고 비운다
+		}
+	}
+	return true
+}
+
+// cleanupResume 은 PAUSE 를 보낸 세대가 실패할 때 B 로 RESUME 을 보낸다. A 를 닫는 것만으로는 pause 가 풀리지 않는다.
+// 정리의 성패는 실패의 뜻을 바꾸지 않는다.
+func (a *Applier) cleanupResume(ctx context.Context, pauseSent bool) {
+	if !pauseSent {
+		return
+	}
+	if err := a.B.exec(ctx, "RESUME"); err != nil {
+		a.state().bestEffortError("cleanup RESUME: " + err.Error())
+		return
+	}
+	if a.Display != nil {
+		a.Display.clearPause()
+	}
 }
 
 // skipReload 는 D-49 의 두 경우다. 둘 다 파일이 그대로일 때만 성립한다.
@@ -251,6 +281,7 @@ func alreadyResumed(err error) bool {
 // resume 은 B 로 RESUME 을 보낸다. 정확한 "이미 해제됨" 이면 같은 잠금 안에서 fresh SHOW STATE 로
 // active=yes·paused=no 를 확인했을 때만 성공이다.
 func (a *Applier) resume(ctx context.Context) error {
+	verified := false
 	err := a.B.do(ctx, func(c Admin) error {
 		err := c.Exec(ctx, "RESUME")
 		if err == nil || !alreadyResumed(err) {
@@ -262,10 +293,14 @@ func (a *Applier) resume(ctx context.Context) error {
 		}
 		st := stateRows(rows)
 		if st["active"] == "yes" && st["paused"] == "no" {
+			verified = true
 			return nil
 		}
 		return fmt.Errorf("%w; state active=%q paused=%q", err, st["active"], st["paused"])
 	})
+	if verified {
+		a.state().resumedAlready(a.Clock())
+	}
 	if err == nil && a.Display != nil {
 		a.Display.clearPause()
 	}

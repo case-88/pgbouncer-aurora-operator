@@ -10,7 +10,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
@@ -128,6 +130,48 @@ func TestServiceAndPDBRender(t *testing.T) {
 
 var policyPDB = pdbSpec(intstr.FromInt(1))
 
+// 고정 nodePort 는 대표 reader Service 만 갖는다. 추가 reader 그룹 Service 에 복사하면 할당이 충돌한다.
+func TestFixedNodePortOnlyOnRepresentativeService(t *testing.T) {
+	cr := exampleCR(t)
+	cr.Spec.Services.Reader.Type = corev1.ServiceTypeNodePort
+	cr.Spec.Services.Reader.NodePort = ptr.To(int32(30432))
+	cr.Spec.PgBouncer.AdditionalReaders = map[string]v1alpha1.AdditionalReaderSpec{"analytics": {}}
+	in, rj := Merge(cr)
+	if len(rj) != 0 {
+		t.Fatal(rj)
+	}
+	if rs := ReaderService(in); rs.Spec.Ports[0].NodePort != 30432 {
+		t.Fatalf("representative service lost its fixed nodePort: %+v", rs.Spec.Ports)
+	}
+	a := Service(in, control.PgBouncerGroup{Role: control.RoleReader, Name: "analytics"})
+	if a.Spec.Ports[0].NodePort != 0 || a.Spec.HealthCheckNodePort != 0 {
+		t.Fatalf("group service must leave nodePort to the server: %+v", a.Spec.Ports)
+	}
+	if a.Spec.ExternalTrafficPolicy != corev1.ServiceExternalTrafficPolicyCluster {
+		t.Fatalf("NodePort service must render the default externalTrafficPolicy: %q", a.Spec.ExternalTrafficPolicy)
+	}
+}
+
+// CR 에서 지운 Service field 는 API 기본값으로 수렴한다.
+func TestServiceFieldRemovalConverges(t *testing.T) {
+	cr := exampleCR(t)
+	in, _ := Merge(cr)
+	want := Service(in, writerG)
+	cur := want.DeepCopy()
+	cur.Spec.SessionAffinity = corev1.ServiceAffinityClientIP
+	if serviceEqual(cur, want) {
+		t.Fatal("sessionAffinity left over from a removed CR value must not compare equal")
+	}
+	cur = want.DeepCopy()
+	cur.Spec.InternalTrafficPolicy = ptr.To(corev1.ServiceInternalTrafficPolicyLocal)
+	if serviceEqual(cur, want) {
+		t.Fatal("internalTrafficPolicy left over must not compare equal")
+	}
+	if !serviceEqual(want.DeepCopy(), want) {
+		t.Fatal("identical services must compare equal")
+	}
+}
+
 // --- envtest: Effects 1·2번 ---
 
 func TestConvergeWorkloads(t *testing.T) {
@@ -147,16 +191,29 @@ func TestConvergeWorkloads(t *testing.T) {
 	if err := k8s.Get(ctx, client.ObjectKey{Namespace: cr.Namespace, Name: cr.Name + "-reader"}, &rsvc); err != nil {
 		t.Fatal(err)
 	}
-	rv := map[string]string{"dep": dep.ResourceVersion, "svc": rsvc.ResourceVersion}
-
-	// 같은 입력의 두 번째 tick: 허가 없는 그룹은 현재 image 를 잇고 아무것도 쓰지 않는다.
-	if err := e.Effects(ctx, in, control.Decision{Workload: true}, nil, nil); err != nil {
+	// 같은 입력의 두 번째 tick: 허가 없는 그룹은 현재 image 를 잇고 아무 쓰기도 보내지 않는다.
+	// resourceVersion 은 no-op Update 를 잡지 못하므로 쓰기 호출 자체를 센다.
+	var writes []string
+	count := interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, o client.Object, opts ...client.CreateOption) error {
+			writes = append(writes, "create "+o.GetName())
+			return c.Create(ctx, o, opts...)
+		},
+		Update: func(ctx context.Context, c client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
+			writes = append(writes, "update "+o.GetName())
+			return c.Update(ctx, o, opts...)
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, o client.Object, p client.Patch, opts ...client.PatchOption) error {
+			writes = append(writes, "patch "+o.GetName())
+			return c.Patch(ctx, o, p, opts...)
+		},
+	}
+	quiet := Executor{Client: interceptor.NewClient(k8s, count), Clock: e.Clock}
+	if err := quiet.Effects(ctx, in, control.Decision{Workload: true}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	_ = k8s.Get(ctx, client.ObjectKeyFromObject(&dep), &dep)
-	_ = k8s.Get(ctx, client.ObjectKeyFromObject(&rsvc), &rsvc)
-	if dep.ResourceVersion != rv["dep"] || rsvc.ResourceVersion != rv["svc"] {
-		t.Fatalf("idempotent tick rewrote objects: dep %s->%s svc %s->%s", rv["dep"], dep.ResourceVersion, rv["svc"], rsvc.ResourceVersion)
+	if len(writes) != 0 {
+		t.Fatalf("idempotent tick wrote: %v", writes)
 	}
 
 	// listen_port 변경은 container port·probe·targetPort 를 함께 바꾼다.
@@ -197,5 +254,38 @@ func TestConvergeWorkloads(t *testing.T) {
 	_ = k8s.Get(ctx, client.ObjectKeyFromObject(&dep), &dep)
 	if dep.Spec.Template.Spec.Containers[0].Ports[0].ContainerPort != 6434 {
 		t.Fatal("the writer after a skipped group must still converge")
+	}
+}
+
+// 사용자 입력이 바뀐 Deployment 는 수렴 대상이다: Secret 이름, env fieldPath, sidecar securityContext.
+func TestDeploymentEqualSeesUserChanges(t *testing.T) {
+	cr := exampleCR(t)
+	in, _ := Merge(cr)
+	base := Deployment(in, writerG, "agent:v1")
+	if !deploymentEqual(base.DeepCopy(), base) {
+		t.Fatal("identical deployments must compare equal")
+	}
+	cr2 := cr.DeepCopy()
+	cr2.Spec.Secrets.Manager = cr.Spec.Secrets.Manager + "-b"
+	in2, _ := Merge(cr2)
+	if deploymentEqual(base, Deployment(in2, writerG, "agent:v1")) {
+		t.Fatal("a manager secret rename must update the deployment")
+	}
+	cur := base.DeepCopy()
+	for i, e := range cur.Spec.Template.Spec.Containers[1].Env {
+		if e.ValueFrom != nil && e.ValueFrom.FieldRef != nil {
+			cur.Spec.Template.Spec.Containers[1].Env[i].ValueFrom.FieldRef.FieldPath = "spec.nodeName"
+			break
+		}
+	}
+	if deploymentEqual(cur, base) {
+		t.Fatal("an env fieldPath change must update the deployment")
+	}
+	cur = base.DeepCopy()
+	cur.Spec.Template.Spec.Containers[0].SecurityContext = nil
+	want := base.DeepCopy()
+	want.Spec.Template.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{RunAsNonRoot: ptr.To(true)}
+	if deploymentEqual(cur, want) {
+		t.Fatal("a container field set in the CR must converge")
 	}
 }

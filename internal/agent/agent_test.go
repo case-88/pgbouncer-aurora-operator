@@ -448,7 +448,7 @@ func TestSelfResume(t *testing.T) {
 	f := newFixture(t, &contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 2})
 	now := time.Unix(1000, 0)
 	f.disp.Clock = func() time.Time { return now }
-	f.disp.OnSelfResume = f.app.MarkSelfResumed
+	f.disp.OnSelfResume, f.disp.CurrentAck = f.app.MarkSelfResumed, f.app.Current
 	paused := "yes"
 	f.dial.rows = func(sql string) []map[string]string {
 		if sql == "SHOW STATE" {
@@ -491,7 +491,7 @@ func TestApplyAndDisplayConcurrently(t *testing.T) {
 		defer wg.Done()
 		for i := 0; i < 50; i++ {
 			f.disp.tick(ctx)
-			f.disp.notePause(time.Unix(0, 0))
+			f.disp.notePause(time.Unix(0, 0), contract.Ack{ContractVersion: contract.Version, AppliedGeneration: int64(i)})
 		}
 	}()
 	for g := int64(2); g < 30; g++ {
@@ -629,5 +629,82 @@ func TestReadEnv(t *testing.T) {
 	_, err = ReadEnv(func(string) string { return "" })
 	if err == nil || strings.Count(err.Error(), "is required") != 6 {
 		t.Fatalf("all six required names must be reported: %v", err)
+	}
+}
+
+// PAUSE 뒤 Ack 저장이 실패해도 pause 를 남기지 않고, 같은 세대의 재시도는 자가 해제 시계를 밀지 않는다.
+func TestAckFailureAfterPauseResumes(t *testing.T) {
+	f := newFixture(t, &contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 1})
+	f.acks.err = errors.New("apiserver unavailable")
+	ctx := context.Background()
+	if out := f.app.Apply(ctx, encode(t, desired(2, contract.ApplyPauseReloadResume))); out != OutcomeFailed {
+		t.Fatalf("outcome %s", out)
+	}
+	if got := strings.Join(sqls(f.rec.all()), ","); got != "PAUSE,RELOAD,RESUME" {
+		t.Fatalf("a failed ack after PAUSE must send a cleanup RESUME: %s", got)
+	}
+
+	// 정리 RESUME 마저 실패한 채 재시도하면 측정 시작 시각은 첫 PAUSE 그대로다.
+	f.dial.exec = func(_ context.Context, _ int, sql string) error {
+		if sql == "RESUME" {
+			return errors.New("socket gone")
+		}
+		return nil
+	}
+	now := time.Unix(1000, 0)
+	f.app.Clock = func() time.Time { return now }
+	f.app.Apply(ctx, encode(t, desired(2, contract.ApplyPauseReloadResume)))
+	first := f.disp.pausedSince
+	now = now.Add(30 * time.Second)
+	f.app.Apply(ctx, encode(t, desired(2, contract.ApplyPauseReloadResume)))
+	if !f.disp.pausedSince.Equal(first) {
+		t.Fatalf("a retry of the same tuple moved the self-resume clock: %v -> %v", first, f.disp.pausedSince)
+	}
+	f.app.Apply(ctx, encode(t, desired(3, contract.ApplyPauseReloadResume)))
+	if !f.disp.pausedSince.Equal(now) {
+		t.Fatal("a new paused generation must restart the measurement")
+	}
+}
+
+// 파일을 바꾼 뒤 RELOAD 가 실패하면, 재시도에서 파일이 그대로여도 RELOAD 를 생략하지 않는다.
+func TestReloadOwedAfterFailure(t *testing.T) {
+	f := newFixture(t, nil) // Ack 없는 새 Pod: marker 가 같은 세대면 RELOAD 생략 조건이 선다
+	d := desired(1, contract.ApplyReload)
+	f.app.Marker = Marker{ContractVersion: d.ContractVersion, DesiredGeneration: d.DesiredGeneration}
+	fail := true
+	f.dial.exec = func(_ context.Context, _ int, sql string) error {
+		if sql == "RELOAD" && fail {
+			return errors.New("socket not ready")
+		}
+		return nil
+	}
+	ctx := context.Background()
+	if out := f.app.Apply(ctx, encode(t, d)); out != OutcomeFailed {
+		t.Fatalf("outcome %s", out)
+	}
+	fail = false
+	if out := f.app.Apply(ctx, encode(t, d)); out != OutcomeAcked {
+		t.Fatalf("retry outcome %s", out)
+	}
+	if n := strings.Count(strings.Join(sqls(f.rec.all()), ","), "RELOAD"); n != 2 {
+		t.Fatalf("RELOAD count = %d: the retry must not skip the owed reload", n)
+	}
+}
+
+// 자가 해제 기록은 pause 를 건 세대에만 붙는다.
+func TestSelfResumeMarksOnlyItsTuple(t *testing.T) {
+	f := newFixture(t, &contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 3})
+	ctx := context.Background()
+	if err := f.app.MarkSelfResumed(ctx, contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if a, _ := f.app.Current(); a.SelfResumed {
+		t.Fatal("selfResumed attached to a later generation")
+	}
+	if err := f.app.MarkSelfResumed(ctx, contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if a, _ := f.app.Current(); !a.SelfResumed {
+		t.Fatal("selfResumed not recorded for its own generation")
 	}
 }

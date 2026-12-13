@@ -60,7 +60,7 @@ func run(opt config.Agent, env agent.Env) error {
 	if err != nil {
 		return fmt.Errorf("kubernetes client: %w", err)
 	}
-	k := agent.ClientKube{Client: cs}
+	k := agent.ClientKube{Client: cs, Log: log}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()

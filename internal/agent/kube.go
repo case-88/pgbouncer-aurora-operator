@@ -31,6 +31,9 @@ type Kube interface {
 // ClientKube 는 Kube 의 client-go 구현이다.
 type ClientKube struct {
 	Client kubernetes.Interface
+	// Log 는 watch 를 열지 못한 이유를 남긴다. 같은 이유가 이어지면 한 번만 남긴다 — RBAC 누락 같은 원인이
+	// 1초 재시도 속에 조용히 묻히면 init 이 로그 한 줄 없이 Init 에 머문다. nil 이면 남기지 않는다.
+	Log Logger
 }
 
 // watchRetry 는 Get 실패나 watch 오류 뒤 다시 시작하기까지의 간격이다.
@@ -44,6 +47,7 @@ func (k ClientKube) WatchConfigMap(ctx context.Context, namespace, name string, 
 		opts.FieldSelector = sel
 		return cms.Watch(wctx, opts)
 	}
+	lastReason := ""
 	for {
 		rv, err := k.start(ctx, namespace, name, sel, onData)
 		if err == nil && rv != "" {
@@ -52,6 +56,14 @@ func (k ClientKube) WatchConfigMap(ctx context.Context, namespace, name string, 
 		if ctx.Err() != nil {
 			return nil
 		}
+		reason := ""
+		if err != nil {
+			reason = err.Error()
+		}
+		if reason != lastReason && reason != "" && k.Log != nil {
+			k.Log.Error("watch group config map; retrying", err, "configMap", name)
+		}
+		lastReason = reason
 		t := time.NewTimer(watchRetry)
 		select {
 		case <-ctx.Done():
