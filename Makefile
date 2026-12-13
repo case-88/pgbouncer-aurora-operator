@@ -39,3 +39,8 @@ check: generate test diagrams ## 생성물이 최신인지까지 확인한다
 deploy-manifests: ## CRD 와 Manager 를 설치한다(server-side apply, CRD 크기 때문). IMAGE 를 manifest 에 넣는다
 	kubectl apply --server-side -f deploy/crd.yaml
 	sed 's#image: IMAGE#image: $(IMAGE)#' deploy/manager.yaml | kubectl apply -f -
+
+# AWS Emulator 를 상대로 RDS 어댑터·회차를 돌린다. emulator 를 띄우고 AWS_ENDPOINT_URL 등을 맞춘 뒤 실행한다.
+.PHONY: test-emulator
+test-emulator:
+	go test -tags emulator -count=1 -run Emulator ./internal/observe/rds/
