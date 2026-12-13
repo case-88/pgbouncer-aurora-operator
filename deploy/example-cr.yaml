@@ -1,0 +1,60 @@
+# §5.15 · 1차 설계(configuration.md)의 예시 CR 그대로다. api/v1alpha1 테스트가 이 내용이 CRD 검증을 통과하는지 본다.
+# spec.pgbouncer.image 와 spec.agent.image 는 사용자 환경의 저장소로 바꾼다. agent.image 를 비우면 Manager 이미지를 쓴다.
+apiVersion: pgbouncer-aurora.io/v1alpha1
+kind: PgBouncerAurora
+metadata:
+  name: orders
+  namespace: db
+spec:
+  secrets:
+    manager: orders-manager
+    user: orders-user
+  discovery:
+    clusterName: orders-aurora
+    endpointDomain: abc.ap-northeast-2.rds.amazonaws.com
+    port: 5432
+    database: postgres
+    sslMode: verify-full
+  agent:
+    image: ghcr.io/imweb/pgbouncer-agent:v0.3.0
+    logFormat: plain
+    upgradePolicy: rollout
+    upgradeWindow: "0 3 * * *"
+    selfResumeAfter: 1m
+    podReclaimTimeout: 5m
+  pgbouncer:
+    image: ghcr.io/imweb/pgbouncer:1.24
+    replicas: 2
+    config:
+      pgbouncer:
+        pool_mode: transaction
+        listen_port: "6432"
+      databases:
+        "*": {}
+      users: {}
+    writer:
+      replicas: 2
+    reader:
+      replicas: 4
+  services:
+    writer:
+      type: ClusterIP
+      port: 6432
+    reader:
+      type: ClusterIP
+      port: 6432
+  topologyPolicy:
+    unhealthyThreshold: 3
+    unhealthyAfter: 5s
+    healthyThreshold: 2
+    healthyAfter: 5s
+    missingThreshold: 3
+    missingAfter: 30s
+    writerIsAlsoReader: false
+    dropOldWriterConnections: false
+    bluegreen:
+      enabled: true
+      switchTimeout: 2m
+      switchResumeTimeout: 30s
+      dropBlueConnections: true
+      suspendBlueWriteConnections: true

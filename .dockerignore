@@ -1,0 +1,7 @@
+.git
+.blueprint
+.docs
+hack/diagrams.py
+hack/diagrams.sh
+test
+*.md

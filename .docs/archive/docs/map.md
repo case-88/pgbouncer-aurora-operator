@@ -27,7 +27,7 @@
 | `bluegreen.go` *(예정)* | Blue/Green 판정 | [bluegreen.md](bluegreen.md) |
 | `upgrade.go` *(예정)* | agent 업그레이드 판정 | [upgrade.md](upgrade.md) |
 
-**`<시나리오>.go` ↔ `<시나리오>.md`는 1:1이다** (E3, [README.md](README.md)). 시나리오를 추가하면 파일과 문서가 함께 생긴다.
+**`<시나리오>.go` ↔ `<시나리오>.md`는 1:1이다** (E3, [README.md](PostgreSQL/pgBouncer/new-pgbouncer-aurora-operator/docs/archive/docs/README.md)). 시나리오를 추가하면 파일과 문서가 함께 생긴다.
 
 **export하는 함수는 `Decide` 하나다** — `TestControlExportsOneFunction`이 잠근다.
 
@@ -166,7 +166,7 @@ CR status 만 읽는다. **판정하지 않는다.**
 
 **`types.go` 하나로 두지 않는다.** 지금 449 줄인데 **status 가 아직 비어 있다** — crd.md 의 네 갈래와 [control-status.md](control-status.md)의 커서를 넣으면 그 배가 된다.
 
-**나누는 축은 크기가 아니라 소유 문서다.** 지금은 한 파일을 세 문서가 나눠 소유하고 있어서, 커서 타입을 고칠 때 워크로드 표면과 같은 파일을 열게 된다 — 문서 1:1 규칙([README.md](README.md))이 여기서만 깨져 있었다.
+**나누는 축은 크기가 아니라 소유 문서다.** 지금은 한 파일을 세 문서가 나눠 소유하고 있어서, 커서 타입을 고칠 때 워크로드 표면과 같은 파일을 열게 된다 — 문서 1:1 규칙([README.md](PostgreSQL/pgBouncer/new-pgbouncer-aurora-operator/docs/archive/docs/README.md))이 여기서만 깨져 있었다.
 
 ### 그 밖
 
@@ -202,7 +202,7 @@ deploy/manager.yaml          operator Deployment
 
 1. **어느 패키지인가** — [boundaries.md](boundaries.md)의 금지 목록이 답을 좁힌다
 2. **이 표에 줄을 더한다** — 담당 한 줄과 정본 문서
-3. **`<패키지>-<파일>.md`가 필요한가** — 시그니처에 담기지 않는 근거가 있으면 만든다 ([README.md](README.md))
+3. **`<패키지>-<파일>.md`가 필요한가** — 시그니처에 담기지 않는 근거가 있으면 만든다 ([README.md](PostgreSQL/pgBouncer/new-pgbouncer-aurora-operator/docs/archive/docs/README.md))
 
 **진입점은 `main` 하나씩이고 로직이 없다.** 플래그 파싱은 `internal/config`, 배선은 `internal/runtime` 과 `internal/agent` 다 — `main` 에 든 것은 테스트할 방법이 없다.
 

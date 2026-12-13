@@ -82,6 +82,12 @@
 
 `database/example-pg`를 관리한다고 가정한다. `Manager`는 Aurora와 Kubernetes를 계속 관측하지만, 관측 결과가 하나 도착할 때마다 즉시 PgBouncer 설정을 바꾸지 않는다. 서로 다른 시각의 결과를 한꺼번에 해석하면 쓰기·읽기 역할이 같은 틱 안에서도 모순될 수 있기 때문이다.
 
+이 문서의 실행 경계를 먼저 고정한다. `runtime`은 CR 하나의 수명과 직렬 tick을 소유한다. `control`은 tick 시작 때 고정한 입력 사본인 `Snapshot`을 질문별 판단 근거인 Evidence로 정제하고, 그 tick의 최종 결과인 `Decision`을 한 번 만든다. Decision 안의 `ObservationPlan`은 다음에 유지할 관측 주체·주기·정책을 담는다.
+
+`observe.Coordinator`는 runtime 안에서 ObservationPlan과 discovery 결과를 실제 worker 집합에 반영하는 주체다. `lane`은 현재 source와 Blue/Green target의 관측 수명을 구분하고, `subscription`은 인스턴스의 이름 또는 IP 좌표 하나를 직접 확인하는 monitor 단위다. 대상별 최근 결과는 `cache slot` 하나에 완성된 값으로 교체한다.
+
+관측 회차가 시작되면 `StartedAt`, 성공이나 완료된 실패가 반환되면 `ObservedAt`을 기록한다. deadline 뒤에도 ObservedAt이 없으면 결과 없는 worker stall이며, timeout 안에 오류로 반환됐으면 완료된 실패 관측이다.
+
 전체 흐름은 입력, 시간 예산, 상태와 실패 경계를 함께 보면 다음과 같다.
 
 ```text
@@ -120,7 +126,7 @@ PostgreSQL 관측 1회의 연결·쿼리·해당 회차 DNS
         → 다음 tick이 실제 상태를 다시 읽음
 ```
 
-`--postgres-timeout`의 옵션 이름과 기본값, 한 PostgreSQL 관측 회차의 정확한 뜻은 [operations.md](operations.md)가 정본이다. 이 예산은 RDS API, Kubernetes 읽기·쓰기, control tick 전체와 Agent의 PgBouncer 명령에는 적용하지 않는다. 각 사용 지점의 연결 구조는 아래에서 다시 표시한다.
+`--postgres-timeout`의 이름·기본값과 한 PostgreSQL 관측 회차의 정확한 범위는 [operations.md의 Tick과 관측](operations.md#tick과-관측)이 소유한다. 이 예산은 RDS API, Kubernetes 읽기·쓰기, control tick 전체와 Agent의 PgBouncer 명령에는 적용하지 않는다. 각 사용 지점의 연결 구조는 아래에서 다시 표시한다.
 
 # 실행 주체와 가속 모드를 먼저 본다
 
@@ -128,7 +134,7 @@ PostgreSQL 관측 1회의 연결·쿼리·해당 회차 DNS
 
 ## 수명과 소유권
 
-관측 주체의 수명은 누가 시작·종료하고 어느 범위의 상태를 소유하는지를 정한다. 이 경계를 나누지 않으면 CR 하나의 삭제가 leader 공용 RDS 관측을 멈추거나, 반대로 끝난 CR의 PostgreSQL worker가 살아남을 수 있으므로 다음 구조로 소유권을 고정한다.
+관측 주체의 수명은 누가 시작·종료하고 어느 범위의 상태를 소유하는지를 정한다. 이 경계를 나누지 않으면 CR 하나의 삭제가 leader 공용 RDS 관측을 멈추거나, 반대로 끝난 CR의 PostgreSQL worker가 살아남을 수 있다.
 
 ```text
 Manager replicas 전부
@@ -137,10 +143,10 @@ Manager replicas 전부
 
 Lease leader
 ├─ 중앙 RDSWorker                         leader 수명에 하나
-│  ├─ managed[CR]                         조회 대상 등록
-│  ├─ wanted[CR]                          당겨진 갱신의 시작 시각 하한
+│  ├─ managed[CR]                         현재 leader가 RDS 결과를 나눠 줄 CR 등록
+│  ├─ wanted[CR]                          이 시각 뒤에 시작한 새 RDS 회차가 필요하다는 하한
 │  └─ CR별 rds cache slot                 벌크 결과를 나눠 게시
-├─ Agent 교체 벽시계 scheduler             다음 허가 시각까지 잠듦
+├─ Agent 교체 scheduler                    startup·cron 허가 사건을 다음 예약 시각에 전달
 └─ CR별 runtime
    ├─ control tick                        CR마다 직렬
    └─ observe.Coordinator                 observe 소속, 수명은 runtime이 소유
@@ -152,60 +158,32 @@ Lease leader
 
 `RDSWorker`는 CR별 `observe.Coordinator`에 속하지 않는다. 리전 단위 벌크 조회를 모든 CR이 공유하기 때문이다. runtime은 CR 수명과 직렬 tick을 소유하고, 그 수명 안에서 `observe.Coordinator`를 만들고 닫는다.
 
-PostgreSQL 연결 워커 셋은 공통 연결 골격을 사용한다. DNS resolve는 별도 실행 주체가 아니다. Blue/Green 모드의 `source`·`target` discovery가 SQL에 성공한 회차에만 그 결과의 member hostname을 한 번 resolve하고, topology와 member IP 좌표를 한 generation으로 게시한다. control은 모드·주기·부재 임계값을 `ObservationPlan`으로 결정한다. runtime은 CR status 커밋이 성공한 뒤 그 plan을 전달하며, `observe.Coordinator`는 완성된 generation과 함께 기계적으로 적용할 뿐 writer·시나리오·임계값을 판단하지 않는다.
+PostgreSQL 연결 worker는 같은 골격을 쓴다. 골격은 한 회차 deadline, 연결 수명, 실패 뒤 backoff, 완료 결과의 cache 교체와 동기 종료를 공통으로 제공한다. DNS resolve는 별도 실행 주체가 아니다. Blue/Green source·target discovery가 SQL에 성공한 회차에만 그 결과의 member hostname을 한 번 resolve하고, topology와 member IP 좌표를 한 discovery generation으로 게시한다.
+
+control은 모드·주기·부재 임계값을 ObservationPlan으로 결정한다. runtime은 CR status 커밋이 성공한 뒤 그 plan을 Coordinator에 전달한다. Coordinator는 plan에 맞춰 discovery·metadata worker를 시작·종료하고, 완성된 discovery generation에서 monitor subscription을 만들거나 제거한다. writer·시나리오·임계값은 판단하지 않는다.
 
 ## 주체별 평상시·준비·전환 주기
 
-Blue/Green 전환에서 빨라지는 것은 `monitor`, 메타데이터와 control tick이다. Discovery와 DNS의 관계, 각 옵션의 기본값과 시간 정의는 [operations.md](operations.md)가 정본이다. 아래 표와 그림은 그 기본값이 각 실행 주체에 적용되는 위치를 보여 주며, DNS에는 별도 주기가 없다.
+Blue/Green 전환에서 빨라지는 것은 monitor, metadata와 control tick이다. Discovery와 DNS의 관계, 각 옵션의 기본값과 시간 정의는 [operations.md의 Tick과 관측](operations.md#tick과-관측)이 소유한다. 아래 표는 그 기본값이 각 실행 주체에 적용되는 위치를 보여 주며 DNS에는 별도 주기가 없다. 일반 writer 장애 조치 창에서 어느 worker가 빨라지는지는 [reader·writer 시나리오](reader-writer-scenarios.md)가 소유한다.
 
 
 | 주체                  | 평상시             | Blue/Green 준비   | 전환 창            | 모드가 바뀔 때                             |
 | ------------------- | ---------------: | ---------------: | ---------------: | ------------------------------------ |
-| source discovery    | SQL 3초          | SQL 3초          | SQL 3초          | 같은 deployment의 start generation 유지   |
-| target discovery    | 없음              | SQL 3초          | SQL 3초          | 준비 진입 때 시작, 준비 해제 때 종료               |
-| `monitor`           | 10초             | 1초              | 100밀리초          | discovery generation에서 worker 집합 동기화 |
-| Blue/Green metadata | 기능을 켰을 때 60초    | 1초              | 100밀리초          | 동기 종료·재시작하되 cache slot 유지            |
-| 중앙 `RDSWorker`      | 5분 + 시작·등록 직후   | 필요할 때 `Refresh` | 필요할 때 `Refresh` | 주기를 바꾸지 않고 같은 전역 회차를 앞당김             |
-| Kubernetes Informer | watch           | watch           | watch           | 가속 모드 없음                             |
-| `control` tick      | 1초              | 1초              | 100밀리초          | `Decision.NextTick`을 runtime이 그대로 예약 |
-| Agent 교체 scheduler  | 다음 cron 발생까지 대기 | 같음              | 같음              | 폴링 주기 없음                             |
+| source discovery    | SQL 3초          | SQL 3초          | SQL 3초          | 같은 deployment에서 처음 완성한 topology·member IP 묶음인 start generation을 유지 |
+| target discovery    | 없음              | SQL 3초          | SQL 3초          | 준비 진입 때 시작하고 준비 해제 때 종료 |
+| monitor             | 10초             | 1초              | 100밀리초          | 최신 discovery generation의 이름·IP 좌표에 맞춰 subscription을 시작·종료 |
+| Blue/Green metadata | 기능을 켰을 때 60초    | 1초              | 100밀리초          | 연결 대상이나 주기가 바뀌면 worker를 동기 종료·재시작하고 마지막 완료 결과 slot은 유지 |
+| 중앙 RDSWorker      | 5분 + 시작·등록 직후   | 필요할 때 `Refresh` | 필요할 때 `Refresh` | RDS 주기는 바꾸지 않고 After보다 뒤에 시작할 전역 회차를 한 번 앞당김 |
+| Kubernetes Informer | watch           | watch           | watch           | 가속 모드 없음 |
+| control tick        | 1초              | 1초              | 100밀리초          | Decision의 `NextTick` 간격을 runtime이 해석하지 않고 예약 |
+| Agent 교체 scheduler | 다음 cron 발생까지 대기 | 같음              | 같음              | 독립 polling 없이 startup·cron 허가 시각에만 runtime을 깨움 |
 
 
-평상시 source discovery는 SQL topology만 게시한다. Blue/Green 모드의 두 lane은 성공한 SQL 회차마다 그 결과의 member hostname을 같은 회차에서 한 번 resolve한다. SQL이 실패하면 DNS를 실행하지 않고 직전 성공 generation을 유지한다.
+가속 여부는 worker가 CR이나 cursor를 읽어 정하지 않는다. control은 모드와 필요한 lane을 ObservationPlan에, 다음 판단 간격을 Decision의 `NextTick`에 담는다. 실제 member 주소와 기대 인스턴스는 plan에 열거하지 않는다.
 
-```text
-평상시
-observe.Coordinator
-├─ source discovery
-│  └─ SQL topology                                    3s
-├─ source name monitor[*]                             10s
-└─ Blue/Green metadata                                기능을 켠 경우 60s
+Coordinator는 커밋된 plan으로 discovery·metadata worker를 먼저 맞춘다. discovery가 완성된 generation을 게시하면 그 generation의 이름·IP 좌표를 최신 plan의 monitor 정책과 합쳐 subscription 집합을 만든다. 현재 집합과 비교해 새 좌표는 시작하고, 연결 재료가 바뀐 좌표는 교체하며, 더 이상 필요 없는 좌표는 동기 종료한다.
 
-Blue/Green 준비
-observe.Coordinator
-├─ source discovery                                   3s
-│  └─ SQL 성공 → 그 결과의 hostname DNS 한 번 → generation
-├─ target discovery                                   3s
-│  └─ SQL 성공 → 그 결과의 hostname DNS 한 번 → generation
-├─ source·target 이름/IP monitor[*]                    1s
-└─ Blue/Green metadata                                1s
-
-Blue/Green 전환 창
-├─ source·target discovery                            3s 유지
-│  └─ 성공한 SQL 회차에서만 DNS 한 번
-├─ monitor                                            100ms
-├─ metadata                                           100ms
-└─ control tick                                       100ms
-
-일반 writer failover 창
-└─ 평상시 worker 집합 유지
-   ├─ monitor                                         100ms
-   ├─ source discovery                                3s
-   ├─ target discovery                                만들지 않음
-   └─ control tick                                    100ms
-```
-
-가속 여부는 worker가 CR이나 cursor를 읽어 정하지 않는다. `control`이 모드와 필요한 lane을 `ObservationPlan`에, 다음 판단 시각을 `Decision.NextTick`에 담는다. 실제 member 주소와 기대 인스턴스는 plan에 열거하지 않는다. `observe.Coordinator`가 완성된 discovery generation에서 기계적으로 투영한다.
+`Decision`이 담는 관측 계획과 status 커밋 뒤 전달 순서는 다음 그림과 같다. 주기의 값은 위 표에 있으므로 여기서 다시 적지 않고, 값이 놓이는 자리만 보여 준다.
 
 ```text
 Snapshot
@@ -213,14 +191,14 @@ Snapshot
    ▼
 Decide
    ├─ ObservationPlan
-   │    ├─ source discovery  Mode=normal|bluegreen, Every=3s
-   │    ├─ target discovery  없음 또는 Mode=bluegreen, Every=3s
-   │    ├─ monitor policy    Every=10s|1s|100ms
-   │    └─ metadata          Every=60s|1s|100ms
-   ├─ RefreshRDS{After} 또는 없음
-   └─ NextTick=1s|100ms
-          │
-          ▼
+   │    ├─ source discovery  Mode와 Every
+   │    ├─ target discovery  없음 또는 Mode와 Every
+   │    ├─ monitor policy    Every
+   │    └─ metadata          Every
+   ├─ RefreshRDS{After}      After보다 뒤에 시작한 RDS 회차가 필요할 때
+   └─ NextTick               runtime이 예약할 다음 판단 간격
+   │
+   ▼
 status 커밋 성공
    ├─ observe.Coordinator.Sync(ObservationPlan)
    ├─ RDSWorker.Refresh(cr, After)          필요할 때만, 기다리지 않음
@@ -235,7 +213,7 @@ status 커밋 성공
 
 ## `SQL discovery`는 Aurora 구성원을 찾는다
 
-`SQL discovery`는 현재 cluster endpoint를 보는 `source` lane과 Blue/Green 대상 cluster endpoint를 보는 `target` lane으로 나뉜다. 각 lane의 worker 하나가 쓰기·읽기 cluster endpoint 두 곳에 동시에 질의한다. 평상시에는 SQL topology만 게시한다. Blue/Green 모드에서는 성공한 SQL 결과의 member endpoint만 같은 회차에서 한 번 resolve하고, topology와 member IP 좌표를 한 generation으로 게시한다.
+SQL discovery는 현재 cluster endpoint를 보는 `source` lane과 Blue/Green 대상 cluster endpoint를 보는 `target` lane으로 나뉜다. 각 lane의 worker 하나가 쓰기·읽기 cluster endpoint 두 곳에 동시에 질의한다. 평상시에는 SQL topology만 게시한다. Blue/Green 모드에서는 성공한 SQL 결과의 member endpoint만 같은 회차에서 한 번 resolve하고, topology와 member IP 좌표를 한 **discovery generation**으로 게시한다.
 
 ```text
 쓰기 엔드포인트가 답함   -> 그 결과 사용
@@ -245,17 +223,17 @@ status 커밋 성공
 
 두 엔드포인트를 별도 워커로 두면 관측 시각이 달라져 “어느 쪽이 더 최근인가”라는 추가 판단이 생긴다. 그래서 같은 회차에 얻은 두 결과 중 하나를 고르는 lane별 worker 하나를 둔다.
 
-### discovery 결과는 의미와 실제 연결 좌표를 함께 만든다
+### discovery 결과는 관측 신원과 연결 재료를 함께 만든다
 
-discovery가 만든 member target에는 두 종류의 정보가 있다.
+SQL 결과의 member 하나는 “무엇을 확인하는가”와 “어디로 연결하는가”를 함께 가진다.
 
 ```text
-의미   {lane, member, coordinate}
-       coordinate = {kind=name|ip, address}
-       어떤 Aurora 인스턴스의 어느 주소를 확인하는가
+관측 신원   {lane, member, coordinate}
+            coordinate = {kind=name|ip, address}
+            어떤 Aurora 인스턴스의 어느 이름·IP를 확인하는가
 
-대상   {address, port, database, TLS, auth}
-       monitor가 실제로 어디에 연결하는가
+연결 재료   {address, port, database, TLS, auth}
+            monitor가 그 좌표에 실제로 연결할 값
 ```
 
 평상시 source member에는 인스턴스 endpoint 이름 좌표만 만든다. Blue/Green 준비에서는 source와 target member 모두 이름과 IP 좌표를 만든다. 이름과 IP가 실제로 같은 문자열일 수 없지만 `kind`도 key에 넣어 두 좌표의 의미를 명시한다.
@@ -282,16 +260,18 @@ WHERE ( last_update_timestamp >= NOW() - INTERVAL '5 minutes'
    OR session_id = 'MASTER_SESSION_ID' );
 ```
 
+`durable_lsn`과 `cpu`는 원본 Aurora 행을 운영 표시·문제 분석에 보존하기 위해 읽는다. writer·reader 선택, health와 전환 판단에는 `server_id`, `role`과 `last_update_timestamp`만 사용한다.
+
 결과에는 다음이 들어간다.
 
 - 이번 회차가 실제로 실행됐는지와 오류
 - 결과를 준 endpoint가 쓰기 쪽인지 읽기 쪽인지
-- 유일한 writer와 정렬된 reader 목록
+- 유일한 writer와 reader 후보 집합(그룹별 게시 목록은 이 후보에서 뽑는다)
 - `server_id`로 만든 instance endpoint와 그 회차의 port
 - 원본 행과 관측 시각
 - 직전 성공 회차에는 있었지만 이번 성공 회차에 보이지 않은 인스턴스의 연속 부재 횟수와 최초 부재 시각
-- Blue/Green 모드라면 같은 성공 회차에서 만든 topology와 member IP 좌표
-- member endpoint별 이름 좌표와 같은 회차에서 resolve에 성공한 IP 좌표
+- Blue/Green 모드라면 같은 성공 회차의 topology와 member IP 좌표를 묶은 discovery generation
+- 그 generation에서 monitor subscription으로 만들 member별 이름 좌표와 resolve에 성공한 IP 좌표
 
 `MASTER_SESSION_ID` 행이 하나일 때만 쓰기 인스턴스를 확정한다. 없거나 둘 이상이면 임의로 하나를 고르지 않는다.
 `SQL discovery`는 응답한 연결의 인스턴스 신원을 따로 묻지 않는다. 어느 cluster endpoint가 답했든 성공 결과의 유일한 master 행이 writer 권위다. 여기서 만든 writer·reader는 후보이며, 실제 backend 포함 여부는 `monitor`, 게이트와 시나리오가 정한다.
@@ -336,7 +316,7 @@ Checked=true
     이번 회차가 끝났고 결과가 확정됨
 ```
 
-오류가 있는 결과의 writer·reader 목록은 판단에 사용하지 않는다. 원본 행은 운영 표시와 문제 분석을 위해 반환된 순서 그대로 보존한다. 결정적인 정렬은 파생한 reader 이름 목록에만 적용하고 원본 행을 바꾸지 않는다.
+오류가 있는 결과의 writer·reader 목록은 판단에 사용하지 않는다. 원본 행은 운영 표시와 문제 분석을 위해 반환된 순서 그대로 보존한다. 결정적인 정렬은 그룹별로 파생한 reader 이름 목록에만 적용하고 원본 행을 바꾸지 않는다.
 
 `last_update_timestamp`는 응답한 인스턴스 자신의 행에서 `NULL`일 수 있으므로 “시각 없음”을 보존한다. 임의의 0시각으로 바꾸지 않는다.
 
@@ -357,7 +337,7 @@ t=+41.6s  reader endpoint DNS가 pg-poc-0을 반환
 
 이전 writer의 부재 시간은 8.8초에서 13.7초 범위였다. [operations.md](operations.md)의 기본 부재 유예는 장애 조치 중의 일시적인 부재와 실제 삭제를 구분할 시간을 확보하면서도 삭제된 구성원을 유예 뒤 관측 대상에서 제거한다.
 
-이와 별도로 두 번째 측정은 같은 2멤버 Aurora 클러스터에 `rds failover-db-cluster`를 실행하고 300밀리초 간격으로 594회 관측한 1회 추적이다. 그 추적에서 새 writer는 약 22초에 보였고 이전 writer는 약 32초에 돌아와 약 11.9초 동안 부재했으며, reader 목록은 약 10.5초 동안 비었다. 즉 reader 풀이 비는 상황은 예외가 아니라 매 failover마다 지나가는 자리다.
+이와 별도로 두 번째 측정은 같은 2멤버 Aurora 클러스터에 `rds failover-db-cluster`를 실행하고 300밀리초 간격으로 594회 관측한 1회 추적이다. 그 추적에서 새 writer는 약 22초에 보였고 이전 writer는 약 32초에 돌아와 약 11.9초 동안 부재했으며, reader 목록은 약 10.5초 동안 비었다. 즉 reader 목록이 비는 상황은 예외가 아니라 매 failover마다 지나가는 자리다.
 
 같은 추적에서 같은 VPC 안의 정상 조회 왕복은 p50 21밀리초, p95 32밀리초였고, 닿지 않는 주소가 실패하기까지 약 1.3초가 걸렸다. 이 측정은 [operations.md](operations.md)가 정한 `--postgres-timeout` 기본값 1.5초의 근거다.
 
@@ -365,7 +345,7 @@ t=+41.6s  reader endpoint DNS가 pg-poc-0을 반환
 
 ### 목록 순서는 결정적으로 유지한다
 
-SQL 행 순서는 같은 구성에서도 달라질 수 있어 그대로 게시하면 불필요한 ConfigMap 세대가 생긴다. 따라서 writer 행을 reader 목록에서 제거하고 reader 이름을 정렬한다.
+SQL 행 순서는 같은 구성에서도 달라질 수 있어 그대로 게시하면 불필요한 ConfigMap 세대가 생긴다. 따라서 writer 행을 reader 후보에서 제거하고, 그룹마다 뽑은 reader 이름을 정렬한다.
 
 ### 부재 누적과 최종 missing 판단은 다른 책임이다
 
@@ -391,7 +371,7 @@ observe.Coordinator
         └─ 두 조건 모두 만족      monitor 동기 종료 후 probe slot 삭제
 ```
 
-cache slot은 연속 부재라는 관측 이력만 누적한다. 임계값을 고르거나 member가 삭제됐다고 판단하지 않는다. `control`이 CR 설정을 `ObservationPlan`에 넣고, runtime은 status 커밋 뒤 이를 전달한다. `observe.Coordinator`는 전달받은 정책으로 monitor 수명만 기계적으로 맞춘다. 시나리오가 member 주소나 worker 수명을 다시 계산하지 않는다.
+cache slot은 연속 부재라는 관측 이력만 누적하고 임계값이나 삭제 결론을 고르지 않는다. control이 CR의 `missingThreshold`와 `missingAfter`를 ObservationPlan에 넣고 runtime이 status 커밋 뒤 전달한다. Coordinator는 두 조건 전에는 기존 monitor를 유지하고, 둘 다 만족하면 해당 worker를 동기 종료한 뒤 probe slot을 삭제한다. 시나리오는 member 주소나 worker 수명을 다시 계산하지 않는다.
 
 ### 장애 조치 중 실제로 보이는 부재를 전제로 한다
 
@@ -402,7 +382,7 @@ Aurora 장애 조치에서 이전 writer는 강등과 재시작 동안 `aurora_r
 ## `monitor`는 인스턴스 주소를 직접 확인한다
 
 `SQL discovery`가 알려 준 각 인스턴스 주소에 `monitor` 워커가 직접 연결한다. 연결 직후와 매 관측 회차마다 같은 쿼리를 실행한다.
-세 값은 같은 왕복에서 매번 다시 읽는다. 특히 `aurora_db_instance_identifier()`는 연결 초기화 때만 읽으면 안 된다. Blue/Green 전환에서는 green 인스턴스가 연결을 끊지 않은 채 표준 이름을 가져갈 수 있으므로, 초기 신원을 연결 수명 동안 붙들면 이름 인계를 놓친다.
+한 왕복에서 `pg_is_in_recovery()`, 응답한 인스턴스 이름과 `transaction_read_only`를 매번 다시 읽는다. 특히 `aurora_db_instance_identifier()`는 연결 초기화 때만 읽으면 안 된다. Blue/Green 전환에서는 green 인스턴스가 연결을 끊지 않은 채 표준 이름을 가져갈 수 있으므로, 초기 신원을 연결 수명 동안 붙들면 이름 인계를 놓친다.
 
 ```sql
 SELECT pg_is_in_recovery(), aurora_db_instance_identifier(), current_setting('transaction_read_only');
@@ -531,9 +511,9 @@ Blue/Green에서 원본 writer가 쓰기 가능 상태에서 읽기 전용으로
 
 ## Blue/Green 메타데이터 함수는 빠른 전환 상태를 알려 준다
 
-Blue/Green 메타데이터 관측은 RDS보다 빠르게 바뀌는 데이터베이스 내부 전환 단계를 읽는 보조 source다. 전환이 진행될수록 원본 쓰기 인스턴스는 읽기 전용·종료 상태로 가고 대상은 살아 있으므로 worker 하나가 원본과 대상에 동시에 질의해 대상 결과를 우선하고, 대상이 실패하면 원본 결과를 사용한다.
+Blue/Green metadata 관측은 RDS보다 빠르게 바뀌는 데이터베이스 내부 전환 단계를 읽는 보조 source다. 원본이 읽기 전용·종료 상태로 가면 source 쿼리가 먼저 실패할 수 있으므로 worker 하나가 source와 target에 동시에 질의한다. target 결과가 있으면 사용하고, target 쿼리만 실패했을 때 source 결과로 내려온다.
 
-먼저 함수 지원 여부를 확인한다.
+먼저 각 연결이 함수를 지원하는지 확인한다.
 
 ```sql
 SELECT to_regproc(
@@ -600,15 +580,15 @@ RDS 배포 상태에는 `PROVISIONING`, `INVALID_CONFIGURATION`, `DELETING`이 �
 
 ### 결과를 준 쪽을 함께 저장한다
 
-`From`은 선택한 상태가 원본과 대상 중 어느 연결의 관측인지 나타내는 권위 좌표다. fallback으로 응답한 쪽이 바뀐 결과를 같은 대상의 단계 후퇴로 오인하지 않으려면 선택한 상태와 `From`을 함께 저장해야 한다.
+`From`은 선택한 상태가 source와 target 중 어느 연결에서 왔는지 나타내는 **응답 출처**다. target 실패 때문에 source 결과로 내려온 경우를 target 단계의 후퇴로 오인하지 않도록 상태와 From을 함께 저장한다.
 
-대상 결과끼리 비교했을 때 단계가 뒤로 가거나 `SWITCHOVER_FAILED`가 나타나면 실제 후퇴나 실패로 볼 수 있다. 직전 결과가 대상이고 이번 결과가 원본인 경우에는 비교하지 않는다. 대상 연결이 잠시 실패해 원본으로 내려온 것일 수 있기 때문이다.
+target 결과끼리 비교했을 때 단계가 뒤로 가거나 `SWITCHOVER_FAILED`가 나타나면 실제 후퇴나 실패로 볼 수 있다. 직전 결과가 target이고 이번 결과가 source라면 비교하지 않는다. target 연결이 잠시 실패해 source 결과를 사용했을 수 있기 때문이다.
 
 ### 조회 실패와 빈 결과는 전환 상태를 확정하지 못한 근거다
 
-메타데이터 상태 쿼리의 오류만으로는 배포가 없는 경우와 전환 중 원본이 읽기 전용·종료 상태로 가서 답하지 못한 경우를 구분할 수 없다. 오류 문자열을 억지로 분류하면 일시적인 실패를 배포 부재로 확정할 수 있다.
+metadata 상태 쿼리 오류만으로는 “배포가 없음”과 “전환 중 source가 읽기 전용·종료 상태여서 답하지 못함”을 구분할 수 없다. 오류 문자열로 둘을 추측하지 않고 미관측으로 남긴다.
 
-따라서 메타데이터를 얻지 못했다는 사실을 그대로 남기고 다른 근거로 진행한다. Blue/Green의 각 단계에는 `monitor`, 두 discovery lane generation의 member IP 좌표 또는 RDS를 이용한 대체 조건과 전체 시간 제한이 있다.
+Blue/Green 시나리오는 필요한 단계마다 다른 근거를 요구한다. metadata를 얻지 못하면 monitor의 쓰기 가능 상태, source·target discovery generation의 member IP 일치 또는 RDS의 배포 수명 중 그 단계가 허용한 대체 근거를 사용한다. 어느 근거도 충분하지 않으면 현재 게시와 cursor를 유지한다.
 
 ## Blue/Green discovery는 성공 회차를 원자적인 generation으로 게시한다
 
@@ -637,16 +617,16 @@ lane discovery 회차
         observe.Coordinator가 monitor 좌표 동기화
 ```
 
-한 lane의 cache slot은 다음 의미를 함께 보존한다.
+한 lane의 cache slot은 다음 값을 한 묶음으로 보존한다. control이 ObservationPlan에 넣는 discovery 설정을 `DiscoverySpec`이라고 부르며 deployment 식별자, 연결 재료, mode와 주기를 가진다.
 
 ```text
-DeploymentIdentifier   RDS → control → DiscoverySpec에서 복사한 값
-Start generation       Blue/Green 준비 뒤 첫 성공 topology와 member IP 좌표의 묶음, 이후 고정
-Current generation     가장 최근 성공 SQL 회차의 topology와 member IP 좌표 묶음
+DeploymentIdentifier   RDS가 확정해 DiscoverySpec으로 전달한 배포 ID
+Start generation       준비 뒤 처음 완성한 topology·member IP 묶음. 이후 고정
+Current generation     가장 최근 성공 SQL 회차의 topology·member IP 묶음
 Latest attempt         마지막 SQL 시도 시각과 오류
 ```
 
-`DeploymentIdentifier`는 SQL, DNS나 metadata 함수가 만들지 않는다. RDS가 배포 식별자와 원본·대상 관계를 확정하면 `control`이 같은 값을 두 lane의 plan에 넣고, discovery는 그 값을 cache entry에 그대로 복사한다. 평상시에는 비어 있다.
+DeploymentIdentifier는 SQL, DNS나 metadata 함수가 만들지 않는다. RDS가 배포 식별자와 source·target 관계를 확정하면 control이 같은 ID를 두 lane의 DiscoverySpec에 넣고, discovery는 cache entry에 복사한다. 평상시에는 비어 있다.
 
 평상시 source에는 SQL topology만 있고 member IP 좌표는 없다. Blue/Green 준비가 시작된 뒤 각 lane의 첫 성공 SQL·DNS 회차가 start generation을 만든다. 같은 topology와 member IP 좌표를 한 회차에서 얻지 못하면 start 기준을 완성한 것으로 보지 않는다. 이후 성공 회차는 current generation 전체를 한 번에 바꾸고 start generation은 덮지 않는다.
 
@@ -654,14 +634,14 @@ DNS 대상은 그 SQL 성공 결과가 돌려준 member endpoint뿐이다. 이�
 
 특정 hostname의 같은 회차 resolve가 실패하면 그 실패를 generation에 남기고 그 hostname의 현재 IP 좌표를 만들지 않는다. 표시를 위해 직전 성공 주소를 보존하더라도 원래 성공 시각을 유지해 stale한 과거 값임을 드러내며, 그 값을 현재 이동이나 새 monitor 좌표의 근거로 사용하지 않는다. DNS 실패는 SQL이 확인한 member 부재로 바꾸지 않는다.
 
-`observe.Coordinator`의 좌표 투영 규칙은 다음과 같다.
+관측 좌표는 Blue/Green 단계에 따라 다음처럼 바뀐다. **준비**는 배포를 발견했지만 backend를 아직 바꾸지 않은 구간, **전환**은 target IP를 게시하는 구간, **2차 전환**은 source SQL이 green으로 다시 연결된 뒤 표준 이름으로 돌아가는 구간이다.
 
 ```text
 평상시 source     current topology의 member 이름
 준비 source       current member 이름 + start generation의 blue IP
-준비 target       current member 이름 + 같은 generation의 현재 IP
+준비 target       current member 이름 + current generation의 target IP
 전환 source       start generation의 blue IP
-전환 target       current member 이름 + 같은 generation의 현재 IP
+전환 target       current member 이름 + current generation의 target IP
 
 2차 전환 이름
     source SQL이 green에 다시 연결된 성공 generation
@@ -669,11 +649,11 @@ DNS 대상은 그 SQL 성공 결과가 돌려준 member endpoint뿐이다. 이�
         AND 이름 좌표와 target IP 좌표가 같은 ExpectedIdentity에 도달
 ```
 
-source와 target IP가 여러 member에 겹치거나 현재 회차 resolve가 실패하면 conflict 또는 stale이다. 인스턴스 수가 같다는 가정이나 역할별 일대일 쌍을 만들지 않는다. source SQL이 green에서 성공하지 못하면 2차 전환은 기다리고, 이미 게시한 target IP를 유지한다.
+source와 target IP가 여러 member에 겹치거나 current generation의 resolve가 실패하면 좌표는 conflict 또는 stale이다. 인스턴스 수가 같다는 가정이나 역할별 일대일 쌍을 만들지 않는다. source SQL이 green에서 성공하지 못하면 이미 게시한 target IP를 유지한다.
 
-성공한 resolve에서 IP가 바뀌면 새 coordinate와 새 `probe` slot을 만든다. 이전 IP의 health를 새 IP에 이어 붙이지 않는다. 이전 coordinate의 worker와 slot은 `observe.Coordinator`가 새 generation과 diff해 동기로 끝내고 지운다.
+성공한 resolve에서 IP가 바뀌면 새 coordinate와 probe slot을 만든다. Coordinator는 새 generation에서 필요한 좌표 집합과 현재 subscription 집합을 비교한다. 새 좌표를 시작하고, 사라진 좌표의 worker를 동기 종료한 뒤 slot을 삭제하며, 이전 IP의 health를 새 IP에 이어 붙이지 않는다.
 
-Blue/Green 1차 전환은 resolve되고 `monitor`가 target 신원까지 확인한 IP를 게시한다. 표준 이름으로 돌아가는 2차 전환은 같은 generation의 source·target IP와 두 좌표의 직접 probe가 모두 맞아야 한다. 단계 전이는 [bluegreen-scenario.md](bluegreen-scenario.md)에서 설명한다.
+1차 전환은 resolve와 monitor가 target 신원을 확인한 IP를 게시한다. 2차 전환은 표준 이름이 과거 blue를 가리키지 않는다는 증거가 더 필요하므로, 같은 generation의 source·target IP가 유일하게 일치하고 이름 좌표와 target IP 좌표가 모두 같은 ExpectedIdentity에 도달해야 한다. 단계 전이는 [bluegreen-scenario.md](bluegreen-scenario.md)에서 설명한다.
 
 ## RDS 워커는 하나의 중앙 조회 경로를 운영한다
 
@@ -717,6 +697,14 @@ DescribeDBInstances
     DbiResourceId
 ```
 
+`DBClusterArn`은 Blue/Green 배포의 source ARN과 현재 CR을 연결할 때 사용한다. `Endpoint.Address`·`Endpoint.Port`는 target discovery의 연결 재료가 된다. `DBInstanceClass`는 운영 표시와 문제 분석에 보존하지만 topology 판단에는 사용하지 않는다. `AvailabilityZone`은 표시용이 아니라 판단 입력이다. `zone`을 쓴 reader 그룹이 이 값으로 멤버를 고른다(D-87). 클러스터 구성원 목록에는 가용 영역이 없으므로 인스턴스 쪽에서만 읽는다.
+
+`zone` 값은 가용 영역 이름(`ap-northeast-2a`)이다. RDS가 주는 이 field와 노드 label `topology.kubernetes.io/zone`의 값이 같은 문자열이므로 이름과 ID를 맞추는 매핑 조회가 필요 없다(D-88). `ec2:DescribeAvailabilityZones` 호출도, 그 호출에 필요한 IAM 권한도 추가하지 않는다. 노드 label 키는 `spec.pgbouncer.zoneNodeLabel`로 바꿀 수 있고 기본값이 그 label이다. 그룹의 자원 이름은 가용 영역 값이 아니라 사용자가 정한 `additionalReaders` 키에서 나온다.
+
+`zone`은 `additionalReaders` 항목에만 둔다. `additionalReaders`는 기본 reader 그룹 외에 더 만들 reader 그룹을 spec에 선언하는 map이다. writer 그룹은 어느 가용 영역에도 고정하지 않는다(D-89). writer의 가용 영역은 failover로 바뀌므로 고정하면 장애 대응 중에 pod 재스케줄이 끼어든다.
+
+한계도 있다. 가용 영역 이름은 일부 리전에서 계정마다 다른 물리 위치를 가리키므로 데이터베이스와 클러스터가 다른 계정이면 이름 일치가 틀릴 수 있다. 그 경우와 가용 영역 ID label은 지금 지원하지 않는다. 필요해지면 그때 매핑을 넣는다.
+
 `IsClusterWriter`는 운영 메타데이터에 남기지만 실시간 writer 판정에는 사용하지 않는다. 현재 writer의 기준은 `SQL discovery`다. `DbiResourceId`도 이름이 바뀐 뒤 같은 물리 인스턴스였는지 확인하는 감사 정보이며 라우팅 판단에 사용하지 않는다.
 
 `DBInstanceStatus`의 `available`, `deleting` 같은 값은 소문자지만 Blue/Green 배포 상태는 `AVAILABLE`처럼 대문자다. 같은 RDS API 안에서도 표기 규칙이 다르므로 한쪽 상수를 다른 쪽 비교에 쓰지 않는다.
@@ -730,9 +718,9 @@ DescribeBlueGreenDeployments
     필터: source = 관리 중인 원본 클러스터 ARN 전체
 ```
 
-응답에서 대상 클러스터 ARN과 배포 식별자, 상태, 생성 시각, 작업 목록과 원본·대상 관계를 얻는다.
+응답에서 deployment ID, 상태, 생성 시각과 `Tasks`, 그리고 source·target 인스턴스 관계인 `Relations`를 얻는다. relation 상태 `MISSING_SOURCE`·`MISSING_TARGET`은 배포가 기록한 한쪽 인스턴스가 현재 조회 결과에 없다는 뜻이고, task 상태 `PENDING`·`IN_PROGRESS`·`COMPLETED`·`FAILED`는 RDS가 수행하는 비동기 전환 작업의 진행을 나타낸다.
 
-그 대상 ARN 전체로 대상 클러스터를 조회하고, 조회된 대상 클러스터 식별자 전체로 대상 인스턴스를 조회한다.
+그 응답의 target ARN 전체로 target cluster를 조회하고, 조회된 target cluster ID 전체로 target instance를 조회한다.
 
 ```text
 DescribeBlueGreenDeployments
@@ -740,16 +728,15 @@ DescribeBlueGreenDeployments
     -> 대상 클러스터 식별자 전체로 DescribeDBInstances
 ```
 
-Blue/Green 조회는 다음을 보충한다.
+이 조회 사슬은 다음 사실을 보충한다.
 
-- 배포 식별자
-- 원본·대상 클러스터 관계
-- 대상 `writer`·`reader` 엔드포인트와 포트
-- 대상 인스턴스 이름, 상태와 가용 영역
-- `PROVISIONING`, `AVAILABLE`, `SWITCHOVER_IN_PROGRESS`, `SWITCHOVER_COMPLETED`, `SWITCHOVER_FAILED`, `INVALID_CONFIGURATION`, `DELETING`
-- `MISSING_SOURCE`, `MISSING_TARGET` 관계와 작업별 `PENDING`, `IN_PROGRESS`, `COMPLETED`, `FAILED`
+- deployment ID와 source·target cluster 관계
+- target writer·reader endpoint와 port
+- target 인스턴스 이름·상태·가용 영역(`zone`을 쓴 그룹의 멤버 선택 입력)
+- deployment 상태
+- source·target relation과 RDS task 상태
 
-결과 구조에도 완전성, 배포 상태와 감사용 인스턴스 관계를 함께 둔다.
+조회 결과 구조는 “API 응답을 얻었는가”, “deployment가 실제로 있는가”, “target 조회 사슬이 완전한가”를 먼저 구분하고 그때만 routing에 필요한 target 좌표를 제공한다. 다음 구조는 이 완전성 경계를 보여 준다.
 
 ```go
 type BlueGreenObservation struct {
@@ -778,7 +765,7 @@ type BlueGreenSwitchoverRelation struct {
 
 `Relations`는 감사 사실이다. 생성 시점의 `SwitchoverDetails`이므로 이후 원본이나 대상에서 failover가 나면 현재 역할과 달라질 수 있다. 현재 target 역할은 target cluster describe와 직접 probe가 정한다.
 
-메타데이터 함수가 더 빠른 상태를 주더라도 배포 식별자는 RDS만 제공한다. 대상 좌표와 구성원을 CR `collect`에 보존하거나 Blue/Green 커서를 열기 전에 두 정보가 같은 배포를 가리키는지 확인한다.
+metadata 함수가 더 빠른 상태와 target endpoint를 주더라도 deployment ID는 RDS만 제공한다. target 좌표·구성원을 CR collect에 보존하거나 Blue/Green cursor를 열기 전에, metadata가 가리키는 target과 RDS deployment ID의 target cluster가 같은지 확인한다.
 
 중앙 RDS 워커 자체는 관리 중인 CR 하나의 Blue/Green 설정과 무관하게 항상 실행한다. 평상시 클러스터·인스턴스 조회는 모든 등록에 수행하고, Blue/Green 수집이 켜진 등록에 대해서만 배포 조회 사슬을 추가한다.
 
@@ -787,6 +774,8 @@ type BlueGreenSwitchoverRelation struct {
 급한 RDS 요구는 별도 워커나 별도 조회 API를 만들지 않고 중앙 워커의 다음 정기 회차를 `Refresh(cr, After)`로 앞당기는 비동기 요청으로 표현한다. 주기와 당김은 같은 조회 사슬, 같은 CR별 cache slot과 같은 `Run` goroutine을 사용한다.
 
 중앙 워커는 leader로 시작할 때 즉시 한 회차를 실행하고 이후 `--rds-api-interval`마다 반복한다. 새 CR을 `Register`할 때도 첫 결과를 5분 뒤까지 기다리지 않도록 같은 워커를 깨운다.
+
+중앙 worker의 **등록 번호(epoch)**는 CR 하나의 cluster ID와 Blue/Green 수집 여부 조합을 식별한다. 같은 등록은 번호를 유지하고, 내용 변경이나 해제 뒤 재등록은 새 번호를 받는다. 회차는 시작 때 번호를 복사해 늦게 끝난 옛 설정의 결과를 막는다.
 
 ```mermaid
 sequenceDiagram
@@ -815,9 +804,9 @@ sequenceDiagram
 
 | 요청 자리            | 첫 `After`              | 새 성공 뒤 반복                                           | 커서  |
 | ---------------- | ---------------------- | --------------------------------------------------- | --- |
-| Blue/Green 시작 확인 | 의심을 시작한 근거의 `Since`    | 확정하거나 취소할 때까지 `LastSuccess.StartedAt`으로 하한을 밂       | 있음  |
-| Blue/Green 종료 확인 | 현재 단계의 `Since`         | `COMPLETED` 또는 만료까지 `LastSuccess.StartedAt`으로 하한을 밂 | 있음  |
-| old writer 삭제 확인 | 목록에서 없어진 것을 실제로 관측한 시각 | 반복하지 않음. 성공 한 번 뒤 원래 부재 유예를 계속 사용                     | 있음  |
+| Blue/Green 시작 확인 | metadata 또는 fallback 근거로 Confirm·Suspect cursor를 연 시각 | 확정하거나 취소할 때까지 `LastSuccess.StartedAt`으로 하한을 밂 | 있음 |
+| Blue/Green 종료 확인 | 현재 단계가 시작한 `Since` | `COMPLETED` 또는 만료까지 `LastSuccess.StartedAt`으로 하한을 밂 | 있음 |
+| old writer 삭제 확인 | SQL 목록에서 old writer 부재를 처음 관측한 시각 | 반복하지 않음. 성공 한 번 뒤 원래 부재 유예를 계속 사용 | 있음 |
 
 
 old writer의 하한은 writer 전환 단계가 열린 시각이 아니다. 전환 뒤 한참 지나 목록에서 사라질 수 있으므로, 실제 부재 관측보다 전에 시작한 RDS 회차를 삭제 확인 근거로 쓰지 않는다.
@@ -864,7 +853,9 @@ AND 회차 StartedAt > wanted[cr]
 
 ### 중앙 RDS 워커가 직렬 회차 상태를 소유한다
 
-중앙 RDS 워커는 관리 등록, 당겨진 시각 하한과 현재 회차를 한 수명에서 직렬로 소유한다. 이 상태를 요청별 goroutine으로 흩으면 같은 cache slot에 겹치는 회차가 쓰게 되므로 `managed`, `wanted`와 회차 실행 주체를 하나로 둔다.
+중앙 RDS worker는 관리 등록, 당겨진 시각 하한과 현재 회차를 한 수명에서 직렬로 소유한다. 이 상태를 요청별 goroutine으로 흩으면 같은 cache slot에 겹치는 회차가 쓰게 되므로 `managed`, `wanted`와 회차 실행 주체를 하나로 둔다.
+
+아래 구조에서 `api`·`cache`·`cfg`·`limiter`는 RDS 호출과 게시에 필요한 고정 의존이다. 잠금 아래의 `nextEpoch`·`managed`·`wanted`는 등록과 Refresh 요구를, `failures`·`retryAt`은 다음 회차 backoff를, 용량 1인 `wake`는 새 요구가 있음을 Run에 알린다. `rdsRun.scope`는 회차 시작 때 복사한 등록 번호와 조회 범위다.
 
 ```go
 type RDSWorker struct {
@@ -898,9 +889,9 @@ type RDSRegistration struct {
 }
 ```
 
-`Refresh`와 `Register`는 잠금 안에서 상태와 하한만 바꾸고 `wake`에 non-blocking 신호를 보낸 뒤 반환한다. 실제 AWS 호출은 leader context로 도는 `Run` 하나만 동기로 실행한다. 별도 회차 goroutine, 요청 ticket, `Pending`·`Completed` 상태와 응답 우편함은 없다.
+`Refresh`와 `Register`는 잠금 안에서 상태와 하한만 바꾸고 `wake`에 non-blocking 신호를 보낸 뒤 반환한다. 실제 AWS 호출은 `leader-work context`로 도는 Run 하나만 동기로 실행한다. 별도 회차 goroutine, 요청 ticket, Pending·Completed 상태와 응답 우편함은 없다.
 
-이 워커에는 CR별 `Stop()`이 없다. manager가 leader인 동안 하나가 살고, leader context가 취소되면 진행 중 SDK 호출과 호출률 제한 대기가 풀린 뒤 `Run`이 반환한다. 그 뒤에는 RDS cache를 쓰지 않는다.
+이 워커에는 CR별 `Stop()`이 없다. Manager가 leader인 동안 하나가 살고, leader-work context가 취소되면 진행 중 SDK 호출과 호출률 제한 대기가 풀린 뒤 Run이 반환한다. 그 뒤에는 RDS cache를 쓰지 않는다. 정상 종료에서 Lease 갱신을 합류 뒤까지 유지하는 별도 수명은 [operations.md](operations.md#종료와-실행-주체-합류)가 정의한다.
 
 ### 페이지를 끝까지 읽은 뒤 한 번만 게시한다
 
@@ -975,13 +966,15 @@ RDS 회차는 시작할 때 등록 번호까지 복사한다. 게시 직전에 �
 
 ## Kubernetes 관측은 실제 게시와 적용을 확인한다
 
-Kubernetes 관측은 `Decision`이 의도한 값이 아니라 API 서버에 실제로 남은 workload·게시물과 Pod의 적용 응답을 확인하는 근거다. 의도만 보면 부분 실패와 아직 수렴하지 않은 상태를 구분할 수 없으므로 `Informer`가 유지하는 캐시에서 다음을 읽는다.
+Kubernetes 관측은 Decision이 의도한 값이 아니라 API 서버에 실제로 남은 workload·게시물과 Pod의 적용 응답을 확인하는 근거다. 의도만 보면 부분 실패와 아직 수렴하지 않은 상태를 구분할 수 없으므로 Informer가 유지하는 cache에서 다음을 읽는다.
 
-- 쓰기·읽기 Deployment의 세대와 원하는·갱신된·준비된·사용 가능한 Pod 수
-- 각 Pod의 UID, 준비 상태, 삭제 중 여부, Deployment revision과 Agent 이미지
-- 각 Pod의 `Ack`
-- 역할 ConfigMap에 실제로 저장된 `Desired`
-- 현재 `Manager` Pod의 준비 상태, 이미지와 최신 리비전 여부
+여기서 Contract는 Manager와 Agent가 공유하는 wire 형식 버전, Desired는 그룹별 최종 목표, Ack는 Pod가 기록한 적용 완료 응답이다. 상세 형식은 [agent-contract.md](agent-contract.md)가 정의한다.
+
+- 그룹별 Deployment의 `generation`, controller가 처리한 `observedGeneration`, 원하는·갱신된·준비된·사용 가능한 Pod 수
+- 각 Pod의 UID, 준비 상태, 삭제 중 여부, Deployment revision과 Agent image
+- 각 Pod가 실제 적용한 `(Contract, appliedGeneration)` Ack
+- 그룹 ConfigMap에 실제로 저장된 Contract별 Desired
+- 현재 Manager Pod의 준비 상태, image와 최신 revision 여부
 
 목록 조회가 실패했을 때 빈 목록으로 만들지 않는다. “조회하지 못함”과 “조회했는데 실제로 없음”은 다른 사실이다.
 
@@ -1002,7 +995,7 @@ Checked=true    조회를 완료함
 
 ### Deployment와 Pod에서 실제 롤아웃과 적용 대상을 확인한다
 
-Deployment와 Pod 관측은 의도한 사양이 어느 revision의 어떤 Pod까지 실제로 준비됐는지 확인하는 근거다. Deployment 집계만 보면 옛 Pod가 남은 상태를 놓칠 수 있으므로 Pod는 CR·역할 레이블로 조회하고 Deployment는 역할별 고정 이름으로 읽는다.
+Deployment와 Pod 관측은 의도한 사양이 어느 revision의 어떤 Pod까지 실제로 준비됐는지 확인하는 근거다. Deployment 집계만 보면 옛 Pod가 남은 상태를 놓칠 수 있으므로 Pod는 CR·그룹 레이블로 조회하고 Deployment는 그룹별 고정 이름 `<cr>-<g.String()>`으로 읽는다(D-86).
 
 Deployment에서 다음 값을 보존한다.
 
@@ -1039,8 +1032,7 @@ Pod 애너테이션에 `Ack`가 있어도 파싱에 실패할 수 있다. 이 �
 
 ### 표시용 애너테이션은 판단 입력과 분리한다
 
-표시용 애너테이션은 PgBouncer의 현재 상태와 누적 통계를 사람이 볼 수 있도록 `Agent`가 남기는 원문이다. 변화가 잦고 토폴로지 권위가 아니므로 `Ack`와 달리 판단 입력에 넣지 않으며, 현재 보관 계약은 다음 키를 사용한다.
-
+표시용 애너테이션은 PgBouncer의 현재 상태와 누적 통계를 사람이 볼 수 있도록 `Agent`가 남기는 원문이다. 변화가 잦고 토폴로지 권위가 아니므로 `Ack`와 달리 판단 입력에 넣지 않는다. `pgbouncer-aurora.io`는 이 세 애너테이션에 쓰는 이 프로젝트의 API 그룹 도메인이며, 현재 보관 계약은 다음 키를 사용한다.
 
 ```text
 pgbouncer-aurora.io/ack     파싱해 판단에 사용
@@ -1048,15 +1040,13 @@ pgbouncer-aurora.io/state   원문 그대로 표시 저장소
 pgbouncer-aurora.io/stats   원문 그대로 표시 저장소
 ```
 
-`pgbouncer-aurora.io`는 현재 `Ack`, `state`, `stats` 애너테이션에 사용하는 이 프로젝트의 API 그룹 도메인이다. `ack`는 파싱해 판단 입력으로 쓰고, `state`와 `stats`는 판단에 쓰지 않는 표시 전용 원문이다.
-
 `state`와 `stats`는 `Snapshot`에 넣지 않는다. `stats`의 누적값은 주기마다 변하므로 CR `report`에도 넣지 않는다. 상태 화면이 별도 표시 저장소의 원문을 처음으로 해석한다.
 
 표시 저장소는 관측 캐시와 다르다. 상태 화면이 관측 캐시를 직접 읽어 별도의 writer·reader 판단을 만들 수 없게 한다.
 
-### 역할 ConfigMap은 실제 게시의 기준이다
+### 그룹 ConfigMap은 실제 게시의 기준이다
 
-역할 ConfigMap의 Contract별 `Desired`는 각 Agent image가 실제로 읽는 게시 목표다. CR 커서의 `Receipt`만으로는 ConfigMap 쓰기 성공을 증명할 수 없으므로 각 역할의 `<cr>-<role>` ConfigMap을 직접 읽는다.
+그룹 ConfigMap의 Contract별 `Desired`는 각 Agent image가 실제로 읽는 게시 목표다. CR 커서의 `Receipt`만으로는 ConfigMap 쓰기 성공을 증명할 수 없으므로 그룹마다 `<cr>-<g.String()>` ConfigMap을 직접 읽는다. 이름은 `<cr>-writer`·`<cr>-reader`·`<cr>-reader-<키>`다(D-86).
 
 ```text
 ConfigMap 없음                     아직 게시하지 않음
@@ -1066,7 +1056,7 @@ ConfigMap 없음                     아직 게시하지 않음
 다른 Contract key 존재              cutover 중 보존할 수 있는 opaque payload
 ```
 
-없음과 파싱 실패를 같은 상태로 만들지 않는다. 현행 key의 주소 목록과 tuple은 다음 게시의 멱등성, 커서의 `Receipt` 대조와 Pod `Ack` 수렴에 사용한다. 다른 Contract key는 현재 판단의 wire 입력으로 해석하지 않고, 그 key를 읽는 옛 Pod가 남아 있는지와 cleanup 가능 여부만 판단한다.
+없음과 파싱 실패를 같은 상태로 만들지 않는다. 현행 key에서 `(Contract, desiredGeneration)`과 주소 목록을 읽어 다음 게시 후보와 비교하고 cursor Receipt를 재생할지 판단한다. Pod의 `(Contract, appliedGeneration)` Ack가 같은 목표에 수렴했는지는 별도로 확인한다. 다른 Contract key는 현재 판단의 wire 입력으로 해석하지 않고, 그 key를 읽는 옛 Pod가 남아 있는지와 cleanup 가능 여부만 판단한다.
 
 key별 게시 시각도 함께 읽는다. 응답 없는 Pod를 회수할 때 Pod 생성 시각과 그 Pod가 읽어야 하는 현재 Contract key의 게시 시각 중 늦은 쪽부터 시간을 잰다.
 
@@ -1085,7 +1075,7 @@ Agent 교체가 승인됐고 사용자가 Agent 이미지를 고정하지 않았
 
 ## Agent 교체 벽시계 scheduler는 다음 허가 사건까지 잠든다
 
-Agent 교체 허가는 cron 예정 시각이나 leader startup에서 한 번 생기는 edge다. 매 tick 파싱하거나 polling하지 않고, scheduler가 `{id, source, occurredAt}` 사건을 CR별 runtime에 넘긴다. runtime은 status commit이 처리 결과를 내구화할 때까지 이 사건을 latch한다.
+Agent 교체 허가는 cron 예정 시각이나 leader startup에서 한 번 생기는 edge다. 매 tick 파싱하거나 polling하지 않고, scheduler가 `{id, source, occurredAt}` 사건을 CR별 runtime에 넘긴다. 이 사건을 언제 소비하는지는 [Agent 교체 설계](agent-upgrade.md)가 정한다.
 
 ```text
 upgradeWindow 생성·변경 또는 leader startup
@@ -1107,7 +1097,7 @@ upgradeWindow 생성·변경 또는 leader startup
                  └─ runtime latch 소비
 ```
 
-status 충돌·API 오류면 latch를 지우지 않고 다음 tick에 같은 event ID를 다시 넣는다. 승인 target에 필요한 `Fresh` 관측이 늦더라도 첫 status commit이 최소 `agentRollout` envelope를 내구화하므로 edge가 사라지지 않는다.
+status 충돌이나 API 오류가 나면 latch를 지우지 않고 다음 tick에 같은 event ID를 다시 넣는다. 승인 target의 준비 조건과 첫 status commit이 남길 값은 [Agent 교체 설계](agent-upgrade.md)가 정한다.
 
 cron event ID는 예정 시각으로 결정적이다. 새 leader는 가장 최근 도래한 예정 시각이 내구 `agentApproval.id`보다 새로울 때만 edge를 복원하고, 그 뒤 다음 발생 시각까지 잠든다. 잘못된 표현식은 기록한 뒤 같은 문자열을 매 tick 재시도하지 않는다. control에는 cron 문자열이나 다음 발생 시각을 넘기지 않는다.
 
@@ -1184,7 +1174,7 @@ RDS 조회는 여러 CR을 한꺼번에 가져오지만 중앙 워커 하나가 
 
 `monitor` 워커는 시작할 때 자기 `probe` 항목 참조를 받아 이후 맵을 다시 조회하지 않는다. 전환 중 100밀리초마다 결과가 와도 맵 잠금을 반복하지 않는다.
 
-조립은 틱마다 한 번 짧게 맵을 읽어 해당 CR의 항목 참조를 모은다. 항목이 만들어진 뒤 바뀌지 않으므로 이 단계에서는 중첩 값을 다시 복사하지 않는다. 그다음 `Snapshot`의 소유 공간으로 필요한 맵·슬라이스·포인터 값을 한 번만 복사한다.
+조립은 틱마다 한 번 짧게 맵을 읽어 해당 CR의 slot 참조를 모은다. slot 객체의 신원은 생성 뒤 바뀌지 않고, 그 안의 관측값 참조만 완성된 새 값으로 원자 교체된다. 조립은 현재 참조를 읽은 뒤 Snapshot의 소유 공간으로 필요한 맵·슬라이스·포인터 값을 한 번만 복사한다.
 
 서로 다른 캐시 항목이 같은 시각에 바뀌는 것은 보장하지 않는다. 각 항목 안의 일관성과 한 틱의 `Snapshot` 소유권만 보장한다.
 
@@ -1192,7 +1182,7 @@ RDS 조회는 여러 CR을 한꺼번에 가져오지만 중앙 워커 하나가 
 
 `probe` 항목은 같은 성공·실패 상태가 이어진 횟수와 최초 시각을 누적한다. `discovery` 항목은 구성원 목록에서 연속으로 보이지 않은 횟수와 최초 부재 시각을 누적한다.
 
-워커와 캐시는 임계값을 알지 않는다. `unhealthyThreshold`·`unhealthyAfter`·`healthyThreshold`·`healthyAfter`는 `control`이 health 결론을 내릴 때 사용한다. `missingThreshold`와 `missingAfter`도 `control`이 monitor 정책에 넣고, `observe.Coordinator`는 discovery의 `Missing` 누적에 그 값을 기계적으로 적용해 monitor 수명만 정한다.
+워커와 캐시는 임계값을 알지 않는다. control은 health threshold와 after를 Evidence에 적용해 backend 포함 여부를 정한다. missing threshold와 after는 ObservationPlan에 넣는다. Coordinator는 discovery cache의 Missing count와 since가 두 조건을 모두 만족한 subscription만 종료하며, 임계값 자체를 다시 고르지 않는다.
 
 `Manager`가 재시작하면 이 누적값은 사라진다. 다시 임계에 도달할 때까지 현재 ConfigMap을 유지한다. 재시작을 이유로 인스턴스를 즉시 빼는 것보다 늦게 판단하는 쪽이 안전하다.
 
@@ -1233,7 +1223,7 @@ lane discovery actor
          │
          └─ Blue/Green
               └─ 그 SQL 결과의 hostname DNS 한 번
-                     └─ topology와 member IP 좌표 generation 한 번 게시
+                     └─ topology와 member IP 좌표를 discovery generation 하나로 게시
 ```
 
 cache에 값을 넣는 actor는 slot마다 하나다. `probe` sink는 완료 결과가 도착할 때만 `Edge`와 `Level`을 누적한다. Discovery sink는 성공한 SQL 결과가 도착할 때 member 부재 이력을 갱신하고, 완성된 generation을 통째로 교체한다. 실패도 다음 틱이 읽을 수 있도록 시도 결과로 남기되 성공값을 지우지 않는다.
@@ -1250,7 +1240,7 @@ cache에 값을 넣는 actor는 slot마다 하나다. `probe` sink는 완료 결
 discovery worker / lane                    `--postgres-timeout` 한 회차
 ├─ writer cluster endpoint link ───────┐
 ├─ reader cluster endpoint link ───────┤ 연결 + SQL
-└─ Blue/Green SQL 성공 때만 ────────────┘ 같은 회차의 member hostname DNS
+└─ Blue/Green SQL 성공 때만 ───────────┘ 같은 회차의 member hostname DNS
 
 monitor worker / subscription              `--postgres-timeout` 한 회차
 └─ instance name 또는 IP link ───────────── 연결 + probe query
@@ -1503,36 +1493,38 @@ SQL query와 결과 자료는 `observe` 영역에서 정의한다. 이 문서는
 전환이 열린 시각
 현재 단계가 시작된 시각
 종료 시각과 종료 경로
-게시할 내용과 `(Contract, generation)`이 담긴 `Receipt`
+게시할 Desired와 `(Contract, desiredGeneration)`이 담긴 Receipt
 ```
 
 커서는 다음 틱의 판단 입력이다. 전환이 끝나도 마지막 종료 기록으로 남고, 다음 전환이 열릴 때 교체된다.
 
 ## CR `status.collect`에 두는 값
 
-커서와 수명은 다르지만 다음 틱이 다시 읽어야 하는 값을 둔다.
+`status.collect`에는 전환 cursor 하나가 끝나도 남아야 하거나, 재시작 직후 같은 의미로 다시 관측할 수 없는 값을 둔다.
 
 - 마지막으로 처리한 Agent 교체 허가 event ID·source·시각·승인 또는 거절 결과
-- 승인된 `Agent` 교체의 approval ID, 승인 당시 정책과 `spec.agent.image` 원문
-- 준비가 끝난 Agent 교체의 대상 이미지와 목표 Contract
-- Contract clean cutover라면 역할별 고정 `Desired`, 보존·정리할 ConfigMap key
+- 승인된 Agent 교체의 approval ID, 승인 당시 정책과 `spec.agent.image` 원문
+- 준비가 끝난 Agent 교체의 target image와 Contract
+- Contract clean cutover라면 그룹별 고정 Desired와 보존·정리할 ConfigMap key
 
-cutover key 정리는 외부 ConfigMap patch이므로 승인 기록을 먼저 지우지 않는다. 다음 Snapshot이 옛 key 부재와 현행 Ack tuple을 확인한 tick에서 활성 Receipt tuple을 다시 묶고 `agentRollout`을 지운다.
+cutover key 정리는 외부 ConfigMap patch이므로 승인 기록을 먼저 지우지 않는다. 옛 key를 정리한 뒤 다음 Snapshot이 key 부재와 현행 `(Contract, appliedGeneration)` Ack 수렴을 확인해야 한다. 그 확인 뒤에 도는 `topology Receipt 재결속`과 `agentRollout` 삭제는 [Agent 교체 설계](agent-upgrade.md)가 정한다.
 
-RDS의 원본 관측 전체는 저장하지 않는다. 새 `Manager`가 시작되면 중앙 RDS 워커가 즉시 한 회차를 시작한다. 다시 얻는 데 오래 걸리거나 관측만으로 복원할 수 없는 의미만 `collect`에 둔다.
+RDS의 원본 관측 전체는 저장하지 않는다. 새 Manager가 시작되면 중앙 RDS worker가 즉시 한 회차를 시작한다. 다시 얻는 데 오래 걸리거나 관측만으로 복원할 수 없는 의미만 collect에 둔다.
 
 ## CR `status.report`와 `conditions`는 표시만 한다
 
-`status.report`와 `conditions`는 현재 `writer`·`reader`, 실제 게시 주소, 인스턴스 상태, 적용을 끝낸 Pod, 변경을 막은 이유와 RDS 메타데이터를 사람이 이해하도록 보여 주는 출력이다. 표시가 비거나 잠시 낡았다는 이유로 topology 판단이 바뀌지 않게 다음 판단의 입력에서는 제외한다.
+`status.report`는 단일 reader 목록 대신 그룹별로 역할, 이름, `zone`, 게시 host 목록, `traffic` 값과 그 사유, Deployment·Service 이름을 남긴다. map key는 `g.String()`이고(D-86), `zone`이 없는 그룹은 그 자리를 비운다. `report.health`의 바깥 key는 그룹이 아니라 관측 lane(`source`·`target`)이다.
+
+`status.report`와 `conditions`는 이런 현재 사실과 이유를 사람이 이해하도록 보여 주는 출력이다. 표시가 비거나 잠시 낡았다는 이유로 topology 판단이 바뀌지 않게 다음 판단의 입력에서는 제외한다.
 
 ## 실제 게시와 실제 적용은 각각 원래 자원에서 읽는다
 
 내구 커서는 의도와 재생 정보를 보존하지만 외부 쓰기의 성공 자체를 증명하지 못한다. 게시와 적용 수렴은 API 서버에 실제로 남은 ConfigMap과 Pod 응답을 읽고, 각 값의 소유 경계를 다음처럼 나눈다.
 
 ```text
-ConfigMap Contract key   해당 Contract로 실제 게시된 적용 목표
-Pod `Ack`                그 Pod가 실제로 적용한 (Contract, generation)
-CR `Receipt`             재시작 뒤 다시 게시할 내용과 이미 사용한 tuple
+ConfigMap Contract key   해당 Contract로 실제 게시된 Desired와 desiredGeneration
+Pod Ack                  그 Pod가 실제로 적용한 (Contract, appliedGeneration)
+CR Receipt               재시작 뒤 다시 게시할 Desired와 (Contract, desiredGeneration)
 ```
 
 `Receipt`만 보고 ConfigMap 게시가 성공했다고 판단하지 않는다. `Ack` 대신 Deployment Ready를 사용하지 않는다.
@@ -1551,7 +1543,7 @@ CR `Receipt`             재시작 뒤 다시 게시할 내용과 이미 사용�
 `probe`의 `Level`·`Edge`
 Blue/Green 메타데이터
 RDS `LatestAttempt`·`LastSuccess`
-Deployment·Pod·Contract별 `Desired`·Ack tuple
+Deployment·Pod·Contract별 Desired·(Contract, appliedGeneration) Ack
 CR별 runtime이 latch한 `AgentApprovalEvent{id, source, occurredAt}` 또는 없음
 ```
 
@@ -1640,9 +1632,9 @@ Evidence 정제 순서는 원자료를 합치기 전에 수명과 좌표를 분�
 | discovery topology              | lane별 현재 클러스터 구성원, reader, writer 후보                           | 성공한 SQL 목록은 membership 비교의 기준이 된다. `MASTER_SESSION_ID` writer 행이 정확히 하나일 때만 writer를 확정한다. query 실패는 unknown이고 부재를 세지 않는다. 성공했지만 writer가 없거나 둘 이상이면 writer를 임의로 고르지 않고 unresolved/conflict로 둔다 |
 | Blue/Green discovery generation | source·target member hostname의 시작/현재 topology와 member IP 좌표 | 각 lane의 첫 성공 SQL·DNS 회차를 start generation으로 고정하고, 이후 성공 회차가 current generation 전체를 바꾼다. SQL 실패는 DNS를 실행하거나 새 generation을 게시하지 않는다. resolve 실패는 member 부재가 아니며 그 hostname의 현재 IP 좌표를 만들지 않는다 |
 | instance `monitor`·`probe`      | 좌표별 연결 가능 여부, read-only·recovery 상태, 응답한 인스턴스 신원               | 완료된 연결 실패·timeout은 그 좌표의 health 음성 결과다. 아직 probe하지 않았거나 worker가 멎어 결과가 낡은 경우는 unknown이다. monitor는 SQL writer를 새로 고르지 않고, `Fresh` 조건을 만족하는 read-only 응답으로만 writer 게시를 거부할 수 있다                 |
-| RDS API                         | 가용 영역, 인스턴스 수명·삭제 상태, Blue/Green deployment 신원과 원본·대상 관계       | `LastSuccess`만 성공 사실로 읽고 `LatestAttempt`만으로 결정하지 않는다. `Refresh` 요청에는 `StartedAt > After`인 성공만 새 근거로 인정한다. RDS의 writer·상태는 SQL writer 권위를 덮지 않는다                                               |
+| RDS API                         | 가용 영역(`zone`을 쓴 그룹의 멤버 선택 입력), 인스턴스 수명·삭제 상태, Blue/Green deployment 신원과 원본·대상 관계       | `LastSuccess`만 성공 사실로 읽고 `LatestAttempt`만으로 결정하지 않는다. `Refresh` 요청에는 `StartedAt > After`인 성공만 새 근거로 인정한다. RDS의 writer·상태는 SQL writer 권위를 덮지 않는다                                               |
 | Blue/Green metadata 함수          | 전환 직전·진행·후처리·완료 같은 빠른 상태                                       | 함수가 없거나 실패하면 그 세밀한 상태만 unknown으로 둔다. `From`이 같은 lane인 결과끼리만 단계 후퇴를 비교한다. deployment 식별자는 만들지 않고 RDS와 묶일 때만 전환 신원으로 확정한다                                                                       |
-| Kubernetes `Informer`           | 실제 Deployment·Pod·ConfigMap Contract key·Pod Ack tuple과 현재 Manager 상태 | List/Get 실패는 빈 resource 목록이 아니라 관측 불완전이다. 성공한 빈 목록만 실제 부재다. 실제 게시물이나 적용 상태가 필요한데 이를 읽지 못하면 외부 변경 gate를 닫는다                                                                                    |
+| Kubernetes `Informer`           | 실제 Deployment·Pod·ConfigMap Contract key·Pod `(Contract, appliedGeneration)` Ack와 현재 Manager 상태 | List/Get 실패는 빈 resource 목록이 아니라 관측 불완전이다. 성공한 빈 목록만 실제 부재다. 실제 게시물이나 적용 상태가 필요한데 이를 읽지 못하면 외부 변경 gate를 닫는다 |
 
 
 이 표는 소스마다 다른 의미를 하나의 “confidence 점수”로 뭉개지 않기 위한 규칙이다. Evidence는 가장 최근에 도착한 답, 가장 많은 답, 평균 점수로 권위를 정하지 않는다. 사실별 기준은 [사실마다 기준이 되는 곳](overview.md#사실마다-기준이-되는-곳을-하나로-정한다)에 적힌 단일 권위와 보조 관측의 역할을 따른다.
@@ -1659,10 +1651,12 @@ Evidence 정제 순서는 원자료를 합치기 전에 수명과 좌표를 분�
 | health 지속           | 좌표별 `Level`·`Edge`와 이전 probe 결과                              | 완료된 probe 결과만 연속 횟수와 최초 시각에 반영한다. worker stall은 연속 실패가 아니다                                                                                                                        |
 | Blue/Green 단계 후퇴    | 같은 target lane에서 직전에 선택한 metadata 상태                         | 답한 lane이 바뀐 결과와 실패로 내려온 결과는 같은 단계의 후퇴로 비교하지 않는다                                                                                                                                   |
 | 이름-IP 이동            | 같은 lane의 start generation과 SQL·DNS가 함께 만든 current generation | 성공한 SQL 회차에서 현재 IP 좌표까지 만들어진 hostname만 비교한다. source의 표준 이름으로 돌아갈 때는 source SQL이 green에 다시 연결돼 만든 current generation이 반드시 있어야 한다. SQL 실패나 개별 resolve 실패를 직전 IP로 메워 현재 이동으로 꾸미지 않는다 |
-| 게시·적용 수렴            | 현재 Kubernetes의 Contract별 `Desired`·Ack tuple과 CR `transition`의 게시 기록 | 메모리의 이전 Snapshot이 아니라 실제 자원과 내구 커서를 기준으로 한다                                                                                                                                       |
+| 게시·적용 수렴            | 현재 Kubernetes의 Contract별 Desired·Pod `(Contract, appliedGeneration)` Ack와 CR transition의 Receipt | 메모리의 이전 Snapshot이 아니라 실제 자원과 내구 커서를 기준으로 한다 |
 
 
-기준 상태는 CR UID, cluster 식별자, lane, member, coordinate와 연결되어야 한다. CR을 삭제 후 재생성하거나 관측 등록이 바뀌면 이전 기준을 새 수명에 이어 붙이지 않는다. 재시작 뒤 기준이 사라진 경우에도 현재 관측을 과거 변화로 꾸미지 않는다. 구현 설계에서는 이 기준을 어떤 cache 항목이나 변화 표식으로 보관할지 정하지만, 성공하지 않은 결과가 기준을 덮지 않고 변화가 Snapshot 사이에서 사라지지 않는다는 의미는 먼저 고정한다.
+기준 상태는 CR UID, cluster ID, lane, member와 coordinate에 연결한다. CR을 삭제 후 재생성하거나 관측 등록이 바뀌면 이전 기준을 새 수명에 이어 붙이지 않는다. 재시작 뒤 기준이 사라진 경우에도 현재 관측을 과거 변화로 꾸미지 않는다.
+
+후속 구현 설계는 이 기준을 저장할 cache 항목과 변화 표식을 정해야 한다. 다만 성공하지 않은 결과가 기준을 덮지 않고 Snapshot 사이의 변화를 놓치지 않아야 한다는 불변식은 여기서 먼저 고정한다.
 
 ### 예: 이전에 없던 writer가 나타난 경우
 
@@ -1694,7 +1688,7 @@ RDS는 모든 틱의 필수 입력이 아니다. Snapshot에 RDS 결과가 없�
 
 | Snapshot의 RDS 상태                  | Evidence가 할 수 있는 일                               | 막는 일                                          |
 | --------------------------------- | ------------------------------------------------ | --------------------------------------------- |
-| 결과 없음·등록 번호 불일치·이번 회차 실패          | SQL discovery·monitor만으로 가능한 안정 상태와 일반 reader 계산 | RDS의 deployment 신원, AZ, 삭제 상태가 반드시 필요한 판단     |
+| 결과 없음·등록 번호 불일치·이번 회차 실패          | SQL discovery·monitor만으로 가능한 안정 상태와 가용 영역을 쓰지 않는 그룹의 reader 계산 | RDS의 deployment 신원·삭제 상태가 반드시 필요한 판단과 `zone`을 쓴 그룹의 목록 갱신 보류(D-90) |
 | `LastSuccess`는 있으나 `Refresh` 하한 전 | 기존 구성을 유지하고 다른 근거를 계속 정제                         | 해당 `Refresh`를 기다리도록 정의된 전환 단계의 전진             |
 | 현재 등록의 `StartedAt > After` 성공     | deployment 신원·원본/대상 관계·RDS 수명 사실을 사용             | SQL writer 권위나 monitor의 직접 health를 RDS 값으로 대체 |
 | 성공적으로 “배포 없음”을 응답                 | 현재 Blue/Green 배포가 없다는 사실로 해당 수집 묶음을 정리할 수 있음     | 조회 실패를 배포 없음으로 정리하는 일                         |
@@ -1709,14 +1703,14 @@ RDS는 모든 틱의 필수 입력이 아니다. Snapshot에 RDS 결과가 없�
 
 | 시나리오                 | 필요한 핵심 근거                                                                                             | 선택 사항이거나 별도 대기하는 근거                              |
 | -------------------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
-| 안정 상태의 writer·reader | 성공한 SQL membership, writer 권위, 필요한 monitor health, 현재 게시 상태                                           | RDS의 AZ·인스턴스 metadata는 운영 표시를 보충하지만 목록 계산에 필요하지 않음 |
+| 안정 상태의 writer·reader | 성공한 SQL membership, writer 권위, 필요한 monitor health, 현재 게시 상태                                           | RDS 가용 영역 자료는 `zone`을 쓴 그룹만 필요로 하고, 없으면 그 그룹의 목록 갱신만 보류함(D-90) |
 | 일반 writer 장애 조치      | 현재 SQL writer, 이전 게시 writer와의 비교, writer 거부권, reader 유예·health 근거                                     | RDS 삭제 확인은 창을 앞당기는 보조 근거일 뿐                      |
-| reader 추가·삭제         | 성공한 SQL 목록, member별 health·missing 게이트, 현재 reader `Desired`                                           | RDS metadata가 없어도 현재 고정 reader data plane의 목록을 계산 |
+| reader 추가·삭제         | 성공한 SQL 목록, member별 health·missing 게이트, 그룹별 현행 `Desired`, `zone`을 쓴 그룹의 가용 영역 자료                                           | 가용 영역 자료가 없어도 `zone`을 쓰지 않은 그룹의 목록은 계산함(D-90) |
 | Blue/Green 전환        | RDS deployment 신원, metadata 상태 또는 정해진 대체 근거, 두 discovery lane generation의 member IP 좌표와 monitor, 현재 cursor·Receipt | 빠른 metadata가 없을 때 일부 단계는 monitor·RDS 대체 조건으로 기다림 |
-| workload·Agent 수렴    | 현재 Kubernetes 자원, ConfigMap Contract key, Pod Ack tuple, 현행 Contract 정확 일치                           | 토폴로지 관측은 workload 자체의 수렴을 대신하지 않음                |
+| workload·Agent 수렴    | 현재 Kubernetes 자원, ConfigMap Contract key, Pod `(Contract, appliedGeneration)` Ack, 현행 Contract 정확 일치 | 토폴로지 관측은 workload 자체의 수렴을 대신하지 않음 |
 
 
-필수 근거가 `Unknown`이거나 같은 권위 안에서 `Conflict`이면 그 근거를 사용하는 외부 변경을 만들지 않는다. 전환 중이면 현재 cursor와 성공한 게시를 유지하고 해당 단계에 머문다. 안정 상태이면 근거가 충분한 역할만 독립적으로 계산할 수 있다. 보조 RDS 정보가 없는 것처럼 범위가 제한된 불확실성은 전체 틱을 멈추지 않지만, writer 권위·현재 게시·전환 신원이 충돌한 경우에는 그 범위의 변경을 닫는다.
+필수 근거가 `Unknown`이거나 같은 권위 안에서 `Conflict`이면 그 근거를 사용하는 외부 변경을 만들지 않는다. 전환 중이면 현재 cursor와 성공한 게시를 유지하고 해당 단계에 머문다. 안정 상태이면 근거가 충분한 그룹만 독립적으로 계산할 수 있다. 보조 RDS 정보가 없는 것처럼 범위가 제한된 불확실성은 전체 틱을 멈추지 않는다. 가용 영역 자료가 없어 한 그룹이 목록 갱신을 보류해도 그 보류는 그 그룹에만 적용되고 다른 그룹의 계산은 그대로 진행한다(D-90). writer 권위·현재 게시·전환 신원이 충돌한 경우에는 그 범위의 변경을 닫는다.
 
 정제는 현재 writer·reader 구성원, 좌표별 health, 연속 횟수와 지속 시간, 게시 host, Blue/Green 신원, 이번 틱의 주도 시나리오와 근거 부족 이유를 한 번 계산한다. 시나리오는 원본 `Snapshot`을 직접 보지 않고 이 결과만 받는다.
 
@@ -1784,21 +1778,31 @@ RDS는 일반적인 유지 판단과 `Refresh` 뒤 새 근거 판정을 나눈�
 - Blue/Green 커서의 배포 식별자와 현재 관측이 다른 배포를 가리킴
 - 요청한 시각 뒤에 시작한 RDS 성공이 아직 없음
 
-근거가 부족하면 현재 `Desired`를 바꾸지 않는다. 전환 커서가 있으면 그 단계에 머물고, 안정 상태라면 판단 가능한 역할만 독립적으로 계산한다.
+근거가 부족하면 현재 `Desired`를 바꾸지 않는다. 전환 커서가 있으면 그 단계에 머물고, 안정 상태라면 판단 가능한 그룹만 독립적으로 계산한다.
 
 ## 게시할 좌표는 그 게시를 만드는 틱에서 고른다
 
 관측된 IP를 후보 상태로 오래 붙들지 않는다. 실제 `Publication`을 만드는 틱의 `Snapshot`에서, 그때 인정된 좌표 중 사용할 host를 고른다.
 
-Blue/Green 전환 중 target 인스턴스가 다른 IP로 다시 떠도 다음 target SQL 성공 회차가 topology와 member IP 좌표 generation을 갱신하고 `observe.Coordinator`가 새 IP monitor를 동기화한다. 표준 이름으로 돌아갈 때도 source SQL이 green에 다시 연결돼 성공한 generation을 게시해야 한다. 실제 `Publication`을 만드는 틱은 그때 `Fresh`한 source 이름 좌표와 target IP 좌표를 고른다.
+Blue/Green 전환 중 target 인스턴스가 다른 IP로 다시 떠도 다음 target SQL 성공 회차가 discovery generation을 갱신하고 Coordinator가 새 IP monitor를 동기화한다. 표준 이름으로 돌아갈 때도 source SQL이 green에 다시 연결돼 성공한 discovery generation을 게시해야 한다. 실제 Publication을 만드는 틱은 그때 Fresh한 source 이름 좌표와 target IP 좌표를 고른다.
 
 ## reader 목록의 순서는 결정적으로 유지한다
 
-순서가 바뀌면 같은 주소 집합도 다른 `Desired`로 보여 새 세대와 `RELOAD`를 만든다. 그래서 새 reader 후보는 인스턴스 이름으로 정렬한다. 전환 창에서 이미 게시된 reader는 현재 ConfigMap 순서를 유지하고 새 후보만 뒤에 붙인 뒤 중복을 제거한다. PgBouncer 분배는 별도 설정으로 정하며 이 순서에 기대지 않는다.
+순서가 바뀌면 같은 주소 집합도 다른 `Desired`로 보여 새 세대와 `RELOAD`를 만든다. 그래서 목록은 그룹마다 따로 만들고, 그룹 사이의 순서는 `g.String()` 오름차순으로 고정한다(D-86).
+
+후보는 이번 generation의 reader이고 현재 writer는 항상 제외한다(D-96). 그룹의 목록은 그 후보에서 다음 순서로 뽑는다.
+
+1. 그룹에 `zone`이 있으면 마지막 성공 RDS inventory의 `Instance.AvailabilityZone`이 그 값과 같은 멤버만 남긴다. 가용 영역을 아직 확인하지 못한 멤버는 어떤 그룹에도 넣지 않는다.
+2. `include`가 비어 있지 않으면 교집합을 취하고, `exclude`는 항상 차집합으로 뺀다.
+3. 그 뒤에 상태 확인 게이트와 정렬, 마지막 남은 주소를 빼지 않는 규칙을 그룹 안에서 그대로 적용한다.
+
+`zone`을 쓴 그룹인데 가용 영역 자료가 없으면 새 목록을 만들지 않고 현행 게시를 유지한다. `zone`을 쓰지 않은 그룹은 가용 영역 자료가 필요 없다(D-90). 재시작 뒤에도 각 그룹의 게시된 host 목록이 그 그룹 배치의 내구 기록이다. 이미 게시된 멤버는 그 기록으로 소속을 알고, 처음 보는 멤버만 RDS 성공을 기다린다.
+
+그룹 안의 새 후보는 인스턴스 이름으로 정렬한다. 전환 창에서 이미 게시된 reader는 그 그룹의 현재 ConfigMap 순서를 유지하고 새 후보만 뒤에 붙인 뒤 중복을 제거한다. PgBouncer 분배는 별도 설정으로 정하며 이 순서에 기대지 않는다.
 
 # 세 가지 게이트가 목록·관측 수명·외부 변경을 제한한다
 
-정제된 사실이 곧바로 게시로 이어지지는 않는다. 목적이 다른 게이트 세 개를 둔다. 상태 확인과 쓰기 권한 게이트는 `control`이 적용한다. monitor 수명을 정하는 부재 게이트의 임계값도 `control`이 `ObservationPlan`에 넣고, runtime은 status 커밋 뒤에만 그 plan을 `observe.Coordinator`에 전달한다.
+정제된 사실이 곧바로 게시로 이어지지는 않는다. `health gate`는 주소 목록, `missing gate`는 monitor 수명, `write gate`는 외부 효과 범위를 제한한다. control은 세 gate의 정책과 결론을 한 번 계산한다. missing threshold는 ObservationPlan에 넣고 runtime이 status 커밋 뒤 Coordinator에 전달한다.
 
 ## 상태 확인 게이트는 데이터베이스 주소 목록을 바꾼다
 
@@ -1849,18 +1853,18 @@ missing =
 | `Gate` 상태          | 허용하는 변경 |
 |---|---|
 | `Open` | Deployment·Service·PDB, Agent 이미지, Pod 회수, 현행 `Desired` 게시 |
-| `AgentCutoverOnly` | 승인된 역할의 새 Contract key 추가·보존·안전한 옛 key 정리와 Agent image patch |
+| `AgentCutoverOnly` | 승인 기록에 담긴 그룹의 새 Contract key 추가·보존·안전한 옛 key 정리와 Agent image patch |
 | `Closed` | 외부 변경 없음 |
 
 Kubernetes 자원 관측이나 현재 게시물 관측이 불완전하면 `Closed`다. serving Agent의 `Ack.contractVersion`이 `Manager`의 현행 Contract와 정확히 같지 않을 때도 일반 topology 변경을 막는다.
 
-다만 Contract 불일치를 해소할 승인 기록과 역할별 cutover `Desired`가 있으면 `AgentCutoverOnly`를 사용할 수 있다. 이 gate는 Contract별 key 수명과 승인된 Agent image만 바꾸고 새 topology 단계, 일반 workload 변경과 Pod 회수는 계속 막는다.
+다만 Contract 불일치를 해소할 승인 기록과 그룹별 cutover `Desired`가 있으면 `AgentCutoverOnly`를 사용할 수 있다. 이 gate는 Contract별 key 수명과 승인된 Agent image만 바꾸고 새 topology 단계, 일반 workload 변경과 Pod 회수는 계속 막는다.
 
 게이트는 시나리오가 만든 값을 다른 값으로 고치지 않는다. 허용하지 않는 변경을 `Decision`에서 빼고, `report`에는 무엇이 막혔는지 남긴다.
 
 # 한 틱에서 토폴로지 시나리오는 하나만 판단한다
 
-Blue/Green, writer 장애 조치와 reader 계산은 같은 역할 ConfigMap에 겹치는 결론을 낼 수 있다. 큰 변화가 작은 변화를 포함하므로 정제가 현재 커서와 관측을 보고 토폴로지 판단의 주도권 하나를 먼저 고른다.
+Blue/Green, writer 장애 조치와 reader 계산은 같은 그룹 ConfigMap에 겹치는 결론을 낼 수 있다. 큰 변화가 작은 변화를 포함하므로 정제가 현재 커서와 관측을 보고 토폴로지 판단의 주도권 하나를 먼저 고른다.
 
 ```text
 활성 Blue/Green 커서가 있음   Blue/Green 시나리오
@@ -1870,9 +1874,11 @@ Blue/Green, writer 장애 조치와 reader 계산은 같은 역할 ConfigMap에 
 
 Blue/Green은 이름이 가리키는 물리 클러스터 전체를 바꾸고, writer 장애 조치는 인스턴스 역할을 바꾸며, reader 시나리오는 목록만 바꾼다. 큰 변화가 작은 변화를 포함하므로 위 순서로 처리한다.
 
-두 시나리오가 같은 틱에서 각자 ConfigMap을 만들지 않는다. Reader 목록이 필요한 writer 시나리오는 reader 목록을 만드는 공통 계산을 호출한다. 창 중에 이미 게시된 주소를 유지할지는 writer 시나리오가 정한다.
+두 시나리오가 같은 틱에서 각자 ConfigMap을 만들지 않는다. reader 목록이 필요한 writer 시나리오는 그룹별 목록을 만드는 공통 계산을 호출한다. 이 계산은 그룹마다 독립이라 `zone`을 쓴 그룹의 가용 영역 자료가 없다고 다른 그룹의 계산이 멈추지 않는다. 창 중에 이미 게시된 주소를 유지할지는 writer 시나리오가 정한다.
 
-Deployment·Service 수렴과 Agent 교체는 토폴로지와 다른 상태 축으로 계산한다. Contract가 일치하는 일반 교체는 topology 전환이 열리면 image patch와 Pod 회수를 멈추고 승인만 보존한다. Contract가 불일치하고 승인된 clean cutover가 있으면 반대로 새 topology 효과를 멈춘 채 `AgentCutoverOnly`로 reader·writer를 수렴시킨 뒤 저장된 cursor에서 전환을 재개한다.
+Deployment·Service 수렴과 Agent 교체는 topology와 다른 상태 축이다. Contract가 일치하는 일반 Agent 교체는 topology 전환이 열리면 허가만 보존하고 image patch와 Pod 회수를 멈춘다.
+
+Contract가 다르고 승인된 clean cutover가 있으면 순서를 반대로 한다. 새 topology 효과를 멈추고 `AgentCutoverOnly`에서 reader, writer 순서로 Agent를 현행 Contract에 수렴시킨다. 옛 key 부재와 현행 Ack 수렴을 확인한 status commit 뒤에 다음 틱이 저장된 cursor에서 topology 전환을 재개한다.
 
 # `Decision`은 한 틱의 최종 결과다
 
@@ -1882,20 +1888,20 @@ Deployment·Service 수렴과 Agent 교체는 토폴로지와 다른 상태 축�
 | 결과            | 의미                                                    |
 | ------------- | ----------------------------------------------------- |
 | `Workload`    | 같은 틱에서 병합한 CR 설정으로 Deployment·Service·PDB를 맞출 수 있는가   |
-| `AgentImage`  | 이번 틱에 이미지 변경 권한을 받은 역할과 이미지                           |
+| `AgentImage`  | 이번 틱에 이미지 변경 권한을 받은 그룹과 이미지                           |
 | `Reclaim`     | UID가 여전히 같은 경우에만 삭제할 Pod                              |
-| `Publish`     | 역할별 Contract, `Hosts`, `Port`, generation과 적용 방법              |
-| `Status`      | 커서, `collect`, `report`                               |
-| `Observation` | discovery·metadata와 monitor의 관측 정책인 `ObservationPlan` |
-| `RefreshRDS`  | 이 시각 뒤에 시작한 RDS 갱신이 필요하다는 요청                          |
-| `Gate`        | 이번 틱에 어떤 변경이 허용됐고 왜 제한됐는지                             |
-| `NextTick`    | 다음 틱까지 기다릴 시간                                         |
-| `ApprovalEvent` | pending 허가 edge를 status commit 뒤 소비할지 유지할지 정한 `Retain`·`ConsumeAfterStatus` |
+| `Publish`     | 그룹별 Contract, `Hosts`, `Port`, `desiredGeneration`과 적용 방법 |
+| `Status`      | cursor, collect, report |
+| `Observation` | discovery·metadata와 monitor의 관측 정책인 ObservationPlan |
+| `RefreshRDS`  | 이 시각 뒤에 시작한 RDS 갱신이 필요하다는 요청 |
+| `Gate`        | 이번 틱에 어떤 변경이 허용됐고 왜 제한됐는지 |
+| `NextTick`    | 다음 틱까지 기다릴 시간 |
+| `ApprovalEvent` | pending 허가 사건을 유지하는 `Retain` 또는 status commit이 성공한 뒤 소비하는 `ConsumeAfterStatus` |
 
 
 `Decision`은 실행할 명령의 순서 목록이 아니다. 여러 틱에 걸친 순서는 커서의 `phase`와 `step`으로 나눈다. `runtime`이나 `apply`가 시나리오 조건문을 추가해 순서를 다시 판단하지 않는다.
 
-역할이 `Publish`에 없으면 그 ConfigMap을 건드리지 않는다. `Hosts`가 빈 게시도 만들지 않는다. 근거가 없어 게시하지 않는 상태와 빈 주소 목록을 게시하는 상태를 같은 모양으로 만들지 않는다.
+그룹이 `Publish`에 없으면 그 그룹의 ConfigMap을 건드리지 않는다. `Hosts`가 빈 게시도 만들지 않는다. 근거가 없어 게시하지 않는 상태와 빈 주소 목록을 게시하는 상태를 같은 모양으로 만들지 않는다.
 
 # 같은 CR의 틱은 직렬로 실행한다
 
@@ -1914,7 +1920,7 @@ CR을 삭제하고 같은 namespace와 name으로 다시 만들면 작업 대기
 # 한 틱의 실행 순서
 
 한 CR의 틱은 상태 커밋을 경계로 순수 판단과 외부 효과를 나눈다. 낡은 CR로 만든 판단이 게시나 worker 변경까지 나가는 것을 막고, 커밋 뒤 실패는 다음 틱이 실제 상태에서 이어 갈 수 있게 하려면 다음 순서를 지켜야 한다.
-이 목록은 판단·상태 커밋·외부 효과를 포함한 틱 전체의 순서 정본이며, 커밋 뒤 효과의 상세 순서와 부분 실패 복구는 [execution-rendering.md](execution-rendering.md)가 같은 순서를 실행 관점에서 다시 설명한다.
+이 목록은 판단·상태 커밋·외부 효과를 포함한 틱 전체의 순서를 정하며, 커밋 뒤 효과의 상세 순서와 부분 실패 복구는 [execution-rendering.md](execution-rendering.md)가 같은 순서를 실행 관점에서 다시 설명한다.
 
 ```text
 1  현재 CR과 UID 수명 확인
@@ -1922,14 +1928,14 @@ CR을 삭제하고 같은 namespace와 name으로 다시 만들면 작업 대기
 3  RDS 관측 조건을 등록하고 현재 등록 번호 확정
 4  캐시·CR·pending approval edge를 `Snapshot`으로 조립
 5  `Decision`을 정확히 한 번 계산
-6  역할 ConfigMap의 Contract key 전체를 읽어 게시 후보 사전 확인
+6  그룹 ConfigMap의 Contract key 전체를 읽어 게시 후보와 desiredGeneration 사전 확인
 7  CR UID·resourceVersion 확인, 바뀐 `status` 조건부 커밋
 8  commit 성공과 `ConsumeAfterStatus`가 함께 있으면 approval latch 소비
 9  Deployment·Service·PDB 일반 수렴
 10 cutover면 새 Contract key 추가, 옛 key 보존
 11 허가된 Agent 이미지 반영
-12 역할별 현행 `Desired` 게시
-13 cutover 수렴을 확인한 역할의 옛 key 정리
+12 그룹별 현행 `Desired` 게시
+13 cutover 수렴을 확인한 그룹의 옛 key 정리
 14 `Decision.Reclaim`의 Pod를 UID 확인 뒤 회수
 15 `ObservationPlan` 동기화. 이후 discovery 결과마다 monitor 집합 즉시 동기화
 16 필요한 RDS 갱신 요청
@@ -1944,7 +1950,7 @@ CR을 더 이상 관리하지 않을 때는 RDS 등록을 먼저 해제한 뒤 �
 
 ## 게시 후보를 상태 커밋 전에 확인한다
 
-게시 후보 사전 확인은 새 `Decision`을 실행하기 전에 실제 ConfigMap의 소유권·Contract별 key·세대·바이트가 읽은 상태와 맞는지 확인하는 읽기 경계다. 같은 내용의 세대를 불필요하게 올리거나 다른 소유자의 게시를 덮지 않도록 현재 CR UID가 소유한 key 전체를 읽는다. 현행 key만 해석하고 cutover 중 옛 key는 opaque bytes로 보존하며, 이 단계에서는 아무것도 쓰지 않는다.
+게시 후보 사전 확인은 새 Decision을 실행하기 전에 실제 ConfigMap의 소유권·Contract별 key·desiredGeneration·byte가 읽은 상태와 맞는지 확인하는 경계다. 같은 내용의 generation을 불필요하게 올리거나 다른 소유자의 게시를 덮지 않도록 현재 CR UID가 소유한 key 전체를 읽는다. 현행 key만 해석하고 cutover 중 옛 key는 opaque byte로 보존하며, 이 단계에서는 아무것도 쓰지 않는다.
 
 같은 내용이면 기존 세대와 실제 바이트를 유지할 수 있고, 이미 더 높은 세대가 있거나 소유자가 다르면 오래된 판단을 버릴 수 있다.
 
@@ -1968,9 +1974,9 @@ RDS 왕복은 전환 중 여러 control tick보다 길어 같은 틱에서 기�
 
 ## 다음 틱 간격은 `Decision`이 정한다
 
-`Decision.NextTick`은 control이 현재 모드에 맞게 고른 다음 판단 시각이다. 기본값과 모드별 시간은 [operations.md](operations.md)가 정본이며, `runtime`은 왜 그 간격인지 해석하지 않고 받은 값을 그대로 예약한다.
+`Decision.NextTick`은 control이 현재 모드에 맞게 고른 다음 판단 간격이다. 기본값과 모드별 시간은 [operations.md의 Tick과 관측](operations.md#tick과-관측)이 소유하며, runtime은 왜 그 간격인지 해석하지 않고 받은 값을 그대로 예약한다.
 
-source와 target discovery는 전환 중에도 3초를 유지한다. Blue/Green에서는 성공한 SQL 회차마다 그 결과의 hostname을 한 번 resolve한다. 별도 DNS 주기나 가속은 없으며 SQL 실패 시 새 generation을 게시하지 않고 직전 성공 generation을 유지한다.
+source와 target discovery는 전환 중에도 3초를 유지한다. Blue/Green에서는 성공한 SQL 회차마다 그 결과의 hostname을 한 번 resolve한다. 별도 DNS 주기나 가속은 없으며 SQL 실패 시 새 discovery generation을 게시하지 않고 직전 성공 generation을 유지한다.
 
 # 같은 상태의 두 번째 틱은 멱등이다
 
@@ -1982,10 +1988,10 @@ source와 target discovery는 전환 중에도 3초를 유지한다. Blue/Green�
 CR 상태 내용
 Deployment·Service·PDB
 Deployment 세대와 롤아웃
-역할 ConfigMap의 Contract별 `Desired` 바이트·세대·게시 시각
+그룹 ConfigMap의 Contract별 Desired byte·desiredGeneration·게시 시각
 Agent 설정 파일
 PgBouncer `RELOAD`·`PAUSE`·`KILL_CLIENT`·`RESUME`
-이미 같은 tuple을 보고한 `Ack`
+이미 같은 `(Contract, appliedGeneration)`을 보고한 Ack
 ```
 
 판단을 다시 하는 것과 외부 상태를 다시 흔드는 것은 다르다.
@@ -1999,9 +2005,9 @@ PgBouncer `RELOAD`·`PAUSE`·`KILL_CLIENT`·`RESUME`
 | CR 병합 또는 `Decision` 구조의 치명적 오류        | 외부 변경 없음                   | 상태·Deployment·Service·게시·워커 변경·다음 틱 | `Manager` 오류로 드러냄               |
 | 게시 후보 사전 확인 실패                        | 읽은 실제값뿐                    | 상태와 모든 외부 변경                        | 같은 틱에서 다시 읽지 않고 다음 틱            |
 | 상태 충돌·부재·기타 상태 쓰기 오류                  | 메모리에 준비한 값과 pending approval latch 유지 | Deployment·Service·게시·워커 변경·RDS 요청  | 같은 event ID와 새 관측으로 다음 틱 재판단 |
-| cutover key 추가 뒤 image patch 오류           | 커밋된 승인과 옛·새 Contract key      | 다음 역할과 옛 key 정리. topology 효과도 계속 막음 | 옛 Pod는 옛 key로 serving, 같은 image patch 재시도 |
+| cutover key 추가 뒤 image patch 오류           | 커밋된 승인과 옛·새 Contract key      | 다음 그룹과 옛 key 정리. topology 효과도 계속 막음 | 옛 Pod는 옛 key로 serving, 같은 image patch 재시도 |
 | Deployment·Service 반영 중 오류            | 커밋된 상태와 앞에서 성공한 API 요청     | 남은 workload·Agent image·`Desired`·Pod 회수. 되돌리기는 하지 않음 | 워커 동기화·RDS 요청·다음 틱 뒤 실제 상태에서 계속 |
-| writer ConfigMap 게시 성공 뒤 reader 게시 실패 | 커밋된 상태와 writer 게시          | 남은 reader 게시·Pod 회수. writer 되돌리기와 같은 틱 재시도는 안 함 | 워커 동기화·RDS 요청·다음 틱 뒤 양쪽 실제값 확인  |
+| writer 그룹 ConfigMap 게시 성공 뒤 reader 그룹 게시 실패 | 커밋된 상태와 writer 그룹 게시          | 남은 reader 그룹 게시·Pod 회수. writer 그룹 되돌리기와 같은 틱 재시도는 안 함 | 워커 동기화·RDS 요청·다음 틱 뒤 양쪽 실제값 확인  |
 | 리더 취소                                 | API 서버가 이미 반영한 요청은 남을 수 있음 | 취소 확인 뒤 새 외부 변경과 타이머                | 다음 리더가 실제 상태에서 계속               |
 
 
@@ -2009,7 +2015,7 @@ PgBouncer `RELOAD`·`PAUSE`·`KILL_CLIENT`·`RESUME`
 
 상태 요청이 API 서버에서 반영된 직후 호출한 쪽이 타임아웃을 볼 수도 있다. 이전 리더는 성공 여부를 추측해 다음 ConfigMap을 게시하지 않는다. 다음 리더나 다음 틱이 CR 상태와 실제 자원을 다시 읽는다.
 
-프로세스 메모리의 캐시, `Snapshot`, `Decision`, 게시 준비값과 타이머를 재생하지 않는다. 재시작 뒤 판단의 기준은 CR 커서·`collect`, 실제 Deployment·Service·ConfigMap Contract key와 Pod Ack tuple이다.
+프로세스 메모리의 cache, Snapshot, Decision, 게시 준비값과 timer를 재생하지 않는다. 재시작 뒤 판단의 기준은 CR cursor·collect, 실제 Deployment·Service·ConfigMap Contract key와 Pod `(Contract, appliedGeneration)` Ack다.
 
 # 검토한 다른 실행 방식
 
@@ -2035,7 +2041,7 @@ RDS 왕복은 전환 중 여러 틱보다 길다. 기다리면 한 틱이 외부
 
 ## 관측 결과를 CR에 별도 최종 정상값으로 복사하는 방식
 
-근거가 부족할 때 아무것도 게시하지 않으면 실제 역할 ConfigMap이 그대로 남는다. 같은 주소 목록을 CR에 다시 저장하면 기준이 둘이 되어 어긋날 수 있으므로 실제 자원과 내구 커서를 기준으로 삼는다.
+근거가 부족할 때 아무것도 게시하지 않으면 실제 그룹 ConfigMap이 그대로 남는다. 같은 주소 목록을 CR에 다시 저장하면 기준이 둘이 되어 어긋날 수 있으므로 실제 자원과 내구 커서를 기준으로 삼는다.
 
 ## 상태 충돌 뒤 같은 틱에서 새 CR을 읽어 다시 쓰는 방식
 

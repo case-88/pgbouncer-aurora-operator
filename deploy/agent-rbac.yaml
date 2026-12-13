@@ -1,0 +1,33 @@
+# §5.15 · Agent 신원. CR 이 있는 namespace 마다 한 번 만든다. Manager 는 serviceaccounts 권한이 없어 만들지 않는다(D-25).
+# PgBouncer Pod 의 serviceAccountName 은 contract.AgentServiceAccount("pgbouncer-aurora-agent")로 고정이다.
+# namespace 를 바꿔 적용한다: kubectl apply -n <cr-namespace> -f deploy/agent-rbac.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pgbouncer-aurora-agent
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pgbouncer-aurora-agent
+rules:
+  # 자기 역할 ConfigMap 만 읽는다. list 는 없다(1차). 이름은 CR 이름으로 정해지므로 resourceNames 로 좁히지 못한다.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "watch"]
+  # 자기 Pod 의 annotation 만 쓴다.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pgbouncer-aurora-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pgbouncer-aurora-agent
+subjects:
+  - kind: ServiceAccount
+    name: pgbouncer-aurora-agent

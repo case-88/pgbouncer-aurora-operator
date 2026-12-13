@@ -4,7 +4,7 @@
 
 장르: 규범 · 수명: 거의 불변
 
-불변식은 [invariants.md](invariants.md)가 소유한다. 이 문서는 그것을 계층별 금지로 투영하고, **각 금지를 무엇이 강제하는지** 적는다. 등급 정의는 [../README.md](README.md#강제력-사다리).
+불변식은 [invariants.md](invariants.md)가 소유한다. 이 문서는 그것을 계층별 금지로 투영하고, **각 금지를 무엇이 강제하는지** 적는다. 등급 정의는 [../README.md](PostgreSQL/pgBouncer/new-pgbouncer-aurora-operator/docs/archive/docs/README.md#강제력-사다리).
 
 ---
 

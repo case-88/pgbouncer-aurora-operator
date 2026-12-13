@@ -1,200 +1,131 @@
+// §5.2 · internal/guard
 package guard
 
 import (
-	"maps"
+	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 )
 
-const module = "github.com/case-88/pgbouncer-aurora-operator"
+const (
+	rulesDoc   = "../../.blueprint/05-building-blocks/README.md"
+	modulePath = "github.com/case-88/pgbouncer-aurora-operator"
+)
 
-func pkg(name string) string { return module + "/internal/" + name }
-
-// api 는 사용자 대면 CRD 스키마다. agent 는 그것을 볼 수 없다 — 보면 topology
-// 를 해석할 수 있게 되고, 그것이 I-4 가 막는 것이다.
-//
-// control 은 볼 수 있다. 커서와 정책이 CR 에 있으므로 타입을 막으면 조립이
-// 그것을 손으로 번역해야 하고, 그 매핑을 빠뜨리면 커서가 조용히 사라진다.
-// 판단이 워크로드를 못 보게 하는 것은 import 금지가 아니라 Snapshot 에 그
-// 필드를 두지 않는 것으로 한다 (.docs/overview.md).
-const api = module + "/api/v1alpha1"
-
-// clockCalls are the ways a package can read the wall clock. control takes
-// `now` as an argument precisely so that it never needs any of them: a tick
-// has exactly one instant, and a table test can name it.
-var clockCalls = []string{
-	"time.Now", "time.Since", "time.Until",
-	"time.After", "time.Tick", "time.Sleep",
-	"time.NewTimer", "time.NewTicker",
-}
-
-// boundaries is .docs/overview.md, in a form that fails the build.
-//
-// Adding a package here is cheap. Removing a rule is a design change and
-// belongs in an ADR first.
-var boundaries = map[string]Rules{
-	// control decides and nothing else. It reaches for no client, no clock,
-	// no randomness, and no sibling package: every input arrives as an
-	// argument. Only contract is allowed, since a Decision names the payload
-	// that will be published.
-	//
-	// encoding/json is banned for a different reason than the rest. Turning a
-	// Decision into bytes is apply's job; an encoder here means the wire is
-	// being built in the wrong place. It also means a decision can never pry
-	// open the agent's display annotations, whatever else changes.
-	"control": {
-		Imports: []string{
-			"k8s.io/", "sigs.k8s.io/", "github.com/aws/",
-			"net", "os", "math/rand", "crypto/rand", "encoding/json",
-			pkg("observe"), pkg("apply"), pkg("runtime"), pkg("agent"), pkg("guard"),
-		},
-		Calls: clockCalls,
-	},
-
-	// observe reports facts. Writing anything is someone else's job.
-	"observe": {
-		Imports: []string{pkg("apply"), pkg("runtime"), pkg("agent")},
-	},
-
-	// apply executes a Decision. Reaching back into observation would mean
-	// re-deriving the decision it was handed.
-	"apply": {
-		Imports: []string{pkg("observe")},
-	},
-
-	// agent sees the contract and nothing else. That is what stops it from
-	// having an opinion about topology.
-	"agent": {
-		Imports: []string{pkg("control"), pkg("observe"), pkg("apply"), pkg("runtime"), api},
-	},
-}
-
-// TestGuardCatchesViolations is the red half. Without it, a Scan that quietly
-// stopped inspecting anything would leave every boundary below reporting
-// success while enforcing nothing — which is exactly the failure mode this
-// package exists to prevent.
-func TestGuardCatchesViolations(t *testing.T) {
-	findings, err := Scan(filepath.Join("testdata", "violations"), boundaries["control"])
+// TestBoundaries 는 저장소 전체를 §5.2 금지 목록과 대조한다. 위반 하나가 곧 실패다.
+func TestBoundaries(t *testing.T) {
+	rules, err := ParseRules(rulesDoc)
 	if err != nil {
-		t.Fatalf("scan fixture: %v", err)
+		t.Fatal(err)
 	}
-
-	want := []string{"os", "time.Now"}
-	for _, w := range want {
-		if !hasFinding(findings, w) {
-			t.Errorf("guard missed %q in the fixture; findings=%v", w, findings)
-		}
+	if len(rules) == 0 {
+		t.Fatal("규칙이 하나도 없다")
 	}
-}
-
-// TestBoundariesHold is the green half: the rules above, against real code.
-func TestBoundariesHold(t *testing.T) {
-	for name, rules := range boundaries {
-		t.Run(name, func(t *testing.T) {
-			findings, err := Scan(filepath.Join("..", name), rules)
-			if err != nil {
-				t.Fatalf("scan %s: %v", name, err)
-			}
-			for _, f := range findings {
-				t.Errorf("%s\n  see .docs/overview.md", f)
-			}
-		})
-	}
-}
-
-// controlExports is what control may expose as behaviour.
-//
-// boundaries.md: "동작은 Decide 하나, 데이터 타입은 필요한 만큼." Types are not
-// checked here — Snapshot and Decision have to be exported for anything to call
-// Decide at all. Behaviour is the half that has to stay at one.
-//
-// Adding a name here is allowed and cheap. It just has to happen in a diff
-// someone reads, which is the entire point: a scenario helper that quietly went
-// exported is how runtime ends up re-judging.
-var controlExports = []string{"Decide"}
-
-func TestControlExportsOneFunction(t *testing.T) {
-	got, err := ExportedFuncs(filepath.Join("..", "control"))
+	violations, skipped, err := Check("../..", modulePath, rules)
 	if err != nil {
-		t.Fatalf("scan control: %v", err)
+		t.Fatal(err)
 	}
-
-	want := map[string]bool{}
-	for _, n := range controlExports {
-		want[n] = true
+	for _, s := range skipped {
+		t.Logf("아직 없는 패키지, 건너뜀: internal/%s", s)
 	}
-
-	for _, n := range got {
-		if !want[n] {
-			t.Errorf("control exports %q; only %v may be exported\n  see .docs/overview.md", n, controlExports)
-		}
-		delete(want, n)
-	}
-	for n := range want {
-		t.Errorf("control no longer exports %q; drop it from controlExports", n)
+	for _, v := range violations {
+		t.Error(v)
 	}
 }
 
-// TestBoundariesMatchDoc는 Go guard 표와 active 책임 경계 문서를 대조한다.
-// 경계를 바꾸면 구현, 문서와 이 표를 같은 변경에서 갱신해야 한다.
-func TestBoundariesMatchDoc(t *testing.T) {
-	doc := filepath.Join("..", "..", ".docs", "overview.md")
-	fromDoc, err := RulesFromDoc(doc, module)
+// TestCheckerDetects 는 검사기 자체를 가짜 모듈로 시험한다. 규칙을 못 읽는 검사기는 통과만 시키기 때문이다.
+func TestCheckerDetects(t *testing.T) {
+	root := t.TempDir()
+	write := func(rel, src string) {
+		t.Helper()
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("internal/control/a.go", `package control
+import (
+	"encoding/json"
+	"net/http"
+	clock "time"
+	"example.com/m/internal/observe/cache"
+	"example.com/m/internal/observation"
+)
+var _ = json.Marshal
+var _ = http.Get
+var _ = cache.X
+var _ = observation.X
+func f() { _ = clock.Now(); _ = clock.Duration(1); g := clock.Now; _ = g }
+`)
+	write("internal/control/a_test.go", `package control
+import "time"
+var _ = time.Now
+`)
+	write("internal/control/sub/b.go", `package sub
+import "os"
+var _ = os.Getenv
+`)
+	write("internal/observe/pg/c.go", `package pg
+import "example.com/m/internal/observe/cache"
+var _ = cache.X
+`)
+	write("internal/observe/cache/d.go", `package cache
+var X = 1
+`)
+	write("rules.md", "```guard\ncontrol      import  net os encoding/json internal/observe\ncontrol      call    time.Now\nobserve/pg   import  internal/observe/cache\nmissing      import  os\n```\n")
+
+	rules, err := ParseRules(filepath.Join(root, "rules.md"))
 	if err != nil {
-		t.Fatalf("read %s: %v", doc, err)
+		t.Fatal(err)
 	}
-
-	for _, name := range slices.Sorted(maps.Keys(boundaries)) {
-		t.Run(name, func(t *testing.T) {
-			docRules, ok := fromDoc[name]
-			if !ok {
-				t.Fatalf("overview.md has no boundary line for %q", name)
-			}
-			diffSet(t, "import", boundaries[name].Imports, docRules.Imports)
-			diffSet(t, "call", boundaries[name].Calls, docRules.Calls)
-		})
+	violations, skipped, err := Check(root, "example.com/m", rules)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	for name := range fromDoc {
-		if _, ok := boundaries[name]; !ok {
-			t.Errorf("overview.md forbids things for %q but the Go table has no such package", name)
-		}
+	if strings.Join(skipped, ",") != "missing" {
+		t.Errorf("skipped = %v, want [missing]", skipped)
 	}
-}
-
-// diffSet reports both directions. Reporting only one lets a doc that quietly
-// dropped an entry look like a doc that never had it.
-func diffSet(t *testing.T, kind string, code, doc []string) {
-	t.Helper()
-
-	inDoc := map[string]bool{}
-	for _, e := range doc {
-		inDoc[e] = true
+	want := []string{
+		"internal/control/a.go: control import 금지인데 encoding/json",
+		"internal/control/a.go: control import 금지인데 example.com/m/internal/observe/cache",
+		"internal/control/a.go: control import 금지인데 net/http",
+		"internal/control/a.go:13: control call 금지인데 clock.Now",
+		"internal/control/a.go:13: control call 금지인데 clock.Now",
+		"internal/control/sub/b.go: control import 금지인데 os",
+		"internal/observe/pg/c.go: observe/pg import 금지인데 example.com/m/internal/observe/cache",
 	}
-	inCode := map[string]bool{}
-	for _, e := range code {
-		inCode[e] = true
+	var got []string
+	for _, v := range violations {
+		got = append(got, v.String())
 	}
-
-	for _, e := range slices.Sorted(maps.Keys(inCode)) {
-		if !inDoc[e] {
-			t.Errorf("%s %q is forbidden in Go but missing from overview.md", kind, e)
-		}
-	}
-	for _, e := range slices.Sorted(maps.Keys(inDoc)) {
-		if !inCode[e] {
-			t.Errorf("%s %q is listed in overview.md but not forbidden in Go", kind, e)
-		}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("위반 목록이 다르다.\n got:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
 
-func hasFinding(findings []Finding, what string) bool {
-	for _, f := range findings {
-		if strings.Contains(f.What, what) {
-			return true
+func TestImportMatches(t *testing.T) {
+	cases := []struct {
+		p, item string
+		want    bool
+	}{
+		{"k8s.io/api/core/v1", "k8s.io/", true},
+		{"net", "net", true},
+		{"net/http", "net", true},
+		{"netip", "net", false},
+		{"example.com/m/internal/observe/pg", "internal/observe", true},
+		{"example.com/m/internal/observation", "internal/observe", false},
+		{"example.com/m/api/v1alpha1", "api/v1alpha1", true},
+		{"github.com/aws/aws-sdk-go-v2/service/rds", "github.com/aws/", true},
+		{"github.com/jackc/pgx/v5", "github.com/", true},
+		{"example.com/m/internal/config", "internal/", true},
+	}
+	for _, c := range cases {
+		if got := importMatches("example.com/m", c.p, c.item); got != c.want {
+			t.Errorf("importMatches(%q, %q) = %v, want %v", c.p, c.item, got, c.want)
 		}
 	}
-	return false
 }

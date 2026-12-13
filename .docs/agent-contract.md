@@ -5,7 +5,7 @@
 
 - [세 버전은 서로 다른 변화를 나타낸다](#세-버전은-서로-다른-변화를-나타낸다)
 - [CR 하나는 현행 Contract 하나만 사용한다](#cr-하나는-현행-contract-하나만-사용한다)
-- [역할 ConfigMap과 Pod annotation이 전달 경계다](#역할-configmap과-pod-annotation이-전달-경계다)
+- [그룹 ConfigMap과 Pod annotation이 전달 경계다](#그룹-configmap과-pod-annotation이-전달-경계다)
 - [`Desired`는 최종 설정과 실행 순서를 전달한다](#desired는-최종-설정과-실행-순서를-전달한다)
 - [`Ack`는 적용 세대의 영수증이다](#ack는-적용-세대의-영수증이다)
 - [한 세대의 완료 조건은 필수와 부가로 나뉜다](#한-세대의-완료-조건은-필수와-부가로-나뉜다)
@@ -24,7 +24,7 @@
 - [C 연결의 관측은 표시일 뿐 판단이 아니다](#c-연결의-관측은-표시일-뿐-판단이-아니다)
 - [실패 표는 Ack 여부를 한곳에서 닫는다](#실패-표는-ack-여부를-한곳에서-닫는다)
 
-이 문서는 `Manager`가 역할별 적용 목표를 게시하고, PgBouncer Pod 안의 `Agent`가 그 목표를 설정 파일과 명령으로 적용한 뒤 결과를 보고하는 계약을 설명한다. 여기서 wire 계약은 두 프로세스가 주고받는 `Desired`와 `Ack`의 형식, 의미, 순서를 뜻한다.
+이 문서는 `Manager`가 그룹별 적용 목표를 게시하고, PgBouncer Pod 안의 `Agent`가 그 목표를 설정 파일과 명령으로 적용한 뒤 결과를 보고하는 계약을 설명한다. 여기서 wire 계약은 두 프로세스가 주고받는 `Desired`와 `Ack`의 형식, 의미, 순서를 뜻한다.
 
 `Manager`는 Aurora 토폴로지를 관측해 writer·reader 주소와 적용 방법을 정하는 제어 프로세스다. `Agent`는 PgBouncer와 같은 Pod에서 실행되며, 정해진 목표를 적용하고 그 결과만 보고한다. 이 경계가 없으면 같은 관측으로 두 프로세스가 서로 다른 writer를 고를 수 있다.
 
@@ -35,7 +35,7 @@ Manager
   │  입력: 관측 결과와 시나리오 판단
   │  Manager 시간: 전환 판단·Pod 회수 제한
   ▼
-역할 ConfigMap data["desired.v<Contract>.json"] = Desired
+그룹 ConfigMap data["desired.v<Contract>.json"] = (Contract, desiredGeneration) Desired
   │
   ├─ 없음·빈 값 ───────────────> Agent는 기다림. 오류와 Ack 없음
   ├─ 해석 실패 ────────────────> 오류 기록. Ack 없음
@@ -49,7 +49,7 @@ Agent
   ├─ 부가 적용 실패 ───────────> state에 실패 기록. Ack 가능
   ▼
 Pod annotation
-  ├─ ack   ────────────────────> Manager의 tuple 수렴 판단
+  ├─ ack   ────────────────────> Manager의 (Contract, appliedGeneration) 수렴 판단
   ├─ state ────────────────────> 사람에게 현재 상태와 부가 실패 표시
   └─ stats ────────────────────> 사람에게 누적 통계 표시
 ```
@@ -82,34 +82,36 @@ Manager의 현행 Contract
 
 `Manager`는 `Desired`를 현행 버전으로만 게시한다. Agent도 자신이 구현한 현행 버전과 정확히 일치하는 `Desired`만 적용하고 같은 버전을 Ack한다. 범위 교집합, 현재·직전 동시 지원과 빠진 버전의 정규화는 없다.
 
-serving Pod의 Ack가 없거나 깨졌거나 다른 버전이면 그 Pod의 적용 계약을 확인할 수 없다. 기존 PgBouncer 설정은 그대로 두고 일반 topology 변경, Pod 회수와 workload 변경을 멈춘다.
+serving Pod의 Ack가 깨졌거나 다른 버전이면 그 Pod의 적용 계약을 확인할 수 없다. 기존 PgBouncer 설정은 그대로 두고 일반 topology 변경, Pod 회수와 workload 변경을 멈춘다. Ack가 아직 없는 Pod는 계약을 잘못 말한 것이 아니라 말하지 않은 것이므로 여기 해당하지 않는다. 그 Pod는 [응답하지 않는 Pod 회수](agent-upgrade.md#응답하지-않는-pod는-처리-용량을-남기고-회수한다)의 `podReclaimTimeout`이 다룬다.
 
-Contract가 달라진 release는 이미 승인된 Agent 교체 안에서만 clean cutover를 수행한다. 이때 허용되는 효과는 `AgentCutoverOnly`로 제한한다.
+Contract가 달라진 release는 이미 승인된 Agent 교체 안에서만 clean cutover를 수행한다. 그 교체에서도 정확 일치 규칙은 그대로이며, 어떤 Kubernetes 효과를 허용하고 reader 그룹을 키 정렬로 돈 뒤 writer 그룹으로 가는 순서로 key·image를 바꾸는지는 [agent-upgrade.md의 clean cutover 절](agent-upgrade.md#contract-변경은-승인된-clean-cutover로-끝낸다)이 소유한다.
 
-```text
-허용   현행 Contract key에 역할별 cutover Desired 추가
-       옛 serving Pod의 Contract key 보존
-       승인된 역할의 Agent image patch
-계속   관측 · status · condition · 오류 로그
-금지   새 topology 단계 · 일반 workload 변경 · Pod 회수
-```
+cutover Desired는 호환 변환한 옛 payload가 아니다. Manager는 관측 종류별 허용 간격 안의 완료 결과인 Fresh 근거와 현재 CR 설정을 사용해 그룹별 현행 Desired 전체를 새로 만든다. 활성 topology transition이 있으면 외부 게시 전에 status에 남긴 재생 기록인 Receipt의 host·port·mode를 그대로 사용해 topology를 다시 고르지 않는다.
 
-cutover `Desired`는 호환 변환한 옛 payload가 아니다. 관측 종류별 허용 간격 안의 완료 결과인 `Fresh` 근거와 CR 설정, 활성 전환이 있으면 이미 커밋된 `Receipt`를 사용해 역할별 현행 `Desired` 전체를 새로 만들고 승인 기록에 고정하며 Contract별 generation `1`에서 시작한다. `Manager`는 현행 Contract key를 추가하되 옛 serving Pod가 읽는 key는 유지한다. 옛 Agent는 자기 Contract key의 마지막 성공 목표를 계속 적용하고, 새 Agent만 현행 key를 읽어 Ack한다. 역할별 순서와 승인·실패 경계는 [agent-upgrade.md](agent-upgrade.md)가 정한다.
+새 Pod의 `(Contract, appliedGeneration)` Ack가 승인 기록의 목표와 일치해야 그 Pod가 수렴한 것이다. cutover Desired를 승인 기록에 고정하는 일, 그룹별 교체 순서와 key 수명, 실패 경계는 [agent-upgrade.md](agent-upgrade.md)가 정의한다.
 
-Pod가 하나도 없는 최초 생성도 현행 `Desired`를 generation `1`로 게시하고 workload를 만들 수 있다. 새 Pod는 그 `Desired`를 적용해 정확한 Contract와 generation을 Ack한 뒤 serving 수렴에 참여한다.
+Pod가 하나도 없는 최초 생성도 현행 Desired를 `desiredGeneration=1`로 게시하고 workload를 만들 수 있다. 새 Pod는 그 Desired를 적용해 Contract와 appliedGeneration을 Ack한 뒤 serving 수렴에 참여한다.
 
 Contract 불일치 자체가 새 교체를 승인하지 않는다. 승인이나 cutover 근거가 없으면 동결 상태를 보고하고 사용자의 다음 허가를 기다린다.
 
-## 역할 ConfigMap과 Pod annotation이 전달 경계다
+## 그룹 ConfigMap과 Pod annotation이 전달 경계다
 
-역할 ConfigMap은 같은 역할의 모든 PgBouncer Pod가 공유하는 적용 목표 저장소다. Pod별 ConfigMap을 만들지 않되 Contract별 `Desired`는 서로 다른 data key에 둔다.
+그룹 ConfigMap은 같은 그룹의 모든 PgBouncer Pod가 공유하는 적용 목표 저장소다. 이름은 Deployment·Service·PDB와 같은 `GroupName(cr, g)` = `<cr-name>-<g.String()>`이므로 그룹마다 하나씩 있고, `g.String()`은 `writer`·`reader`·`reader-<키>`다. Pod별 ConfigMap을 만들지 않되 Contract별 `Desired`는 서로 다른 data key에 둔다.
+
+역할과 그룹은 서로 다른 축이다. **PAUSE·RESUME·cutover 의무는 그룹이 지는 `Role`이 정하고, 설정 목표는 `PgBouncerGroup`이 정한다.** `Agent`는 `EnvGroup`(`g.String()`)과 `EnvRole`을 함께 받으므로 그룹 문자열의 접두사를 파싱해 역할을 되짚지 않는다.
+
+그룹 집합은 spec만으로 정한다. writer 그룹 하나는 항상 있고, `reader.enabled`가 참이면 기본 reader 그룹이 하나 더 있으며, 기본 reader 그룹 외에 더 만들 reader 그룹을 spec에 선언하는 `additionalReaders` map의 키마다 reader 그룹이 하나씩 생긴다. 추가 reader는 최대 넷이므로 reader 그룹은 최대 다섯이고 ConfigMap은 최대 여섯이다.
 
 ```text
-<cr-name>-writer ConfigMap
+<cr-name>-writer ConfigMap            writer 그룹
   data["desired.v1.json"]   Contract v1 Pod가 읽는 목표
   data["desired.v2.json"]   clean cutover 중 v2 Pod가 읽는 목표
 
-<cr-name>-reader ConfigMap
+<cr-name>-reader ConfigMap            기본 reader 그룹
+  data["desired.v1.json"]
+  data["desired.v2.json"]
+
+<cr-name>-reader-analytics ConfigMap  `additionalReaders` 키 `analytics`의 reader 그룹
   data["desired.v1.json"]
   data["desired.v2.json"]
 ```
@@ -120,7 +122,7 @@ Agent 바이너리는 자신이 구현한 현행 Contract `vN`으로 `desired.vN
 
 평상시에는 현재 Contract key 하나만 있다. clean cutover는 새 key를 먼저 추가하고 옛 Contract Pod가 없어지며 옛 revision의 desired replica가 0이 될 때까지 이전 key를 보존한다. `Manager`는 이전 key의 bytes를 해석하거나 변환하지 않고 그대로 유지한다.
 
-`Agent`는 자기 역할 ConfigMap을 watch하고, watch가 끊기면 다시 연결한다. 자신이 계산한 key의 상태는 다음 세 가지로 가른다.
+`Agent`는 자기 그룹 ConfigMap을 watch하고, watch가 끊기면 다시 연결한다. 자신이 계산한 key의 상태는 다음 세 가지로 가른다.
 
 | 상태 | 의미 | Agent 동작 |
 |---|---|---|
@@ -130,13 +132,13 @@ Agent 바이너리는 자신이 구현한 현행 Contract `vN`으로 `desired.vN
 
 첫 두 상태는 정상적인 미게시 상태다. 셋째 상태를 미게시로 숨기면 깨진 payload가 고쳐지지 않은 채 남는다. 해석 실패는 이미 적용한 파일과 PgBouncer 상태를 되돌리거나 기존 Ack를 새 세대로 바꾸지 않는다.
 
-새 Contract의 역할 Pod 전체가 현행 tuple을 Ack하고 Deployment rollout이 끝나 옛 Contract Pod가 0이며 옛 revision의 desired replica도 0인 뒤에만 이전 key를 ConfigMap data에서 제거한다. 옛 ReplicaSet 객체가 이력으로 남아 있어도 desired replica가 0이면 새 Pod를 만들지 않는다. 정리 요청이 실패하면 두 key를 유지하고 다음 tick에서 다시 시도한다.
+새 Contract의 그룹 하나의 Pod 전체가 현행 `(Contract, appliedGeneration)`을 Ack하고 Deployment rollout이 끝나 옛 Contract Pod가 0이며 옛 revision의 desired replica도 0인 뒤에만 이전 key를 그 ConfigMap data에서 제거한다. 옛 ReplicaSet 객체가 이력으로 남아 있어도 desired replica가 0이면 새 Pod를 만들지 않는다. 정리 요청이 실패하면 두 key를 유지하고 다음 tick에서 다시 시도한다.
 
 적용 결과는 `Agent`가 자기 Pod의 `pgbouncer-aurora.io/ack` annotation에 쓴다. Pod가 그 결과를 소유하므로 교체된 Pod는 Ack 없이 시작하고, 삭제된 Pod의 Ack는 Pod와 함께 사라진다. `Deployment`의 Pod template에는 쓰지 않는다. template을 바꾸면 결과를 보고할 때마다 rolling restart가 일어나기 때문이다.
 
 ## `Desired`는 최종 설정과 실행 순서를 전달한다
 
-`Desired`는 `Manager`가 한 역할의 PgBouncer를 어느 최종 상태로 수렴시킬지 적은 게시물이다. Agent가 이전 게시물과 차이를 해석해 목표를 추측하지 않도록 최종 host와 설정을 함께 싣는다.
+`Desired`는 `Manager`가 한 그룹의 PgBouncer를 어느 최종 상태로 수렴시킬지 적은 게시물이다. 게시 위치가 그룹 ConfigMap이므로 payload 하나가 그룹 하나의 목표이고, 어느 그룹의 목표인지는 ConfigMap 이름 `GroupName(cr, g)`와 `EnvGroup`이 정한다. Agent가 이전 게시물과 차이를 해석해 목표를 추측하지 않도록 최종 host와 설정을 함께 싣는다.
 
 대표 모양은 다음과 같다.
 
@@ -162,7 +164,7 @@ users: {}
 | 값 | 의미 |
 |---|---|
 | `contractVersion` | 이 payload를 읽는 규칙의 버전 |
-| `desiredGeneration` | 이 Contract 안에서 역할의 적용 목표를 식별하는 세대 |
+| `desiredGeneration` | 이 Contract 안에서 그룹의 적용 목표를 식별하는 세대 |
 | `role` | `writer` 또는 `reader` |
 | `backendHosts` | PgBouncer가 연결할 host 목록. `Manager`가 정한 순서를 유지 |
 | `backendPort` | 위 host에 사용할 port |
@@ -180,7 +182,7 @@ Secret 값도 `Desired`에 넣지 않는다. `Agent`는 Pod에 mount된 Secret �
 
 ## `Ack`는 적용 세대의 영수증이다
 
-`Ack`는 한 Pod가 어떤 Contract를 이해하며 어느 `Desired` tuple의 필수 적용을 끝냈는지를 `Manager`에 알리는 영수증이다. `Deployment`의 Ready와 PgBouncer 적용을 구분하지 않으면 새 Pod가 뜬 사실만으로 전환을 끝낼 수 있다.
+`Ack`는 한 Pod가 어떤 Contract를 이해하며 어느 Desired의 필수 적용을 끝냈는지 Manager에 알리는 영수증이다. Desired의 `(contractVersion, desiredGeneration)`에 대해 Ack는 같은 Contract와 `appliedGeneration`을 보고한다. Deployment Ready와 PgBouncer 적용을 구분하지 않으면 새 Pod가 뜬 사실만으로 전환을 끝낼 수 있다.
 
 ```yaml
 contractVersion: 1
@@ -194,7 +196,7 @@ selfResumed: false
 | `appliedGeneration` | 필수 조각을 성공시키고 부가 조각을 시도한 세대 |
 | `selfResumed` | Manager 부재 중 Agent가 자가 `RESUME`한 이력 |
 
-`Manager`는 그 역할에서 실제 서비스 대상으로 살아 있는 Pod 전부의 `Ack.contractVersion`과 `Ack.appliedGeneration`을 읽는다. 두 값이 현재 `Desired`의 `(contractVersion, desiredGeneration)`과 정확히 같아야 수렴한 Pod다. 세대가 가리키는 `Desired`가 host를 이미 고정하므로 Ack에 같은 주소를 반복하지 않는다.
+`Manager`는 그 그룹에서 실제 서비스 대상으로 살아 있는 Pod 전부의 `Ack.contractVersion`과 `Ack.appliedGeneration`을 읽는다. 두 값이 현재 `Desired`의 `(contractVersion, desiredGeneration)`과 정확히 같아야 수렴한 Pod다. 세대가 가리키는 `Desired`가 host를 이미 고정하므로 Ack에 같은 주소를 반복하지 않는다.
 
 Ack가 증명하는 것은 다음뿐이다.
 
@@ -354,7 +356,7 @@ Agent 시간
   --postgres-timeout    PostgreSQL 관측 한 회차의 연결+query 제한
 ```
 
-Manager process option의 이름·기본값은 [operations.md](operations.md), CR의 전환·회수·자가 해제 시간은 [configuration.md](configuration.md)가 정본이다. 이 문서는 각 시간이 Agent 명령에 적용되는 경계만 정한다.
+Manager process option의 이름·기본값은 [operations.md](operations.md), CR의 전환·회수·자가 해제 시간은 [configuration.md](configuration.md)가 소유한다. 이 문서는 각 시간이 Agent 명령에 적용되는 경계만 정한다.
 
 `switchResumeTimeout`과 `podReclaimTimeout`은 Manager가 사용하며 Agent 명령의 deadline이 아니다. Agent는 이 값을 읽어 `PAUSE`나 `RESUME`을 취소하지 않는다. 반대로 `selfResumeAfter`는 Agent만 재며 Manager의 세대 제한이나 Pod 회수 제한을 대신하지 않는다.
 
@@ -398,17 +400,7 @@ Agent는 Manager Secret의 admin·stats 계정과 User Secret의 `userlist.txt`�
 
 `auth_type`은 사용자가 적은 값을 우선하고, 생략하면 Agent 기본값을 쓴다. `admin_users`와 `stats_users`에는 사용자 목록 뒤에 Manager 계정을 더하고 중복을 없앤다. 같은 username과 password는 하나로 합치지만, 같은 username에 서로 다른 password가 있으면 어느 쪽도 고르지 않고 설정 생성을 실패시킨다.
 
-다음 값은 이 operator가 PgBouncer를 조작하는 데 필요하므로 사용자가 덮을 수 없다.
-
-| 설정 | 고정값 또는 출처 | 이유 |
-|---|---|---|
-| `load_balance_hosts` | `round-robin` | `Desired.backendHosts`의 explicit reader 목록에서 새 server connection 대상을 분산 |
-| `server_round_robin` | `1` | 기존 server connection 재사용이 일부 reader에 쏠리는 일을 방지 |
-| `auth_file` | Agent가 만든 고정 경로 | Manager 계정이 포함된 userlist를 읽음 |
-| database의 `host` | `Desired.backendHosts` | topology 선택은 Manager 소유 |
-| database의 `port` | `Desired.backendPort` | 원본과 Blue/Green 대상 port가 다를 수 있음 |
-
-값과 거부 규칙의 정본은 [configuration.md](configuration.md)이며, 이 표는 같은 계약을 Agent 관점에서 다시 보여 준다.
+Agent는 operator 고정값을 새로 선택하거나 사용자 값 위에 조용히 덮지 않는다. [configuration.md의 operator 고정값 표](configuration.md#operator가-고정하는-pgbouncer-설정)가 검증한 `load_balance_hosts`, `server_round_robin`, `auth_file`과 Desired의 backend host·port를 최종 파일에 넣는다. 이 문서는 Secret과 Desired의 결합 및 파일 생성만 소유한다.
 
 고정값 위반은 렌더 중 조용히 덮지 않고 검증 단계에서 거부한다. `listen_addr`·`listen_port`·`unix_socket_dir`·`unix_socket_mode`·`auth_file`처럼 workload와 PgBouncer가 함께 알아야 하는 값은 두 렌더가 같은 해석을 사용해야 한다. 자세한 렌더 경계는 [execution-rendering.md](execution-rendering.md)가 정한다.
 
@@ -422,8 +414,8 @@ Agent는 map key를 정렬하되 `Desired.backendHosts`는 Manager가 정한 순
 
 ```text
 파일 멱등성   렌더한 바이트와 mode가 같으면 파일 쓰기를 생략
-명령 멱등성   같은 (Contract, generation)을 이미 적용했으면 명령을 생략
-예외          실행 중인 Pod의 새 resume 세대는 파일이 같아도 RESUME
+명령 멱등성   Desired의 (Contract, desiredGeneration)이 Pod Ack의 (Contract, appliedGeneration)과 같으면 명령을 생략
+예외          실행 중인 Pod의 새 resume desiredGeneration은 파일이 같아도 RESUME
 ```
 
 `skipReloadAfterGeneration`은 현행 Contract의 필드다. 값이 `0`이면 생략하지 않고, 같은 Contract의 같은 Pod가 지정된 세대를 실제로 적용했으며 `pgbouncer.ini`와 `userlist.txt`가 모두 같을 때만 `RELOAD`를 건너뛴다. 이 field를 모르는 Agent는 현행 Contract와 일치하지 않으므로 payload를 적용하거나 Ack하지 않는다.
@@ -447,9 +439,9 @@ sidecar
 
 Agent 자신의 Contract key가 아직 없으면 marker에 `(0, 0)`을 쓰고 기본 설정을 유지한다. marker가 없거나 비어 있는 첫 기동도 `(0, 0)`으로 읽는다.
 
-marker는 `(Ack.contractVersion, Ack.appliedGeneration)`이 아니다. sidecar가 명령 절차를 마치기 전에는 Ack를 쓰지 않는다. 별도 바이너리나 렌더 함수를 만들지 않고 같은 Agent 바이너리를 `--init`으로 실행한다.
+init container와 sidecar는 별도 바이너리나 렌더 함수 없이 같은 Agent 바이너리를 공개 flag `--init` 하나로 가른다. flag가 없으면 sidecar로 계속 실행하며 ConfigMap watch, 자기 Contract key 적용과 표시 관측을 유지한다. `--init`이면 자기 Contract key의 현재 `Desired`를 한 번 렌더하고 Contract·세대 marker를 기록한 뒤 종료한다. mount·파일 경로를 위한 별도 flag는 없고, 알 수 없는 flag는 기동 오류다.
 
-Agent의 공개 CLI flag는 `--init` 하나다. flag가 없으면 sidecar로 계속 실행하며 ConfigMap watch, 자기 Contract key 적용과 표시 관측을 유지한다. `--init`이면 자기 Contract key의 현재 `Desired`를 한 번 렌더하고 Contract·세대 marker를 기록한 뒤 종료한다. mount·파일 경로를 위한 별도 flag를 만들지 않으며, 알 수 없는 flag는 기동 오류다.
+marker는 `(Ack.contractVersion, Ack.appliedGeneration)`이 아니다. sidecar가 명령 절차를 마치기 전에는 Ack를 쓰지 않는다.
 
 ## C 연결의 관측은 표시일 뿐 판단이 아니다
 
@@ -487,6 +479,6 @@ C 연결은 상태를 10초마다 읽고 표시용 annotation은 1분마다 갱�
 | 실행 중인 Pod의 `RESUME` 실패 | 실패 | — | resume tuple 미보고 |
 | 같은 `(Contract, generation)` 재수신 | 이미 성공했다면 생략 | — | 기존 Ack 유지 |
 
-필수 조각이 실패하면 Contract key를 지우거나 generation을 낮추지 않는다. 같은 `Desired` tuple이 재시도의 정본이다.
+필수 조각이 실패하면 Contract key를 지우거나 generation을 낮추지 않는다. 재시도는 같은 `Desired` tuple을 그대로 다시 적용한다.
 
 `PAUSE`를 실행했을 가능성이 있는 뒤 단계가 실패하면 Agent는 그 경로를 끝내기 전에 best-effort `RESUME`을 보낸다. A 연결을 닫는 것만으로는 PgBouncer의 pause가 풀리지 않기 때문이다. 이 정리용 `RESUME`이 실패하더라도 원래 tuple의 실패 의미를 성공으로 바꾸지는 않는다.

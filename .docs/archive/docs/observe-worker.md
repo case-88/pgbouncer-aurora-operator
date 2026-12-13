@@ -313,7 +313,7 @@ discovery는 애초에 주기가 안 바뀐다(대장 1번 행). monitor와 Blue
 
 ## 워커 함수
 
-**정본은 `internal/observe/worker.go`다** ([../README.md](README.md)). 여기서는 무엇이 있어야 하는지와 그 계약만 정한다.
+**정본은 `internal/observe/worker.go`다** ([../README.md](PostgreSQL/pgBouncer/new-pgbouncer-aurora-operator/docs/archive/docs/README.md)). 여기서는 무엇이 있어야 하는지와 그 계약만 정한다.
 
 ```go
 // worker 는 연결을 붙들고 주기마다 소스를 부르는 goroutine 하나다.

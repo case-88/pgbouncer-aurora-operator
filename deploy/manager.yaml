@@ -1,0 +1,131 @@
+# §5.15 · Manager 배포. 1차 설계의 operator 신원 권한 표를 그대로 옮겼다(operations.md "Operator 권한").
+# --watch-namespace 없이 cluster 범위로 돈다. namespace 를 제한하려면 ClusterRole/ClusterRoleBinding 을 그 namespace 의 Role/RoleBinding 으로 좁힌다.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pgbouncer-aurora-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pgbouncer-aurora-operator
+  namespace: pgbouncer-aurora-system
+  # EKS 라면 IRSA 로 deploy/iam-policy.json 을 붙인 IAM 역할을 연결한다.
+  # annotations:
+  #   eks.amazonaws.com/role-arn: arn:aws:iam::<account>:role/<pgbouncer-aurora-operator-role>
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: pgbouncer-aurora-operator
+rules:
+  - apiGroups: ["pgbouncer-aurora.io"]
+    resources: ["pgbouncerauroras"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["pgbouncer-aurora.io"]
+    resources: ["pgbouncerauroras/status"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: ["pgbouncer-aurora.io"]
+    resources: ["pgbouncerauroras/finalizers"]
+    verbs: ["update"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    # delete 는 spec 에서 사라진 그룹의 자원을 회수할 때만 쓴다(D-91)
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get", "list", "watch"] # revision·옛 revision desired 관측(D-53)
+  - apiGroups: [""]
+    resources: ["services"]
+    # delete 는 사라진 그룹의 Service 와 편입 그룹이 없어진 대표 Service 에 쓴다(D-91·D-98)
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
+    # delete 는 사용자가 spec 에서 podDisruptionBudget 을 지웠을 때만 쓴다(D-57)
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    # delete 는 사라진 그룹의 ConfigMap 에만 쓴다(D-91)
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    # patch 는 traffic 게이트가 살아 있는 Pod 의 label 을 뒤집는 데 쓴다(D-92).
+    # delete 는 Pod 회수다. template 을 바꾸지 않으므로 롤아웃은 일어나지 않는다.
+    verbs: ["get", "list", "watch", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: pgbouncer-aurora-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: pgbouncer-aurora-operator
+subjects:
+  - kind: ServiceAccount
+    name: pgbouncer-aurora-operator
+    namespace: pgbouncer-aurora-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pgbouncer-aurora-operator
+  namespace: pgbouncer-aurora-system
+  labels:
+    app.kubernetes.io/name: pgbouncer-aurora-operator
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pgbouncer-aurora-operator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pgbouncer-aurora-operator
+    spec:
+      serviceAccountName: pgbouncer-aurora-operator
+      terminationGracePeriodSeconds: 120 # 합류에 timeout 이 없다. kubelet 의 종료 유예만 넉넉히 둔다
+      containers:
+        - name: manager
+          image: IMAGE # make image 가 만든 태그로 바꾼다. 같은 image 가 Agent 이미지다(D-50)
+          command: ["/manager"]
+          args:
+            - --leader-elect=true
+            - --log-format=json
+            # - --watch-namespace=db
+            # - --rds-api-region=ap-northeast-2
+          env:
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: POD_NAMESPACE
+              valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
+            # Aurora TLS 검증(verify-full) 의 루트 CA. 이미지가 AWS RDS global 번들을 이 경로에 넣는다(D-31).
+            - name: PGSSLROOTCERT
+              value: /etc/ssl/rds/global-bundle.pem
+          ports:
+            - name: metrics
+              containerPort: 8080
+            - name: health
+              containerPort: 8081
+          livenessProbe:
+            httpGet: { path: /healthz, port: health }
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: { path: /readyz, port: health }
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { memory: 512Mi }
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true

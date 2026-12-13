@@ -15,10 +15,25 @@ spec:
     singular: pgbounceraurora
   scope: Namespaced
   versions:
-    - name: v1alpha1
+    - additionalPrinterColumns:
+        - jsonPath: .status.report.writer
+          name: Writer
+          type: string
+        - jsonPath: .status.conditions[?(@.type=="Ready")].status
+          name: Ready
+          type: string
+        - jsonPath: .status.transition.transition
+          name: Transition
+          type: string
+        - jsonPath: .metadata.creationTimestamp
+          name: Age
+          type: date
+      name: v1alpha1
       schema:
         openAPIV3Schema:
-          description: PgBouncerAurora 는 Aurora 클러스터 하나와 그 앞의 고정 PgBouncer 두 벌을 묶는다.
+          description: |-
+            PgBouncerAurora 는 Aurora 클러스터 하나와 그 앞의 고정 writer·reader PgBouncer 두 벌을 나타낸다.
+            모든 CR 에 같은 값(주기·timeout·동시성)은 여기 없다. 그것은 Manager option 이다.
           properties:
             apiVersion:
               description: |-
@@ -39,47 +54,35 @@ spec:
               type: object
             spec:
               description: |-
-                PgBouncerAuroraSpec 은 원하는 상태다.
-
-                모든 CR 에 같은 값인 주기·타임아웃·동시성은 여기 없다. 그것들은 operator
-                플래그다 — 클러스터마다 다른 값만 CR 필드다. docs/operator.md
+                PgBouncerAuroraSpec 은 사용자가 선언하는 원하는 상태다. 갈래 하나가 질문 하나에 답한다.
+                secrets 는 어떤 자격으로 붙는지, discovery 는 Aurora 를 어떻게 찾는지, pgbouncer 는 무엇을 배치하는지,
+                services 는 client 가 어디로 붙는지, topologyPolicy 는 변화에 어떻게 반응하는지, agent 는 Pod 안 적용 주체를 어떻게 운영하는지.
               properties:
                 agent:
-                  description: |-
-                    AgentSpec 은 config-agent 와 그 업그레이드 정책을 정한다.
-
-                    전환 조작의 시간 예산은 여기 없다. 드레인 유예는 아예 없고(끊기로 한 연결은
-                    RELOAD 직후 즉시 끊는다), PAUSE 부터 RESUME 까지의 상한은
-                    spec.topologyPolicy.bluegreen 의 switchTimeout/switchResumeTimeout 이
-                    그것이 전환의 의미상 예산이고, 여기 또 두면 둘이 어긋난다.
-                    docs/decisions/0012-connection-handling-is-a-policy.md
+                  default: {}
+                  description: AgentSpec 은 data plane Pod 안에서 설정을 적용하는 Agent 의 image 와 수명 정책이다.
                   properties:
                     image:
-                      description: Image 를 비우면 operator 가 자기 이미지에 맞춘다.
+                      description: |-
+                        Image 는 승인된 Agent 교체의 목표 image 다. 비우면 승인 시점의 최신 Ready Manager leader Pod 가 실행 중인 image 를 쓴다.
+                        허가가 없으면 현재 Deployment image 를 보존한다.
                       type: string
                     imagePullPolicy:
-                      description: |-
-                        ImagePullPolicy 와 Resources 는 operator 소유 agent 컨테이너 양쪽에
-                        적용된다. init 과 sidecar 는 구현 세부이지 별개 워크로드가 아니다.
+                      description: ImagePullPolicy 는 init container 와 sidecar 에 함께 적용한다.
                       type: string
                     logFormat:
                       default: plain
+                      description: LogFormat 은 Agent 로그 형식이다.
                       enum:
                         - plain
                         - json
                       type: string
                     podReclaimTimeout:
                       default: 5m
-                      description: |-
-                        PodReclaimTimeout 은 agent 가 지시에 응답하지 않을 때 operator 가
-                        Pod 를 회수하는 상한이다.
-
-                        유독 긴 이유는 파괴적이기 때문이다 — 넘기면 Pod 를 지운다.
-                        bluegreen.switchResumeTimeout(30s) 보다 훨씬 길어야 정상 전환 중에
-                        멀쩡한 Pod 를 죽이지 않는다. docs/crd.md
+                      description: PodReclaimTimeout 은 현재 게시를 Ack 하지 않는 serving Pod 를 회수하기 전에 기다리는 시간이다.
                       type: string
                     resources:
-                      description: ResourceRequirements describes the compute resource requirements.
+                      description: Resources 는 init container 와 sidecar 에 함께 적용한다.
                       properties:
                         claims:
                           description: |-
@@ -140,23 +143,14 @@ spec:
                     selfResumeAfter:
                       default: 1m
                       description: |-
-                        SelfResumeAfter 는 PAUSE 가 이만큼 지속되면 agent 가 **스스로**
-                        RESUME 하는 임계다. 0 이면 비활성.
-
-                        operator 부재 중에는 podReclaimTimeout 이 동작하지 못한다 — Pod 를
-                        회수할 주체가 죽어 있기 때문이다. 이것이 그 구멍을 막는 유일한 장치다.
-
-                        agent 가 topology 를 판단하는 것이 아니다. 자기가 걸어 놓은 것을
-                        스스로 되돌리는 로컬 안전장치이며 host 를 고르지 않는다.
-                        반드시 bluegreen.switchResumeTimeout 보다 커야 한다 — 작으면 정상
-                        전환 중에 발동해 검증 전 트래픽을 흘려보낸다. docs/agent.md
+                        SelfResumeAfter 는 Manager 가 사라진 채 PAUSE 가 유지될 때 Agent 가 스스로 RESUME 하기까지의 시간이다.
+                        마지막 안전망이지 정상 제어 경로가 아니다. switchResumeTimeout 보다 커야 한다(CEL 이 검사한다).
                       type: string
                     upgradePolicy:
                       default: rollout
                       description: |-
-                        AgentUpgradePolicy 는 허가된 agent 이미지 캠페인이 고정 Deployment 두 벌을
-                        어떻게 바꾸는지 정한다. 허가 자체는 시각 사건이지 topology 사건이 아니다.
-                        docs/decisions/0011-agent-upgrade-is-a-separate-axis.md
+                        UpgradePolicy 는 허가된 Agent image 교체를 적용하는 방식이다.
+                        none 은 자동 교체 안 함, rollout 은 허가된 역할을 일반 Deployment rollout, smart 는 reader 수렴 뒤 writer 교체.
                       enum:
                         - none
                         - rollout
@@ -164,57 +158,58 @@ spec:
                       type: string
                     upgradeWindow:
                       description: |-
-                        UpgradeWindow 는 cron 표현식이다(CRON_TZ 접두 허용). 각 발생이 새 이미지
-                        캠페인을 허가하며, 이미 허가된 캠페인을 중단시키지는 않는다. 비우면
-                        프로세스 시작 시에만 허가한다.
+                        UpgradeWindow 는 Agent 교체 허가 사건을 만드는 cron 식이다. 비우면 leader 기동 때 한 번 허가한다.
+                        값이 있으면 기동 때 놓친 최신 예약 하나만 복원하고 다음 예약 시각까지 잔다. cron 문법 검증은 Manager 가 병합 뒤에 한다.
                       type: string
                   type: object
                 discovery:
                   description: |-
-                    DiscoverySpec 은 Aurora 클러스터를 어떻게 찾고 접속하는지 정한다.
-                    주기와 타임아웃은 여기 없다(operator 플래그).
+                    DiscoverySpec 은 source Aurora 클러스터에 접속하고 instance hostname 을 만드는 데 꼭 필요한 값이다.
+                    writer endpoint = clusterName + ".cluster-" + endpointDomain, reader = clusterName + ".cluster-ro-" + endpointDomain,
+                    instance = server_id + "." + endpointDomain. RDS 가 주소를 주더라도 instance hostname 은 이 규칙 하나로 만든다.
                   properties:
                     clusterName:
-                      description: |-
-                        ClusterName 은 RDS API 가 쓰는 DB cluster 식별자이자 cluster endpoint 의
-                        첫 DNS 레이블이다.
+                      description: ClusterName 은 Aurora 클러스터 이름이자 cluster endpoint 의 prefix 다.
                       minLength: 1
                       type: string
                     database:
+                      default: postgres
+                      description: Database 는 SQL discovery 와 monitor 가 질의할 PostgreSQL database 다.
+                      minLength: 1
                       type: string
                     endpointDomain:
-                      description: |-
-                        EndpointDomain 은 cluster prefix 를 뺀 endpoint 접미사다.
-                        예: "abcdefghijk.ap-northeast-2.rds.amazonaws.com"
-
-                        셋을 이 접미사에서 조합한다. 각각 따로 흔들리는 URL 을 받지 않기 위해서다.
-                        writer 는 {clusterName}.cluster-{endpointDomain},
-                        reader 는 {clusterName}.cluster-ro-{endpointDomain},
-                        instance 는 {instanceName}.{endpointDomain} 이다.
-
-                        backend host 로 쓰는 것은 instance 뿐이다. cluster endpoint 는 Blue/Green
-                        2차 점프 판정에만 쓴다 — 그 이름이 green 주소를 내놓는 시점이 이름
-                        정상화의 신호다.
+                      description: 'EndpointDomain 은 cluster prefix 를 뺀 endpoint domain suffix 다. 예: abc.ap-northeast-2.rds.amazonaws.com'
                       minLength: 1
                       type: string
                     port:
+                      default: 5432
+                      description: Port 는 source 클러스터의 SQL discovery 와 평상시 monitor 포트다. Blue/Green target 포트는 여기서 재사용하지 않는다.
                       format: int32
+                      maximum: 65535
+                      minimum: 1
                       type: integer
                     sslMode:
+                      default: verify-full
+                      description: SSLMode 는 source PostgreSQL 연결의 TLS mode 다. libpq sslmode 값을 그대로 쓴다.
+                      enum:
+                        - disable
+                        - allow
+                        - prefer
+                        - require
+                        - verify-ca
+                        - verify-full
                       type: string
                   required:
                     - clusterName
                     - endpointDomain
                   type: object
-                operatorID:
-                  description: |-
-                    OperatorID 는 이 CR 을 맡을 operator 를 선언한다. operator 의
-                    --operator-id 와 일치할 때만 관리된다. 비우면 --operator-id 없이 뜬
-                    operator 가 맡는다 — 빈 값도 값이다.
-                  type: string
                 pgbouncer:
+                  description: |-
+                    PgBouncerSpec 은 writer·reader data plane 의 공통 workload 와 역할별 override, PgBouncer 설정 map 이다.
+                    병합은 공통 → writer|reader override 한 번이다. 두 역할이 실제로 다른 값만 override 에 적는다.
                   properties:
                     affinity:
+                      description: Affinity is a group of affinity scheduling rules.
                       properties:
                         nodeAffinity:
                           properties:
@@ -653,112 +648,43 @@ spec:
                               x-kubernetes-list-type: atomic
                           type: object
                       type: object
-                    args:
-                      items:
-                        type: string
-                      type: array
                     command:
+                      description: 아래는 operator 가 소유하는 PgBouncer container 에 적용하는 표준 container 항목이다. image 와 필수 mount 는 operator 소유다.
                       items:
                         type: string
                       type: array
                     config:
+                      description: Config 는 PgBouncer INI 의 세 영역이다.
                       properties:
                         databases:
                           additionalProperties:
                             additionalProperties:
                               type: string
                             type: object
-                          type: object
-                        peers:
-                          additionalProperties:
-                            additionalProperties:
-                              type: string
-                            type: object
+                          description: Databases 는 [databases] 영역이다. 항목 이름이 key 이고 값은 그 항목의 설정 map 이다.
                           type: object
                         pgbouncer:
                           additionalProperties:
                             type: string
+                          description: |-
+                            PgBouncer 는 [pgbouncer] 영역이다. auth_file·load_balance_hosts·server_round_robin 은 operator 소유라 지정하면 병합 검증이 거부한다.
+                            listen_port 는 1~65535, unix_socket_mode 는 네 자리 8진수여야 한다(CEL 이 저장 전에 검사한다).
                           type: object
+                          x-kubernetes-validations:
+                            - message: listen_port must be 1..65535
+                              rule: '!(''listen_port'' in self) || (self[''listen_port''].matches(''^[0-9]+$'') && int(self[''listen_port'']) >= 1 && int(self[''listen_port'']) <= 65535)'
+                            - message: unix_socket_mode must be a four-digit octal number
+                              rule: '!(''unix_socket_mode'' in self) || self[''unix_socket_mode''].matches(''^[0-7]{4}$'')'
                         users:
                           additionalProperties:
                             additionalProperties:
                               type: string
                             type: object
-                          type: object
-                      type: object
-                    containerSecurityContext:
-                      properties:
-                        allowPrivilegeEscalation:
-                          type: boolean
-                        appArmorProfile:
-                          properties:
-                            localhostProfile:
-                              type: string
-                            type:
-                              type: string
-                          required:
-                            - type
-                          type: object
-                        capabilities:
-                          properties:
-                            add:
-                              items:
-                                type: string
-                              type: array
-                              x-kubernetes-list-type: atomic
-                            drop:
-                              items:
-                                type: string
-                              type: array
-                              x-kubernetes-list-type: atomic
-                          type: object
-                        privileged:
-                          type: boolean
-                        procMount:
-                          type: string
-                        readOnlyRootFilesystem:
-                          type: boolean
-                        runAsGroup:
-                          format: int64
-                          type: integer
-                        runAsNonRoot:
-                          type: boolean
-                        runAsUser:
-                          format: int64
-                          type: integer
-                        seLinuxOptions:
-                          properties:
-                            level:
-                              type: string
-                            role:
-                              type: string
-                            type:
-                              type: string
-                            user:
-                              type: string
-                          type: object
-                        seccompProfile:
-                          properties:
-                            localhostProfile:
-                              type: string
-                            type:
-                              type: string
-                          required:
-                            - type
-                          type: object
-                        windowsOptions:
-                          properties:
-                            gmsaCredentialSpec:
-                              type: string
-                            gmsaCredentialSpecName:
-                              type: string
-                            hostProcess:
-                              type: boolean
-                            runAsUserName:
-                              type: string
+                          description: Users 는 [users] 영역이다.
                           type: object
                       type: object
                     deploymentMetadata:
+                      description: TemplateMetadataSpec 은 사용자가 소유하는 label·annotation 이다. operator 소유 label 을 지정하면 병합 검증이 거부한다.
                       properties:
                         annotations:
                           additionalProperties:
@@ -769,33 +695,6 @@ spec:
                             type: string
                           type: object
                       type: object
-                    dnsConfig:
-                      properties:
-                        nameservers:
-                          items:
-                            type: string
-                          type: array
-                          x-kubernetes-list-type: atomic
-                        options:
-                          items:
-                            properties:
-                              name:
-                                type: string
-                              value:
-                                type: string
-                            type: object
-                          type: array
-                          x-kubernetes-list-type: atomic
-                        searches:
-                          items:
-                            type: string
-                          type: array
-                          x-kubernetes-list-type: atomic
-                      type: object
-                    dnsPolicy:
-                      type: string
-                    enableServiceLinks:
-                      type: boolean
                     env:
                       items:
                         properties:
@@ -879,32 +778,8 @@ spec:
                           - name
                         type: object
                       type: array
-                    envFrom:
-                      items:
-                        properties:
-                          configMapRef:
-                            properties:
-                              name:
-                                default: ""
-                                type: string
-                              optional:
-                                type: boolean
-                            type: object
-                            x-kubernetes-map-type: atomic
-                          prefix:
-                            type: string
-                          secretRef:
-                            properties:
-                              name:
-                                default: ""
-                                type: string
-                              optional:
-                                type: boolean
-                            type: object
-                            x-kubernetes-map-type: atomic
-                        type: object
-                      type: array
                     extraInitContainers:
+                      description: ExtraInitContainers 는 추가 init container 다. 예약 이름 규칙은 Sidecars 와 같다.
                       items:
                         properties:
                           args:
@@ -1626,162 +1501,14 @@ spec:
                           - name
                         type: object
                       type: array
-                    hostAliases:
-                      items:
-                        properties:
-                          hostnames:
-                            items:
-                              type: string
-                            type: array
-                            x-kubernetes-list-type: atomic
-                          ip:
-                            type: string
-                        required:
-                          - ip
-                        type: object
-                      type: array
-                    hostname:
-                      type: string
                     image:
+                      description: Image 는 PgBouncer image 다.
                       minLength: 1
                       type: string
-                    imagePullPolicy:
-                      type: string
-                    imagePullSecrets:
-                      items:
-                        properties:
-                          name:
-                            default: ""
-                            type: string
-                        type: object
-                        x-kubernetes-map-type: atomic
-                      type: array
-                    lifecycle:
-                      properties:
-                        postStart:
-                          properties:
-                            exec:
-                              properties:
-                                command:
-                                  items:
-                                    type: string
-                                  type: array
-                                  x-kubernetes-list-type: atomic
-                              type: object
-                            httpGet:
-                              properties:
-                                host:
-                                  type: string
-                                httpHeaders:
-                                  items:
-                                    properties:
-                                      name:
-                                        type: string
-                                      value:
-                                        type: string
-                                    required:
-                                      - name
-                                      - value
-                                    type: object
-                                  type: array
-                                  x-kubernetes-list-type: atomic
-                                path:
-                                  type: string
-                                port:
-                                  anyOf:
-                                    - type: integer
-                                    - type: string
-                                  x-kubernetes-int-or-string: true
-                                scheme:
-                                  type: string
-                              required:
-                                - port
-                              type: object
-                            sleep:
-                              properties:
-                                seconds:
-                                  format: int64
-                                  type: integer
-                              required:
-                                - seconds
-                              type: object
-                            tcpSocket:
-                              properties:
-                                host:
-                                  type: string
-                                port:
-                                  anyOf:
-                                    - type: integer
-                                    - type: string
-                                  x-kubernetes-int-or-string: true
-                              required:
-                                - port
-                              type: object
-                          type: object
-                        preStop:
-                          properties:
-                            exec:
-                              properties:
-                                command:
-                                  items:
-                                    type: string
-                                  type: array
-                                  x-kubernetes-list-type: atomic
-                              type: object
-                            httpGet:
-                              properties:
-                                host:
-                                  type: string
-                                httpHeaders:
-                                  items:
-                                    properties:
-                                      name:
-                                        type: string
-                                      value:
-                                        type: string
-                                    required:
-                                      - name
-                                      - value
-                                    type: object
-                                  type: array
-                                  x-kubernetes-list-type: atomic
-                                path:
-                                  type: string
-                                port:
-                                  anyOf:
-                                    - type: integer
-                                    - type: string
-                                  x-kubernetes-int-or-string: true
-                                scheme:
-                                  type: string
-                              required:
-                                - port
-                              type: object
-                            sleep:
-                              properties:
-                                seconds:
-                                  format: int64
-                                  type: integer
-                              required:
-                                - seconds
-                              type: object
-                            tcpSocket:
-                              properties:
-                                host:
-                                  type: string
-                                port:
-                                  anyOf:
-                                    - type: integer
-                                    - type: string
-                                  x-kubernetes-int-or-string: true
-                              required:
-                                - port
-                              type: object
-                          type: object
-                        stopSignal:
-                          type: string
-                      type: object
                     livenessProbe:
+                      description: |-
+                        Probe describes a health check to be performed against a container to determine whether it is
+                        alive or ready to receive traffic.
                       properties:
                         exec:
                           properties:
@@ -1862,14 +1589,14 @@ spec:
                           format: int32
                           type: integer
                       type: object
-                    minReadySeconds:
-                      format: int32
-                      type: integer
                     nodeSelector:
                       additionalProperties:
                         type: string
                       type: object
                     podDisruptionBudget:
+                      description: |-
+                        PodDisruptionBudgetSpec 은 역할 Deployment 하나를 보호한다. minAvailable 과 maxUnavailable 은 같은 허용 중단량을
+                        반대 방향으로 정하므로 함께 쓰지 않는다(CEL 이 저장 전에 검사한다).
                       properties:
                         maxUnavailable:
                           anyOf:
@@ -1882,9 +1609,19 @@ spec:
                             - type: string
                           x-kubernetes-int-or-string: true
                         unhealthyPodEvictionPolicy:
+                          description: |-
+                            UnhealthyPodEvictionPolicyType defines the criteria for when unhealthy pods
+                            should be considered for eviction.
+                          enum:
+                            - IfHealthyBudget
+                            - AlwaysAllow
                           type: string
                       type: object
+                      x-kubernetes-validations:
+                        - message: minAvailable and maxUnavailable are mutually exclusive
+                          rule: '!(has(self.minAvailable) && has(self.maxUnavailable))'
                     podMetadata:
+                      description: TemplateMetadataSpec 은 사용자가 소유하는 label·annotation 이다. operator 소유 label 을 지정하면 병합 검증이 거부한다.
                       properties:
                         annotations:
                           additionalProperties:
@@ -1895,95 +1632,11 @@ spec:
                             type: string
                           type: object
                       type: object
-                    podSecurityContext:
-                      properties:
-                        appArmorProfile:
-                          properties:
-                            localhostProfile:
-                              type: string
-                            type:
-                              type: string
-                          required:
-                            - type
-                          type: object
-                        fsGroup:
-                          format: int64
-                          type: integer
-                        fsGroupChangePolicy:
-                          type: string
-                        runAsGroup:
-                          format: int64
-                          type: integer
-                        runAsNonRoot:
-                          type: boolean
-                        runAsUser:
-                          format: int64
-                          type: integer
-                        seLinuxChangePolicy:
-                          type: string
-                        seLinuxOptions:
-                          properties:
-                            level:
-                              type: string
-                            role:
-                              type: string
-                            type:
-                              type: string
-                            user:
-                              type: string
-                          type: object
-                        seccompProfile:
-                          properties:
-                            localhostProfile:
-                              type: string
-                            type:
-                              type: string
-                          required:
-                            - type
-                          type: object
-                        supplementalGroups:
-                          items:
-                            format: int64
-                            type: integer
-                          type: array
-                          x-kubernetes-list-type: atomic
-                        supplementalGroupsPolicy:
-                          type: string
-                        sysctls:
-                          items:
-                            properties:
-                              name:
-                                type: string
-                              value:
-                                type: string
-                            required:
-                              - name
-                              - value
-                            type: object
-                          type: array
-                          x-kubernetes-list-type: atomic
-                        windowsOptions:
-                          properties:
-                            gmsaCredentialSpec:
-                              type: string
-                            gmsaCredentialSpecName:
-                              type: string
-                            hostProcess:
-                              type: boolean
-                            runAsUserName:
-                              type: string
-                          type: object
-                      type: object
-                    preemptionPolicy:
-                      type: string
-                    priorityClassName:
-                      type: string
-                    progressDeadlineSeconds:
-                      format: int32
-                      type: integer
                     reader:
+                      description: Reader 는 reader workload 의 역할별 override 다.
                       properties:
                         affinity:
+                          description: Affinity 는 있으면 공통 값을 통째로 바꾼다.
                           properties:
                             nodeAffinity:
                               properties:
@@ -2423,31 +2076,37 @@ spec:
                               type: object
                           type: object
                         config:
+                          description: Config 는 이 역할에만 적용할 PgBouncer 설정이다. [pgbouncer] 는 key 단위, [databases]·[users] 는 항목 단위로 공통 설정을 덮는다.
                           properties:
                             databases:
                               additionalProperties:
                                 additionalProperties:
                                   type: string
                                 type: object
-                              type: object
-                            peers:
-                              additionalProperties:
-                                additionalProperties:
-                                  type: string
-                                type: object
+                              description: Databases 는 [databases] 영역이다. 항목 이름이 key 이고 값은 그 항목의 설정 map 이다.
                               type: object
                             pgbouncer:
                               additionalProperties:
                                 type: string
+                              description: |-
+                                PgBouncer 는 [pgbouncer] 영역이다. auth_file·load_balance_hosts·server_round_robin 은 operator 소유라 지정하면 병합 검증이 거부한다.
+                                listen_port 는 1~65535, unix_socket_mode 는 네 자리 8진수여야 한다(CEL 이 저장 전에 검사한다).
                               type: object
+                              x-kubernetes-validations:
+                                - message: listen_port must be 1..65535
+                                  rule: '!(''listen_port'' in self) || (self[''listen_port''].matches(''^[0-9]+$'') && int(self[''listen_port'']) >= 1 && int(self[''listen_port'']) <= 65535)'
+                                - message: unix_socket_mode must be a four-digit octal number
+                                  rule: '!(''unix_socket_mode'' in self) || self[''unix_socket_mode''].matches(''^[0-7]{4}$'')'
                             users:
                               additionalProperties:
                                 additionalProperties:
                                   type: string
                                 type: object
+                              description: Users 는 [users] 영역이다.
                               type: object
                           type: object
                         deploymentMetadata:
+                          description: DeploymentMetadata 는 이 역할 Deployment 에 더할 label·annotation 이다. 공통 값과 key 단위로 합친다.
                           properties:
                             annotations:
                               additionalProperties:
@@ -2461,8 +2120,10 @@ spec:
                         nodeSelector:
                           additionalProperties:
                             type: string
+                          description: NodeSelector 는 공통 값과 key 단위로 합친다.
                           type: object
                         podDisruptionBudget:
+                          description: PodDisruptionBudget 는 있으면 공통 값을 통째로 바꾼다.
                           properties:
                             maxUnavailable:
                               anyOf:
@@ -2475,9 +2136,19 @@ spec:
                                 - type: string
                               x-kubernetes-int-or-string: true
                             unhealthyPodEvictionPolicy:
+                              description: |-
+                                UnhealthyPodEvictionPolicyType defines the criteria for when unhealthy pods
+                                should be considered for eviction.
+                              enum:
+                                - IfHealthyBudget
+                                - AlwaysAllow
                               type: string
                           type: object
+                          x-kubernetes-validations:
+                            - message: minAvailable and maxUnavailable are mutually exclusive
+                              rule: '!(has(self.minAvailable) && has(self.maxUnavailable))'
                         podMetadata:
+                          description: PodMetadata 는 이 역할 Pod 에 더할 label·annotation 이다.
                           properties:
                             annotations:
                               additionalProperties:
@@ -2489,9 +2160,12 @@ spec:
                               type: object
                           type: object
                         replicas:
+                          description: Replicas 는 이 역할의 replica 수다. 있으면 공통 replicas 를 덮는다.
                           format: int32
+                          minimum: 1
                           type: integer
                         resources:
+                          description: Resources 는 있으면 공통 PgBouncer container 의 resources 를 통째로 바꾼다.
                           properties:
                             claims:
                               items:
@@ -2525,6 +2199,7 @@ spec:
                               type: object
                           type: object
                         tolerations:
+                          description: Tolerations 는 있으면 공통 값을 통째로 바꾼다.
                           items:
                             properties:
                               effect:
@@ -2540,71 +2215,11 @@ spec:
                                 type: string
                             type: object
                           type: array
-                        topologySpreadConstraints:
-                          items:
-                            properties:
-                              labelSelector:
-                                properties:
-                                  matchExpressions:
-                                    items:
-                                      properties:
-                                        key:
-                                          type: string
-                                        operator:
-                                          type: string
-                                        values:
-                                          items:
-                                            type: string
-                                          type: array
-                                          x-kubernetes-list-type: atomic
-                                      required:
-                                        - key
-                                        - operator
-                                      type: object
-                                    type: array
-                                    x-kubernetes-list-type: atomic
-                                  matchLabels:
-                                    additionalProperties:
-                                      type: string
-                                    type: object
-                                type: object
-                                x-kubernetes-map-type: atomic
-                              matchLabelKeys:
-                                items:
-                                  type: string
-                                type: array
-                                x-kubernetes-list-type: atomic
-                              maxSkew:
-                                format: int32
-                                type: integer
-                              minDomains:
-                                format: int32
-                                type: integer
-                              nodeAffinityPolicy:
-                                type: string
-                              nodeTaintsPolicy:
-                                type: string
-                              topologyKey:
-                                type: string
-                              whenUnsatisfiable:
-                                type: string
-                            required:
-                              - maxSkew
-                              - topologyKey
-                              - whenUnsatisfiable
-                            type: object
-                          type: array
                       type: object
-                    readinessGates:
-                      items:
-                        properties:
-                          conditionType:
-                            type: string
-                        required:
-                          - conditionType
-                        type: object
-                      type: array
                     readinessProbe:
+                      description: |-
+                        Probe describes a health check to be performed against a container to determine whether it is
+                        alive or ready to receive traffic.
                       properties:
                         exec:
                           properties:
@@ -2686,9 +2301,13 @@ spec:
                           type: integer
                       type: object
                     replicas:
+                      default: 1
+                      description: Replicas 는 공통 writer·reader workload replica 수다. 역할 override 가 있으면 그 값이 이긴다.
                       format: int32
+                      minimum: 1
                       type: integer
                     resources:
+                      description: ResourceRequirements describes the compute resource requirements.
                       properties:
                         claims:
                           items:
@@ -2721,16 +2340,8 @@ spec:
                             x-kubernetes-int-or-string: true
                           type: object
                       type: object
-                    revisionHistoryLimit:
-                      format: int32
-                      type: integer
-                    runtimeClassName:
-                      type: string
-                    schedulerName:
-                      type: string
-                    serviceAccountName:
-                      type: string
                     sidecars:
+                      description: Sidecars 는 추가 container 다. 예약 이름 pgbouncer·agent·agent-init 은 쓸 수 없다.
                       items:
                         properties:
                           args:
@@ -3453,6 +3064,9 @@ spec:
                         type: object
                       type: array
                     startupProbe:
+                      description: |-
+                        Probe describes a health check to be performed against a container to determine whether it is
+                        alive or ready to receive traffic.
                       properties:
                         exec:
                           properties:
@@ -3534,27 +3148,17 @@ spec:
                           type: integer
                       type: object
                     strategy:
+                      description: Strategy 는 RollingUpdate 만 받는다. Recreate 는 serving Pod 를 전부 없애므로 거부한다.
                       properties:
-                        rollingUpdate:
-                          properties:
-                            maxSurge:
-                              anyOf:
-                                - type: integer
-                                - type: string
-                              x-kubernetes-int-or-string: true
-                            maxUnavailable:
-                              anyOf:
-                                - type: integer
-                                - type: string
-                              x-kubernetes-int-or-string: true
-                          type: object
                         type:
+                          default: RollingUpdate
+                          enum:
+                            - RollingUpdate
                           type: string
                       type: object
-                    subdomain:
-                      type: string
                     terminationGracePeriodSeconds:
                       format: int64
+                      minimum: 0
                       type: integer
                     tolerations:
                       items:
@@ -3572,61 +3176,8 @@ spec:
                             type: string
                         type: object
                       type: array
-                    topologySpreadConstraints:
-                      items:
-                        properties:
-                          labelSelector:
-                            properties:
-                              matchExpressions:
-                                items:
-                                  properties:
-                                    key:
-                                      type: string
-                                    operator:
-                                      type: string
-                                    values:
-                                      items:
-                                        type: string
-                                      type: array
-                                      x-kubernetes-list-type: atomic
-                                  required:
-                                    - key
-                                    - operator
-                                  type: object
-                                type: array
-                                x-kubernetes-list-type: atomic
-                              matchLabels:
-                                additionalProperties:
-                                  type: string
-                                type: object
-                            type: object
-                            x-kubernetes-map-type: atomic
-                          matchLabelKeys:
-                            items:
-                              type: string
-                            type: array
-                            x-kubernetes-list-type: atomic
-                          maxSkew:
-                            format: int32
-                            type: integer
-                          minDomains:
-                            format: int32
-                            type: integer
-                          nodeAffinityPolicy:
-                            type: string
-                          nodeTaintsPolicy:
-                            type: string
-                          topologyKey:
-                            type: string
-                          whenUnsatisfiable:
-                            type: string
-                        required:
-                          - maxSkew
-                          - topologyKey
-                          - whenUnsatisfiable
-                        type: object
-                      type: array
                     volumeMounts:
+                      description: VolumeMounts 는 PgBouncer container 의 추가 mount 다. operator 소유 경로와 겹치거나 정의되지 않은 volume 을 참조하면 병합 검증이 거부한다.
                       items:
                         properties:
                           mountPath:
@@ -3649,6 +3200,7 @@ spec:
                         type: object
                       type: array
                     volumes:
+                      description: Volumes 는 Pod 의 추가 volume 이다. 예약 이름 config·manager-secret·user-secret·socket 은 쓸 수 없다.
                       items:
                         properties:
                           awsElasticBlockStore:
@@ -4448,11 +4000,11 @@ spec:
                           - name
                         type: object
                       type: array
-                    workingDir:
-                      type: string
                     writer:
+                      description: Writer 는 writer workload 의 역할별 override 다.
                       properties:
                         affinity:
+                          description: Affinity 는 있으면 공통 값을 통째로 바꾼다.
                           properties:
                             nodeAffinity:
                               properties:
@@ -4892,31 +4444,37 @@ spec:
                               type: object
                           type: object
                         config:
+                          description: Config 는 이 역할에만 적용할 PgBouncer 설정이다. [pgbouncer] 는 key 단위, [databases]·[users] 는 항목 단위로 공통 설정을 덮는다.
                           properties:
                             databases:
                               additionalProperties:
                                 additionalProperties:
                                   type: string
                                 type: object
-                              type: object
-                            peers:
-                              additionalProperties:
-                                additionalProperties:
-                                  type: string
-                                type: object
+                              description: Databases 는 [databases] 영역이다. 항목 이름이 key 이고 값은 그 항목의 설정 map 이다.
                               type: object
                             pgbouncer:
                               additionalProperties:
                                 type: string
+                              description: |-
+                                PgBouncer 는 [pgbouncer] 영역이다. auth_file·load_balance_hosts·server_round_robin 은 operator 소유라 지정하면 병합 검증이 거부한다.
+                                listen_port 는 1~65535, unix_socket_mode 는 네 자리 8진수여야 한다(CEL 이 저장 전에 검사한다).
                               type: object
+                              x-kubernetes-validations:
+                                - message: listen_port must be 1..65535
+                                  rule: '!(''listen_port'' in self) || (self[''listen_port''].matches(''^[0-9]+$'') && int(self[''listen_port'']) >= 1 && int(self[''listen_port'']) <= 65535)'
+                                - message: unix_socket_mode must be a four-digit octal number
+                                  rule: '!(''unix_socket_mode'' in self) || self[''unix_socket_mode''].matches(''^[0-7]{4}$'')'
                             users:
                               additionalProperties:
                                 additionalProperties:
                                   type: string
                                 type: object
+                              description: Users 는 [users] 영역이다.
                               type: object
                           type: object
                         deploymentMetadata:
+                          description: DeploymentMetadata 는 이 역할 Deployment 에 더할 label·annotation 이다. 공통 값과 key 단위로 합친다.
                           properties:
                             annotations:
                               additionalProperties:
@@ -4930,8 +4488,10 @@ spec:
                         nodeSelector:
                           additionalProperties:
                             type: string
+                          description: NodeSelector 는 공통 값과 key 단위로 합친다.
                           type: object
                         podDisruptionBudget:
+                          description: PodDisruptionBudget 는 있으면 공통 값을 통째로 바꾼다.
                           properties:
                             maxUnavailable:
                               anyOf:
@@ -4944,9 +4504,19 @@ spec:
                                 - type: string
                               x-kubernetes-int-or-string: true
                             unhealthyPodEvictionPolicy:
+                              description: |-
+                                UnhealthyPodEvictionPolicyType defines the criteria for when unhealthy pods
+                                should be considered for eviction.
+                              enum:
+                                - IfHealthyBudget
+                                - AlwaysAllow
                               type: string
                           type: object
+                          x-kubernetes-validations:
+                            - message: minAvailable and maxUnavailable are mutually exclusive
+                              rule: '!(has(self.minAvailable) && has(self.maxUnavailable))'
                         podMetadata:
+                          description: PodMetadata 는 이 역할 Pod 에 더할 label·annotation 이다.
                           properties:
                             annotations:
                               additionalProperties:
@@ -4958,9 +4528,12 @@ spec:
                               type: object
                           type: object
                         replicas:
+                          description: Replicas 는 이 역할의 replica 수다. 있으면 공통 replicas 를 덮는다.
                           format: int32
+                          minimum: 1
                           type: integer
                         resources:
+                          description: Resources 는 있으면 공통 PgBouncer container 의 resources 를 통째로 바꾼다.
                           properties:
                             claims:
                               items:
@@ -4994,6 +4567,7 @@ spec:
                               type: object
                           type: object
                         tolerations:
+                          description: Tolerations 는 있으면 공통 값을 통째로 바꾼다.
                           items:
                             properties:
                               effect:
@@ -5009,90 +4583,35 @@ spec:
                                 type: string
                             type: object
                           type: array
-                        topologySpreadConstraints:
-                          items:
-                            properties:
-                              labelSelector:
-                                properties:
-                                  matchExpressions:
-                                    items:
-                                      properties:
-                                        key:
-                                          type: string
-                                        operator:
-                                          type: string
-                                        values:
-                                          items:
-                                            type: string
-                                          type: array
-                                          x-kubernetes-list-type: atomic
-                                      required:
-                                        - key
-                                        - operator
-                                      type: object
-                                    type: array
-                                    x-kubernetes-list-type: atomic
-                                  matchLabels:
-                                    additionalProperties:
-                                      type: string
-                                    type: object
-                                type: object
-                                x-kubernetes-map-type: atomic
-                              matchLabelKeys:
-                                items:
-                                  type: string
-                                type: array
-                                x-kubernetes-list-type: atomic
-                              maxSkew:
-                                format: int32
-                                type: integer
-                              minDomains:
-                                format: int32
-                                type: integer
-                              nodeAffinityPolicy:
-                                type: string
-                              nodeTaintsPolicy:
-                                type: string
-                              topologyKey:
-                                type: string
-                              whenUnsatisfiable:
-                                type: string
-                            required:
-                              - maxSkew
-                              - topologyKey
-                              - whenUnsatisfiable
-                            type: object
-                          type: array
                       type: object
                   required:
                     - image
                   type: object
                 secrets:
-                  description: SecretsSpec 은 입력 Secret 두 개를 가리킨다.
+                  description: SecretsSpec 은 Manager 와 Agent 가 쓰는 Secret 의 이름이다. 평문은 CR 에 두지 않는다.
                   properties:
                     manager:
                       description: |-
-                        Manager 는 기계 계정을 담는다 — discovery/monitor 의 DB 로그인과
-                        PgBouncer admin/stats 계정.
+                        Manager 는 admin_username·admin_password·stats_username·stats_password 키를 가진 Secret 이름이다.
+                        Manager 는 API 로 읽어 관측 연결 자격에만 쓰고, Agent 는 Pod 에 mount 된 파일로 읽어 admin·stats 계정을 만든다.
                       minLength: 1
                       type: string
                     user:
-                      description: User 는 PgBouncer userlist 를 담는다.
-                      minLength: 1
+                      description: User 는 PgBouncer userlist.txt 의 사용자 계정 Secret 이름이다. 비우면 사용자 목록은 비고 manager 계정만 렌더한다.
                       type: string
                   required:
                     - manager
-                    - user
                   type: object
                 services:
-                  description: |-
-                    ServicesSpec 은 고정 Service 두 개를 설정한다. topology 변경으로는 절대
-                    바뀌지 않는다. docs/decisions/0001-fixed-two-dataplanes.md
+                  default: {}
+                  description: ServicesSpec 은 애플리케이션이 붙는 고정 Service 두 개다. topology 변경으로는 바뀌지 않는다.
                   properties:
                     reader:
+                      default: {}
                       description: |-
-                        ServiceSpec 은 고정 Service 하나에서 호출자가 소유하는 표면이다.
-                        역할 selector, cluster IP 할당, target port 는 operator 소유로 남는다.
+                        ServiceSpec 은 고정 Service 하나의 사용자 소유 표면이다. selector·targetPort·역할 label 은 operator 소유다.
+                        port 는 client 가 보는 Service port 이고, targetPort 는 renderer 가 PgBouncer listen_port 로 맞춘다.
+                        ExternalName 은 data plane 이 아니라 받지 않는다. type 과 맞지 않는 field 조합은 병합 검증이 거부한다.
                       properties:
                         allocateLoadBalancerNodePorts:
                           type: boolean
@@ -5100,27 +4619,6 @@ spec:
                           additionalProperties:
                             type: string
                           type: object
-                        appProtocol:
-                          type: string
-                        externalDNS:
-                          description: |-
-                            ExternalDNSSpec 은 provider 중립 external-dns annotation 을 렌더한다.
-                            provider 고유 annotation 은 ServiceSpec.Annotations 로 계속 넣을 수 있다.
-                          properties:
-                            hostnames:
-                              items:
-                                type: string
-                              type: array
-                            target:
-                              type: string
-                            ttl:
-                              format: int64
-                              type: integer
-                          type: object
-                        externalIPs:
-                          items:
-                            type: string
-                          type: array
                         externalTrafficPolicy:
                           description: |-
                             ServiceExternalTrafficPolicy describes how nodes distribute service traffic they
@@ -5135,16 +4633,6 @@ spec:
                             ServiceInternalTrafficPolicy describes how nodes distribute service traffic they
                             receive on the ClusterIP.
                           type: string
-                        ipFamilies:
-                          items:
-                            description: |-
-                              IPFamily represents the IP Family (IPv4 or IPv6). This type is used
-                              to express the family of an IP expressed by a type (e.g. service.spec.ipFamilies).
-                            type: string
-                          type: array
-                        ipFamilyPolicy:
-                          description: IPFamilyPolicy represents the dual-stack-ness requested or required by a Service
-                          type: string
                         labels:
                           additionalProperties:
                             type: string
@@ -5157,13 +4645,15 @@ spec:
                           type: array
                         nodePort:
                           format: int32
+                          maximum: 65535
+                          minimum: 1
                           type: integer
                         port:
+                          default: 6432
                           format: int32
+                          maximum: 65535
+                          minimum: 1
                           type: integer
-                        protocol:
-                          description: Protocol defines network protocols supported for things like container ports.
-                          type: string
                         sessionAffinity:
                           description: Session Affinity Type string
                           type: string
@@ -5183,13 +4673,20 @@ spec:
                               type: object
                           type: object
                         type:
+                          default: ClusterIP
                           description: Service Type string describes ingress methods for a service
+                          enum:
+                            - ClusterIP
+                            - NodePort
+                            - LoadBalancer
                           type: string
                       type: object
                     writer:
+                      default: {}
                       description: |-
-                        ServiceSpec 은 고정 Service 하나에서 호출자가 소유하는 표면이다.
-                        역할 selector, cluster IP 할당, target port 는 operator 소유로 남는다.
+                        ServiceSpec 은 고정 Service 하나의 사용자 소유 표면이다. selector·targetPort·역할 label 은 operator 소유다.
+                        port 는 client 가 보는 Service port 이고, targetPort 는 renderer 가 PgBouncer listen_port 로 맞춘다.
+                        ExternalName 은 data plane 이 아니라 받지 않는다. type 과 맞지 않는 field 조합은 병합 검증이 거부한다.
                       properties:
                         allocateLoadBalancerNodePorts:
                           type: boolean
@@ -5197,27 +4694,6 @@ spec:
                           additionalProperties:
                             type: string
                           type: object
-                        appProtocol:
-                          type: string
-                        externalDNS:
-                          description: |-
-                            ExternalDNSSpec 은 provider 중립 external-dns annotation 을 렌더한다.
-                            provider 고유 annotation 은 ServiceSpec.Annotations 로 계속 넣을 수 있다.
-                          properties:
-                            hostnames:
-                              items:
-                                type: string
-                              type: array
-                            target:
-                              type: string
-                            ttl:
-                              format: int64
-                              type: integer
-                          type: object
-                        externalIPs:
-                          items:
-                            type: string
-                          type: array
                         externalTrafficPolicy:
                           description: |-
                             ServiceExternalTrafficPolicy describes how nodes distribute service traffic they
@@ -5232,16 +4708,6 @@ spec:
                             ServiceInternalTrafficPolicy describes how nodes distribute service traffic they
                             receive on the ClusterIP.
                           type: string
-                        ipFamilies:
-                          items:
-                            description: |-
-                              IPFamily represents the IP Family (IPv4 or IPv6). This type is used
-                              to express the family of an IP expressed by a type (e.g. service.spec.ipFamilies).
-                            type: string
-                          type: array
-                        ipFamilyPolicy:
-                          description: IPFamilyPolicy represents the dual-stack-ness requested or required by a Service
-                          type: string
                         labels:
                           additionalProperties:
                             type: string
@@ -5254,13 +4720,15 @@ spec:
                           type: array
                         nodePort:
                           format: int32
+                          maximum: 65535
+                          minimum: 1
                           type: integer
                         port:
+                          default: 6432
                           format: int32
+                          maximum: 65535
+                          minimum: 1
                           type: integer
-                        protocol:
-                          description: Protocol defines network protocols supported for things like container ports.
-                          type: string
                         sessionAffinity:
                           description: Session Affinity Type string
                           type: string
@@ -5280,151 +4748,194 @@ spec:
                               type: object
                           type: object
                         type:
+                          default: ClusterIP
                           description: Service Type string describes ingress methods for a service
+                          enum:
+                            - ClusterIP
+                            - NodePort
+                            - LoadBalancer
                           type: string
                       type: object
                   type: object
                 topologyPolicy:
+                  default: {}
                   description: |-
-                    TopologyPolicySpec 은 사용자가 조절하는 health 게이트와 topology 옵션이다.
-                    docs/evidence.md
+                    TopologyPolicySpec 은 Aurora 에 접속한 뒤 관측을 어떻게 해석하고 변화에 어떻게 반응할지 정한다.
+                    threshold(연속 횟수)와 after(지속 시간)는 AND 로 묶는다.
                   properties:
                     bluegreen:
-                      description: |-
-                        BlueGreen 은 Blue/Green 감지와 그 전환의 시간 예산이다. discovery 가
-                        아니라 여기 있는 이유는 그것이 "클러스터를 어떻게 찾는가"가 아니라
-                        "토폴로지 변화에 어떻게 반응하는가"이기 때문이다 — 아래 연결 처리
-                        정책과 같은 축이다.
+                      default: {}
+                      description: BlueGreenSpec 은 source 에서 target 으로 backend 를 바꾸는 전환을 켜고, 안전 회수 시점과 연결 처리 방식을 정한다.
                       properties:
                         dropBlueConnections:
                           default: true
-                          description: |-
-                            DropBlueConnections 는 전환 때 blue 를 붙들고 있는 client 를 끊을지
-                            정한다.
-
-                            끄면 그 client 는 자기 연결이 끝날 때까지 blue 를 계속 붙든다. blue 는
-                            아직 살아 있으므로 오류는 아니지만 수렴이 늦다.
+                          description: DropBlueConnections 는 host 변경 뒤 blue backend 에 남은 client 연결을 끊을지 정한다. 쓰기 정지 여부와는 다른 축이다.
                           type: boolean
                         enabled:
-                          description: |-
-                            Enabled 는 메타데이터 함수 수집과 Blue/Green 시나리오를 켠다.
-
-                            꺼도 전환 자체는 된다 — writer/reader 시나리오가 결국 따라간다. 다만
-                            backend 연결이 끊긴 시간이 길어진다. RDS 중앙 워커는 이 값과 무관하게
-                            뜨고, Blue/Green describe 만 건너뛴다.
+                          default: true
+                          description: Enabled 는 Blue/Green 관측과 전용 전환 경로를 켠다. 꺼도 일반 writer·reader 시나리오는 topology 를 따라간다.
                           type: boolean
                         suspendBlueWriteConnections:
                           default: true
-                          description: |-
-                            SuspendBlueWriteConnections 는 전환 동안 blue 쓰기를 PAUSE 로 멈출지
-                            정한다.
-
-                            멈추면 그 사이 요청이 끊기지 않고 큐에 쌓였다가 새 host 로 나가므로
-                            logical replication catch-up 이 짧아진다. 대가는 그 구간의 지연이다.
+                          description: SuspendBlueWriteConnections 는 green writer 가 아직 열리지 않았을 때 쓰기 연결을 PAUSE 로 붙들지 정한다(두방 경로).
                           type: boolean
                         switchResumeTimeout:
                           default: 30s
-                          description: |-
-                            SwitchResumeTimeout 은 **PAUSE 의 최대 시간**이다. Switch/Done 에서
-                            green writer 개방을 기다리는 동안 이 시간이 되면, 개방을 못 봤어도
-                            Resume/Started 로 **강제 진입**한다. 포기가 아니라 전이다.
-
-                            계속 멈춰 있으면 pgbouncer query_wait_timeout 에 걸려 어차피 오류가
-                            되고 그때는 회복 경로도 없다. 실측 green 개방이 +11.2s 다.
-                            agent.selfResumeAfter 는 반드시 이 값보다 커야 한다 — 작으면 정상
-                            전환 중에 agent 가 스스로 풀어 버린다. docs/agent.md
+                          description: SwitchResumeTimeout 은 PAUSE 부터 writer RESUME 까지의 상한이다. 만료되면 green 개방을 못 봤어도 RESUME 한다.
                           type: string
                         switchTimeout:
                           default: 2m
                           description: |-
-                            SwitchTimeout 은 **관측이 고장났을 때 창을 강제로 닫는 시간**이다.
-                            만료되면 스위치오버가 완료된 것으로 간주하고 원본 discovery 의
-                            인스턴스 엔드포인트로 게시한 뒤 커서를 해제한다.
-
-                            창이 열려 있다는 것은 IP 좌표로 라우팅한다는 뜻이므로, 관측이 죽으면
-                            DB 가 정상인데도 잘못된 host 를 영원히 가리킬 수 있다. 그것을 막는
-                            유일한 장치다. 진행 중임을 관측한 동안에만 연장된다.
-
-                            AWS JDBC/Python wrapper 가 기본 3분을 쓴다.
-                            docs/bluegreen.md
+                            SwitchTimeout 은 source 인계가 늦을 때 중간 게시와 PAUSE 를 안전 회수 경로로 넘기는 시점이다.
+                            전환을 반드시 끝내야 하는 시한이 아니다. 표준 이름 게시에는 여전히 source SQL 인계 증거가 필요하다.
                           type: string
                       type: object
                     dropOldWriterConnections:
-                      description: |-
-                        DropOldWriterConnections 는 failover 로 writer 를 바꿀 때 기존 client
-                        연결을 끊을지 정한다. 기본은 **끊지 않음**이다.
-
-                        Aurora 가 failover 시점에 이미 옛 writer 연결을 끊으므로, 여기서 또
-                        끊으면 그 사이 새 writer 로 재연결한 client 까지 끊게 된다.
-                        docs/decisions/0013-host-change-is-two-axes.md
+                      description: DropOldWriterConnections 는 RELOAD 뒤 이전 writer server 에 연결돼 있던 PgBouncer client 를 KILL_CLIENT 할지 정한다.
                       type: boolean
                     healthyAfter:
                       default: 5s
-                      description: |-
-                        HealthyAfter 는 성공 지속 시간 하한이다.
-                        삭제 중인 Aurora 인스턴스가 잠깐 프로브에 응답할 수 있어, 그 깜빡임이
-                        다시 들어오는 것을 막는다.
+                      description: HealthyAfter 는 unhealthy 대상이 성공 상태를 유지해야 하는 시간이다.
                       type: string
                     healthyThreshold:
                       default: 2
-                      description: |-
-                        HealthyThreshold 는 연속 성공 횟수다.
-                        복구 판정에만 쓴다 — 이미 healthy 인 대상에는 적용하지 않는다.
+                      description: HealthyThreshold 는 unhealthy 대상이 backend 로 돌아오기 위한 연속 성공 횟수다. 이미 healthy 인 대상에는 적용하지 않는다.
                       format: int32
                       minimum: 1
                       type: integer
                     missingAfter:
                       default: 30s
-                      description: |-
-                        MissingAfter 는 부재 지속 시간 하한이다.
-
-                        health 게이트와 층이 다르다. health 는 backend 목록에 넣고 빼는 것을,
-                        이것은 프로브 타겟으로 계속 둘지를 정한다. 구 writer 가 강등 재시작
-                        동안 8.8~13.7 초 사라지므로 30s 면 그 안에 돌아온다.
+                      description: MissingAfter 는 미관측 상태가 이어져야 하는 시간이다. 이 시간이 지나면 그 주소의 monitor 를 끝낸다.
                       type: string
                     missingThreshold:
                       default: 3
-                      description: MissingThreshold 는 discovery 목록에서 연속으로 안 보인 횟수다.
+                      description: MissingThreshold 는 성공한 SQL discovery 회차에서 연속으로 보이지 않은 횟수다. 회차 자체가 실패하면 누적하지 않는다.
                       format: int32
                       minimum: 1
                       type: integer
                     unhealthyAfter:
                       default: 5s
-                      description: UnhealthyAfter 는 실패 지속 시간 하한이다.
+                      description: UnhealthyAfter 는 실패가 이어져야 하는 시간이다.
                       type: string
                     unhealthyThreshold:
                       default: 3
-                      description: UnhealthyThreshold 는 연속 실패 횟수다.
+                      description: UnhealthyThreshold 는 backend 에서 빼기 위한 연속 실패 횟수다.
                       format: int32
                       minimum: 1
                       type: integer
                     writerIsAlsoReader:
-                      description: |-
-                        WriterIsAlsoReader 는 writer 를 실제 reader 들과 **함께** reader 풀에
-                        넣는다.
-
-                        읽기가 갈 곳을 가질지를 정하지는 않는다. reader 인스턴스가 하나도 없으면
-                        이 값과 무관하게 writer 를 가리킨다 — 호스트 없는 풀은 모든 읽기를
-                        실패시킨다. docs/decisions/0009-reader-pool-is-never-empty.md
+                      description: WriterIsAlsoReader 는 실제 reader 가 있을 때 writer 를 reader 목록에도 넣을지 정한다. reader 가 없으면 값과 무관하게 writer 를 fallback 으로 넣는다.
                       type: boolean
                   type: object
               required:
-                - agent
                 - discovery
                 - pgbouncer
                 - secrets
               type: object
+              x-kubernetes-validations:
+                - message: spec.agent.selfResumeAfter must be greater than spec.topologyPolicy.bluegreen.switchResumeTimeout
+                  rule: '!has(self.agent) || !has(self.agent.selfResumeAfter) || !has(self.topologyPolicy) || !has(self.topologyPolicy.bluegreen) || !has(self.topologyPolicy.bluegreen.switchResumeTimeout) || duration(self.agent.selfResumeAfter) > duration(self.topologyPolicy.bluegreen.switchResumeTimeout)'
             status:
-              description: |-
-                PgBouncerAuroraStatus 는 네 갈래로 나뉜다. 가르는 기준은 "판단에 쓰이는가"
-                이고, 그것이 이름에서 읽혀야 한다. docs/crd.md
-
-                transition·upgrade(진행 중인 커서)와 collect(기억해 둔 관측), report(보고
-                전용)는 각각 그 필드를 채우는 배치에서 더해진다. 소비자 없는 필드를 미리
-                만들지 않는다.
+              description: PgBouncerAuroraStatus 는 판단 입력(transition·collect)과 표시(report·conditions)를 나눈다.
               properties:
+                collect:
+                  description: Collect 는 다시 얻기 느린 사실과 재시작을 넘어야 하는 승인 기록이다.
+                  properties:
+                    agentApproval:
+                      description: AgentApproval 은 한 번 발생한 Agent 교체 허가 사건(edge)의 ID·출처·시각과 결과다. 완료 뒤에도 마지막 ID 를 남겨 같은 사건을 다시 허가하지 않는다.
+                      properties:
+                        id:
+                          type: string
+                        occurredAt:
+                          format: date-time
+                          type: string
+                        outcome:
+                          description: ApprovalOutcome 은 Agent 교체 허가 사건의 결과다.
+                          enum:
+                            - Approved
+                            - Rejected
+                          type: string
+                        reason:
+                          type: string
+                        source:
+                          type: string
+                      required:
+                        - id
+                        - occurredAt
+                        - outcome
+                        - source
+                      type: object
+                    agentRollout:
+                      description: |-
+                        AgentRollout 은 승인된 Agent 교체의 통행 권한과 cutover 목표다. 첫 승인 커밋에서는 approvalID·policy·specImageAtApproval 만 있고,
+                        image·targetContract·cutoverDesired 는 근거가 준비된 뒤 채운다.
+                      properties:
+                        approvalID:
+                          type: string
+                        cutoverDesired:
+                          additionalProperties:
+                            type: string
+                          description: CutoverDesired 는 Contract 변경 때 고정한 역할별 Desired 전체다. 값은 wire 형식 그대로의 JSON 문자열이다.
+                          type: object
+                        image:
+                          type: string
+                        policy:
+                          description: AgentUpgradePolicy 는 허가된 Agent image 교체를 어떻게 적용하는지 정한다. 허가 자체는 시각 사건이지 topology 사건이 아니다.
+                          type: string
+                        specImageAtApproval:
+                          description: SpecImageAtApproval 은 승인 당시 spec.agent.image 원문이다.
+                          type: string
+                        targetContract:
+                          format: int32
+                          type: integer
+                      required:
+                        - approvalID
+                        - policy
+                      type: object
+                    blueGreen:
+                      description: BlueGreenCollect 는 deployment 식별자, source·target 연결 정보, 두 lane 의 start generation 을 한 덩어리로 둔다.
+                      properties:
+                        deploymentIdentifier:
+                          type: string
+                        source:
+                          description: LaneCollect 는 source lane 의 endpoint 와 start generation 이다.
+                          properties:
+                            readerEndpoint:
+                              type: string
+                            startGeneration:
+                              description: StartGeneration 은 그 lane 의 topology 와 member IP 좌표다.
+                              format: int64
+                              type: integer
+                            writerEndpoint:
+                              type: string
+                          type: object
+                        target:
+                          description: TargetLaneCollect 는 target lane 의 endpoint·port·member 와 start generation 이다.
+                          properties:
+                            members:
+                              items:
+                                type: string
+                              type: array
+                            port:
+                              format: int32
+                              type: integer
+                            readerEndpoint:
+                              type: string
+                            startGeneration:
+                              format: int64
+                              type: integer
+                            writerEndpoint:
+                              type: string
+                          type: object
+                      required:
+                        - deploymentIdentifier
+                      type: object
+                    lastDeployment:
+                      description: LastDeployment 는 이미 끝낸 Blue/Green deployment 식별자다. 현재 blueGreen 묶음의 신원을 대신하지 않는다.
+                      type: string
+                  type: object
                 conditions:
-                  description: Conditions 는 표준 조건 배열이다.
+                  description: Conditions 는 Ready·SpecAccepted·AgentCompatible·ReaderFallback·Transitioning 이다.
                   items:
                     description: Condition contains details for one aspect of the current state of this API Resource.
                     properties:
@@ -5483,9 +4994,318 @@ spec:
                     - type
                   x-kubernetes-list-type: map
                 observedGeneration:
-                  description: ObservedGeneration 은 마지막으로 반영한 spec 세대다.
+                  description: ObservedGeneration 은 마지막으로 처리한 spec 의 metadata.generation 이다.
                   format: int64
                   type: integer
+                report:
+                  description: Report 는 사람이 읽는 현재 사실이다. 판단 입력이 아니다.
+                  properties:
+                    ackedPods:
+                      additionalProperties:
+                        items:
+                          type: string
+                        type: array
+                      description: AckedPods 는 현행 (Contract, appliedGeneration) 에 수렴한 역할별 Pod 이름이다.
+                      type: object
+                    gate:
+                      description: Gate 는 이번 tick 의 외부 효과 범위다. Open, AgentCutoverOnly, Closed.
+                      type: string
+                    health:
+                      additionalProperties:
+                        additionalProperties:
+                          type: string
+                        type: object
+                      description: Health 는 lane 별 instance health 다. lane key 는 source 또는 target 이고, target key 가 없으면 Blue/Green 전환이 없다는 뜻이다.
+                      type: object
+                    lastObserved:
+                      description: LastObserved 는 표시 사실의 마지막 관측 시각이다.
+                      format: date-time
+                      type: string
+                    metadata:
+                      description: Metadata 는 운영자에게 보이는 RDS cluster·instance·Blue/Green 사실이다.
+                      properties:
+                        blueGreenDeployment:
+                          type: string
+                        blueGreenStatus:
+                          type: string
+                        clusterStatus:
+                          type: string
+                        instances:
+                          items:
+                            description: InstanceReport 는 RDS instance 하나의 표시용 사실이다.
+                            properties:
+                              isWriter:
+                                type: boolean
+                              name:
+                                type: string
+                              status:
+                                type: string
+                            required:
+                              - name
+                            type: object
+                          type: array
+                      type: object
+                    published:
+                      additionalProperties:
+                        description: PublishedReport 는 역할 하나의 실제 게시 내용이다.
+                        properties:
+                          contractVersion:
+                            description: ContractVersion 은 현행 key 의 Contract 다.
+                            format: int32
+                            type: integer
+                          generation:
+                            description: Generation 은 현행 key 의 desiredGeneration 이다.
+                            format: int64
+                            type: integer
+                          hosts:
+                            items:
+                              type: string
+                            type: array
+                          retainedContracts:
+                            description: RetainedContracts 는 cutover 중 보존하는 옛 Contract key 의 버전이다.
+                            items:
+                              format: int32
+                              type: integer
+                            type: array
+                        required:
+                          - contractVersion
+                          - generation
+                        type: object
+                      description: Published 는 역할별로 ConfigMap 에 실제로 게시된 host 목록이다. 현행 key 와 cutover 보존 key 를 구분한다.
+                      type: object
+                    readers:
+                      description: Readers 는 게시 순서의 reader 목록이다.
+                      items:
+                        type: string
+                      type: array
+                    selfResumed:
+                      description: SelfResumed 는 Agent 가 스스로 RESUME 한 Pod 이름이다.
+                      items:
+                        type: string
+                      type: array
+                    writer:
+                      type: string
+                  type: object
+                transition:
+                  description: Transition 은 진행 중이거나 마지막으로 끝난 topology 전환 하나의 cursor 다. 끝나도 종착 기록으로 남는다.
+                  properties:
+                    endedAt:
+                      description: EndedAt 은 끝났으면 종착 시각이다.
+                      format: date-time
+                      type: string
+                    exit:
+                      description: TransitionExit 는 전환이 끝난 경로다. 정상 진행 중이면 비어 있다.
+                      enum:
+                        - Timeout
+                        - Failed
+                      type: string
+                    openedAt:
+                      description: OpenedAt 은 전환이 열린 시각이다.
+                      format: date-time
+                      type: string
+                    payload:
+                      description: TransitionPayload 는 전환 종류별 재생 정보다. Transition 값에 맞는 갈래 하나만 채운다.
+                      properties:
+                        blueGreen:
+                          description: BlueGreenPayload 는 Blue/Green 전환의 신원과 게시 의무다. 필드는 bluegreen-scenario.md 의 Cursor 절을 따른다.
+                          properties:
+                            deploymentIdentifier:
+                              type: string
+                            oneShot:
+                              description: OneShot 은 true 면 Switch 에 PAUSE 가 없어 Resume 을 생략하는 한방, false 면 두방이다.
+                              type: boolean
+                            published:
+                              additionalProperties:
+                                description: |-
+                                  Receipt 는 외부 효과 전에 status 에 남겨 재시작 뒤 같은 게시를 재생하는 기록이다.
+                                  Receipt 만 보고 ConfigMap 게시가 성공했다고 판단하지 않는다.
+                                properties:
+                                  contractVersion:
+                                    description: ContractVersion 은 게시할 Desired 의 Contract 다.
+                                    format: int32
+                                    type: integer
+                                  convergedGeneration:
+                                    description: ConvergedGeneration 은 역할 Pod 의 Ack 가 모두 수렴했다고 확인한 desiredGeneration 이다. 확인 전이면 0.
+                                    format: int64
+                                    type: integer
+                                  generation:
+                                    description: Generation 은 게시할 desiredGeneration 이다.
+                                    format: int64
+                                    type: integer
+                                  hosts:
+                                    description: Hosts 는 그대로 재생할 backend 순서다.
+                                    items:
+                                      type: string
+                                    type: array
+                                  mode:
+                                    description: Mode 는 Agent 적용 방법(ApplyMode)이다. 값의 목록은 agent-contract.md 가 정한다.
+                                    type: string
+                                  port:
+                                    format: int32
+                                    type: integer
+                                  serverTLSMode:
+                                    description: ServerTLSMode 는 임시 TLS mode 다. 없으면 빈 값이다.
+                                    type: string
+                                  skipReloadAfter:
+                                    description: SkipReloadAfter 는 같은 Contract 에서 이 generation 까지 init 렌더가 끝났으면 새 Pod 의 첫 RELOAD 를 생략할 수 있다는 기준이다. 없으면 0.
+                                    format: int64
+                                    type: integer
+                                required:
+                                  - contractVersion
+                                  - generation
+                                  - hosts
+                                  - mode
+                                  - port
+                                type: object
+                              description: Published 는 역할별 Published Receipt 다.
+                              type: object
+                            sourceStartGeneration:
+                              description: SourceStartGeneration 은 전환이 열릴 때의 source discovery generation 이다.
+                              format: int64
+                              type: integer
+                            sourceStartMemberIPs:
+                              additionalProperties:
+                                type: string
+                              description: SourceStartMemberIPs 는 전환이 열릴 때 source member 의 IP 다. 재시작 뒤 같은 좌표를 다시 만들기 위해 남긴다.
+                              type: object
+                            targetIPPublished:
+                              additionalProperties:
+                                description: |-
+                                  Receipt 는 외부 효과 전에 status 에 남겨 재시작 뒤 같은 게시를 재생하는 기록이다.
+                                  Receipt 만 보고 ConfigMap 게시가 성공했다고 판단하지 않는다.
+                                properties:
+                                  contractVersion:
+                                    description: ContractVersion 은 게시할 Desired 의 Contract 다.
+                                    format: int32
+                                    type: integer
+                                  convergedGeneration:
+                                    description: ConvergedGeneration 은 역할 Pod 의 Ack 가 모두 수렴했다고 확인한 desiredGeneration 이다. 확인 전이면 0.
+                                    format: int64
+                                    type: integer
+                                  generation:
+                                    description: Generation 은 게시할 desiredGeneration 이다.
+                                    format: int64
+                                    type: integer
+                                  hosts:
+                                    description: Hosts 는 그대로 재생할 backend 순서다.
+                                    items:
+                                      type: string
+                                    type: array
+                                  mode:
+                                    description: Mode 는 Agent 적용 방법(ApplyMode)이다. 값의 목록은 agent-contract.md 가 정한다.
+                                    type: string
+                                  port:
+                                    format: int32
+                                    type: integer
+                                  serverTLSMode:
+                                    description: ServerTLSMode 는 임시 TLS mode 다. 없으면 빈 값이다.
+                                    type: string
+                                  skipReloadAfter:
+                                    description: SkipReloadAfter 는 같은 Contract 에서 이 generation 까지 init 렌더가 끝났으면 새 Pod 의 첫 RELOAD 를 생략할 수 있다는 기준이다. 없으면 0.
+                                    format: int64
+                                    type: integer
+                                required:
+                                  - contractVersion
+                                  - generation
+                                  - hosts
+                                  - mode
+                                  - port
+                                type: object
+                              description: TargetIPPublished 는 역할별 최신 target IP 게시 Receipt 다.
+                              type: object
+                            targetPort:
+                              format: int32
+                              type: integer
+                            targetReaderEndpoint:
+                              type: string
+                            targetReaders:
+                              items:
+                                type: string
+                              type: array
+                            targetWriterEndpoint:
+                              type: string
+                          required:
+                            - deploymentIdentifier
+                            - oneShot
+                          type: object
+                        writer:
+                          description: WriterChangePayload 는 일반 writer failover 창의 재생 정보다.
+                          properties:
+                            newWriter:
+                              type: string
+                            oldWriter:
+                              type: string
+                            published:
+                              additionalProperties:
+                                description: |-
+                                  Receipt 는 외부 효과 전에 status 에 남겨 재시작 뒤 같은 게시를 재생하는 기록이다.
+                                  Receipt 만 보고 ConfigMap 게시가 성공했다고 판단하지 않는다.
+                                properties:
+                                  contractVersion:
+                                    description: ContractVersion 은 게시할 Desired 의 Contract 다.
+                                    format: int32
+                                    type: integer
+                                  convergedGeneration:
+                                    description: ConvergedGeneration 은 역할 Pod 의 Ack 가 모두 수렴했다고 확인한 desiredGeneration 이다. 확인 전이면 0.
+                                    format: int64
+                                    type: integer
+                                  generation:
+                                    description: Generation 은 게시할 desiredGeneration 이다.
+                                    format: int64
+                                    type: integer
+                                  hosts:
+                                    description: Hosts 는 그대로 재생할 backend 순서다.
+                                    items:
+                                      type: string
+                                    type: array
+                                  mode:
+                                    description: Mode 는 Agent 적용 방법(ApplyMode)이다. 값의 목록은 agent-contract.md 가 정한다.
+                                    type: string
+                                  port:
+                                    format: int32
+                                    type: integer
+                                  serverTLSMode:
+                                    description: ServerTLSMode 는 임시 TLS mode 다. 없으면 빈 값이다.
+                                    type: string
+                                  skipReloadAfter:
+                                    description: SkipReloadAfter 는 같은 Contract 에서 이 generation 까지 init 렌더가 끝났으면 새 Pod 의 첫 RELOAD 를 생략할 수 있다는 기준이다. 없으면 0.
+                                    format: int64
+                                    type: integer
+                                required:
+                                  - contractVersion
+                                  - generation
+                                  - hosts
+                                  - mode
+                                  - port
+                                type: object
+                              description: Published 는 역할별 Receipt 다. writer 와 reader 가 다른 tick 에 게시될 수 있어 역할마다 한 기록을 둔다.
+                              type: object
+                          required:
+                            - newWriter
+                          type: object
+                      type: object
+                    phase:
+                      description: Phase 는 Switch·Resume·Settle 같은 단계, Step 은 Started·Done 이다. 값의 목록과 순서는 시나리오 문서가 정한다.
+                      type: string
+                    since:
+                      description: Since 는 현재 단계가 마지막으로 바뀐 시각이다.
+                      format: date-time
+                      type: string
+                    step:
+                      type: string
+                    transition:
+                      description: TransitionKind 는 전환 종류다.
+                      enum:
+                        - WriterChange
+                        - BlueGreen
+                      type: string
+                  required:
+                    - openedAt
+                    - phase
+                    - since
+                    - step
+                    - transition
+                  type: object
               type: object
           type: object
       served: true

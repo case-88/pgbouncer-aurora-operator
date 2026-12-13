@@ -1,5 +1,17 @@
 # controller-gen 은 go.mod 의 tool 지시자로 고정되어 있다. 별도 설치가 없다.
 
+IMAGE ?= pgbouncer-aurora-operator:dev
+PLATFORM ?= linux/arm64
+
+.PHONY: build
+build: ## 두 바이너리를 bin/ 에 만든다
+	CGO_ENABLED=0 go build -trimpath -o bin/manager ./cmd/manager
+	CGO_ENABLED=0 go build -trimpath -o bin/agent ./cmd/agent
+
+.PHONY: image
+image: ## 이미지 하나(/manager + /agent). IMAGE 와 PLATFORM 으로 바꾼다
+	docker buildx build --platform $(PLATFORM) -t $(IMAGE) --load .
+
 .PHONY: generate
 generate: ## deepcopy 와 CRD 매니페스트를 다시 만든다
 	go tool controller-gen object:headerFile=/dev/null paths=./api/...
@@ -9,9 +21,18 @@ generate: ## deepcopy 와 CRD 매니페스트를 다시 만든다
 .PHONY: test
 test:
 	go vet ./...
-	go test ./...
+	go test -race ./...
+
+.PHONY: diagrams
+diagrams: ## workspace.dsl 과 .blueprint 문서의 그림 블록이 일치하는지 확인한다
+	hack/diagrams.sh check
 
 .PHONY: check
-check: generate test ## 생성물이 최신인지까지 확인한다
-	@git diff --quiet -- api config || \
-		{ echo "생성물이 소스와 어긋납니다. make generate 후 커밋하세요."; git diff --stat -- api config; exit 1; }
+check: generate test diagrams ## 생성물이 최신인지까지 확인한다
+	@git diff --quiet -- api deploy/crd.yaml || \
+		{ echo "생성물이 소스와 어긋납니다. make generate 후 커밋하세요."; git diff --stat -- api deploy/crd.yaml; exit 1; }
+
+.PHONY: deploy-manifests
+deploy-manifests: ## CRD 와 Manager 를 설치한다(server-side apply, CRD 크기 때문). IMAGE 를 manifest 에 넣는다
+	kubectl apply --server-side -f deploy/crd.yaml
+	sed 's#image: IMAGE#image: $(IMAGE)#' deploy/manager.yaml | kubectl apply -f -

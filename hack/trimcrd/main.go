@@ -1,12 +1,10 @@
-// trimcrd 는 생성된 CRD 에서 spec.pgbouncer 하위의 description 을 지운다.
+// trimcrd 는 생성된 CRD 에서 spec.pgbouncer 아래의 Kubernetes 타입 하위 트리(affinity, tolerations, volumes, container 목록,
+// env, resources, probe 등)의 description 만 지운다. 그 설명은 Kubernetes Deployment/Pod 스키마를 그대로 펼친 것이고
+// 사용자가 `kubectl explain deployment...` 로 이미 볼 수 있다. 전체 description 의 97% 였다(475 KB / 492 KB).
 //
-// 그 하위는 Kubernetes Deployment/Pod 스키마를 그대로 펼친 것이고, 설명이
-// CRD 전체의 **97%** 를 차지한다(475 KB / 492 KB). 같은 설명을 사용자는
-// `kubectl explain deployment...` 로 이미 볼 수 있으므로 우리 CRD 가 그것을
-// 중복으로 나를 이유가 없다.
-//
-// 우리 필드 설명은 전부 남는다 — 그것이 필드 의미의 정본이고
-// (.docs/configuration.md) `kubectl explain` 이 그것을 보여 주는 유일한 경로다.
+// 우리 필드(image, config, replicas, writer/reader, podDisruptionBudget, deploymentMetadata …)의 설명은 남는다.
+// 그것이 필드 의미의 기준이고(.docs/configuration.md) `kubectl explain` 이 그것을 보여 주는 유일한 경로다.
+// Kubernetes 타입 필드 자체의 한 줄 설명(예: "Volumes 는 Pod 의 추가 volume 이다")도 남긴다. 그 아래만 지운다.
 package main
 
 import (
@@ -37,7 +35,7 @@ func main() {
 	for _, props := range find(&doc, "properties") {
 		for i := 0; i+1 < len(props.Content); i += 2 {
 			if props.Content[i].Value == "pgbouncer" {
-				n += stripDescriptions(props.Content[i+1])
+				n += trimKubernetes(props.Content[i+1])
 			}
 		}
 	}
@@ -77,6 +75,54 @@ func find(n *yaml.Node, key string) []*yaml.Node {
 		out = append(out, find(c, key)...)
 	}
 	return out
+}
+
+// kubernetesFields 는 값이 Kubernetes 타입인 우리 필드다. 이 필드의 하위 트리 설명을 지운다.
+var kubernetesFields = map[string]bool{
+	"affinity": true, "tolerations": true, "volumes": true, "volumeMounts": true, "sidecars": true, "extraInitContainers": true,
+	"env": true, "resources": true, "livenessProbe": true, "readinessProbe": true, "startupProbe": true,
+}
+
+// trimKubernetes 는 schema 노드 아래를 걸으며 kubernetesFields 인 property 의 하위 트리만 stripDescriptions 한다.
+// 그 property 자신의 description(우리 한 줄 설명)은 남긴다.
+func trimKubernetes(n *yaml.Node) int {
+	removed := 0
+	if n.Kind != yaml.MappingNode {
+		for _, c := range n.Content {
+			removed += trimKubernetes(c)
+		}
+		return removed
+	}
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		key, val := n.Content[i].Value, n.Content[i+1]
+		if key != "properties" {
+			// items · additionalProperties 등 properties 밖의 하위도 우리 타입일 수 있어 같은 규칙으로 걷는다
+			removed += trimKubernetes(val)
+			continue
+		}
+		for j := 0; j+1 < len(val.Content); j += 2 {
+			name, schema := val.Content[j].Value, val.Content[j+1]
+			if kubernetesFields[name] {
+				removed += stripBelow(schema)
+			} else {
+				removed += trimKubernetes(schema)
+			}
+		}
+	}
+	return removed
+}
+
+// stripBelow 는 노드 자신의 description 은 남기고 그 아래 전부를 지운다.
+func stripBelow(n *yaml.Node) int {
+	removed := 0
+	if n.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			if n.Content[i].Value != "description" {
+				removed += stripDescriptions(n.Content[i+1])
+			}
+		}
+	}
+	return removed
 }
 
 // stripDescriptions 는 하위 트리 전체에서 description 키를 지운다.
