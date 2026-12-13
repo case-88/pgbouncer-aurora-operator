@@ -176,15 +176,6 @@ func TestReadKubernetesFailureIsNil(t *testing.T) {
 	}
 }
 
-func TestContractOfKey(t *testing.T) {
-	for key, want := range map[string]int32{"desired.v1.json": 1, "desired.v12.json": 12, "desired.v01.json": 0, "desired.v0.json": 0, "desired.vx.json": 0, "other": 0, "desired.v1.yaml": 0} {
-		got, ok := contractOfKey(key)
-		if got != want || ok != (want != 0) {
-			t.Errorf("contractOfKey(%q) = %d,%v", key, got, ok)
-		}
-	}
-}
-
 // --- envtest: tick 한 번 ---
 
 func exampleCR(t *testing.T) *v1alpha1.PgBouncerAurora {
@@ -248,6 +239,8 @@ func TestManagerTick(t *testing.T) {
 	pk := observation.ProbeKey{Lane: observation.LaneSource, Member: writer,
 		Coordinate: observation.Coordinate{Kind: observation.CoordinateName, Address: host}}
 	c.EnsureProbe(key, pk, writer).Put(observation.ProbeResult{StartedAt: now, ObservedAt: now, Reachable: true, Identity: writer})
+	// plan 이 다루지 않는 slot 이다. Coordinator teardown 이 아니라 actor 정리의 cache.DeleteCR 만 이것을 지운다.
+	c.EnsureDiscovery(key, observation.LaneTarget, "bgd-x", nil)
 
 	opts := config.DefaultManager()
 	m := New(Deps{
@@ -301,5 +294,71 @@ func TestManagerTick(t *testing.T) {
 	}
 	if v := c.Load(key); len(v.Discovery) != 0 || len(v.Probes) != 0 {
 		t.Fatalf("cache not cleared after actor exit: %+v", v)
+	}
+}
+
+func TestReadKubernetesFacts(t *testing.T) {
+	ctx := context.Background()
+	nsSeq++
+	ns := fmt.Sprintf("runtime-facts-%d", nsSeq)
+	if err := k8s.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
+		t.Fatal(err)
+	}
+	cr := exampleCR(t)
+	cr.Namespace = ns
+	if err := k8s.Create(ctx, cr); err != nil {
+		t.Fatal(err)
+	}
+	in, _ := apply.Merge(cr)
+	writer := control.PgBouncerGroup{Role: control.RoleWriter}
+	reader := control.PgBouncerGroup{Role: control.RoleReader}
+	gone := control.PgBouncerGroup{Role: control.RoleReader, Name: "gone"}
+
+	pub := control.Publication{ContractVersion: contract.Version, Generation: 3, Hosts: []string{"h1"}, Port: 5432, Mode: control.ModeReload}
+	d, err := apply.Desired(in, writer, pub, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := contract.Encode(d)
+	mk := func(name string, g control.PgBouncerGroup, owner metav1.OwnerReference, data map[string]string, ann map[string]string) {
+		t.Helper()
+		cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: apply.GroupLabels(cr.Name, g),
+			OwnerReferences: []metav1.OwnerReference{owner}, Annotations: ann}, Data: data}
+		if err := k8s.Create(ctx, cm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	at := "2026-03-01T00:00:00.5Z"
+	mine := apply.OwnerRef(cr)
+	stranger := apply.OwnerRef(cr)
+	stranger.UID = "other"
+	mk(contract.ConfigMapName(cr.Name, "writer"), writer, mine,
+		map[string]string{contract.CurrentKey: string(raw), contract.Key(contract.Version + 1): "{opaque", "unrelated": "x"},
+		map[string]string{apply.PublishedAtAnnotation(contract.CurrentKey): at})
+	mk(cr.Name+"-writer-copy", writer, mine, map[string]string{contract.CurrentKey: "{}"}, nil) // 이름이 다른 사본
+	mk(contract.ConfigMapName(cr.Name, "reader"), reader, stranger, map[string]string{contract.CurrentKey: string(raw)}, nil)
+	mk(contract.ConfigMapName(cr.Name, "reader-gone"), gone, mine, map[string]string{contract.CurrentKey: "{broken"}, nil)
+
+	f := readKubernetes(ctx, k8s, cr, in)
+	if f == nil {
+		t.Fatal("facts = nil")
+	}
+	w := f.Groups[writer].ConfigMap
+	if w == nil || w.Current == nil || w.Current.Broken || w.Current.Generation != 3 || len(w.Current.Hosts) != 1 ||
+		!w.Current.PublishedAt.Equal(time.Date(2026, 3, 1, 0, 0, 0, 500_000_000, time.UTC)) {
+		t.Fatalf("writer facts = %+v", w)
+	}
+	if r, ok := w.Retained[contract.Version+1]; !ok || !r.PublishedAt.IsZero() || len(w.Retained) != 1 {
+		t.Fatalf("retained = %+v", w.Retained)
+	}
+	if w.Current.SettingsDigest == "" || f.Groups[writer].SpecSettingsDigest != w.Current.SettingsDigest {
+		t.Fatalf("digests: published %q spec %q", w.Current.SettingsDigest, f.Groups[writer].SpecSettingsDigest)
+	}
+	if gf, ok := f.Groups[reader]; !ok || gf.ConfigMap != nil {
+		t.Fatalf("foreign-owned configmap must read as absent: %+v ok=%v", gf, ok)
+	}
+	g := f.Groups[gone]
+	if g.ConfigMap == nil || g.ConfigMap.Current == nil || !g.ConfigMap.Current.Broken || g.SpecSettingsDigest != "" {
+		t.Fatalf("group removed from spec: %+v", g)
 	}
 }

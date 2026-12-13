@@ -20,7 +20,7 @@ func ref(kind, name, uid string) metav1.OwnerReference {
 	return metav1.OwnerReference{Kind: kind, Name: name, UID: k8stypes.UID(uid), Controller: ptr.To(true)}
 }
 
-func world(selfRS string, ready bool, containers ...corev1.Container) (*managerFacts, *clocktest.FakeClock) {
+func world(selfRS string, ready, noStatus bool, containers ...corev1.Container) (*managerFacts, *clocktest.FakeClock) {
 	sel := map[string]string{"app": "op"}
 	dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: "ops", Name: "op", UID: "dep"},
 		Spec: appsv1.DeploymentSpec{Selector: &metav1.LabelSelector{MatchLabels: sel}}}
@@ -36,12 +36,15 @@ func world(selfRS string, ready bool, containers ...corev1.Container) (*managerF
 		Spec:   corev1.PodSpec{Containers: containers},
 		Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: cond}}}}
 	for _, c := range containers {
+		if noStatus {
+			break
+		}
 		pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{Name: c.Name, Image: c.Image + "@running"})
 	}
 	scheme := runtime.NewScheme()
 	_ = corev1.AddToScheme(scheme)
 	_ = appsv1.AddToScheme(scheme)
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(dep, rs("rs-old", "9"), rs("rs-new", "10"), pod).Build()
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(dep, rs("rs-old", "9"), rs("rs-new", "10"), foreignRS(sel), pod).Build()
 	clock := clocktest.New(time.Unix(1000, 0))
 	return &managerFacts{reader: c, clock: clock, namespace: "ops", name: "op-1"}, clock
 }
@@ -63,7 +66,7 @@ func TestManagerFacts(t *testing.T) {
 		{"no manager container", "rs-new", true, []corev1.Container{sidecar}, "", false},
 	}
 	for _, tc := range cases {
-		f, _ := world(tc.rs, tc.ready, tc.cs...)
+		f, _ := world(tc.rs, tc.ready, false, tc.cs...)
 		got := f.get(context.Background())
 		if got.Image != tc.wantImage || got.ReadyLatestLeader != tc.wantRLL {
 			t.Errorf("%s: got %+v", tc.name, got)
@@ -72,7 +75,7 @@ func TestManagerFacts(t *testing.T) {
 }
 
 func TestManagerFactsCached(t *testing.T) {
-	f, clock := world("rs-new", true, corev1.Container{Name: "manager", Image: "op:v2"})
+	f, clock := world("rs-new", true, false, corev1.Container{Name: "manager", Image: "op:v2"})
 	first := f.get(context.Background())
 	f.reader = nil // 캐시 수명 안에서는 다시 읽지 않는다. 읽으면 nil reader 로 panic 한다
 	if got := f.get(context.Background()); got != first {
@@ -85,4 +88,18 @@ func TestManagerFactsCached(t *testing.T) {
 		}
 	}()
 	f.get(context.Background())
+}
+
+// foreignRS 는 selector 가 겹치지만 다른 Deployment 가 owner 인 더 큰 revision 이다. owner UID 로 걸러야 한다.
+func foreignRS(sel map[string]string) *appsv1.ReplicaSet {
+	return &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Namespace: "ops", Name: "rs-foreign", UID: "rs-foreign", Labels: sel,
+		Annotations:     map[string]string{"deployment.kubernetes.io/revision": "11"},
+		OwnerReferences: []metav1.OwnerReference{ref("Deployment", "other", "other-dep")}}}
+}
+
+func TestManagerFactsSpecImageFallback(t *testing.T) {
+	f, _ := world("rs-new", true, true, corev1.Container{Name: "manager", Image: "op:v3"})
+	if got := f.get(context.Background()); got.Image != "op:v3" || !got.ReadyLatestLeader {
+		t.Fatalf("got %+v", got)
+	}
 }

@@ -373,4 +373,6 @@ func (d *dialer) countKey(k DialKey) int {
 
 type stubResolver struct{}
 
-func (stubResolver) LookupHost(context.Context, string) ([]string, error) { return []string{"10.0.0.1"}, nil }
+func (stubResolver) LookupHost(context.Context, string) ([]string, error) {
+	return []string{"10.0.0.1"}, nil
+}

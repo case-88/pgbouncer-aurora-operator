@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -118,17 +119,32 @@ func TestPublish(t *testing.T) {
 		t.Fatalf("same content rewrote the configmap: rv %s -> %s (%v)", rv, cm.ResourceVersion, err)
 	}
 
-	// 남의 ConfigMap(같은 이름, owner 없음)은 덮지 않는다
+	if got := cm.Annotations[SHAAnnotation(contract.CurrentKey)]; got != SHA([]byte(cm.Data[contract.CurrentKey])) {
+		t.Fatalf("sha annotation = %q", got)
+	}
+
+	// 남의 ConfigMap(같은 이름, 다른 UID 의 owner)은 덮지 않는다
 	other := createCR(t)
+	stranger := OwnerRef(other)
+	stranger.UID = "someone-else"
 	foreign := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: other.Namespace,
-		Labels: GroupLabels(other.Name, writer)}}
+		Labels: GroupLabels(other.Name, writer), OwnerReferences: []metav1.OwnerReference{stranger}},
+		Data: map[string]string{"keep": "me"}}
 	if err := k8s.Create(ctx, foreign); err != nil {
 		t.Fatal(err)
 	}
 	in2, _ := Merge(other)
 	cms, _ = e.Precheck(ctx, other)
-	if err := e.Effects(ctx, in2, d, cms, nil); err == nil {
-		t.Fatal("wrote into a configmap this CR does not own")
+	err = e.Effects(ctx, in2, d, cms, nil)
+	if err == nil || !strings.Contains(err.Error(), "not owned") {
+		t.Fatalf("wrote into a configmap this CR does not own: %v", err)
+	}
+	var after corev1.ConfigMap
+	if err := k8s.Get(ctx, client.ObjectKeyFromObject(foreign), &after); err != nil {
+		t.Fatal(err)
+	}
+	if after.ResourceVersion != foreign.ResourceVersion || len(after.Data) != 1 || after.Data["keep"] != "me" {
+		t.Fatalf("foreign configmap changed: rv %s -> %s data=%v", foreign.ResourceVersion, after.ResourceVersion, after.Data)
 	}
 }
 
@@ -146,12 +162,24 @@ func TestCommitStatusStale(t *testing.T) {
 		t.Fatalf("stale copy committed: %v", err)
 	}
 
-	// 같은 이름으로 다시 만든 CR(UID 다름)에도 옛 사본은 쓰지 못한다
+	// 지워진 CR 에는 404 → ErrStale
 	if err := k8s.Delete(ctx, cr); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.CommitStatus(ctx, cr, v1alpha1.PgBouncerAuroraStatus{}); !errors.Is(err, ErrStale) {
 		t.Fatalf("commit on a deleted CR: %v", err)
+	}
+
+	// 같은 이름으로 다시 만든 CR(UID 다름)에는 옛 사본이 resourceVersion 을 맞춰도 쓰지 못한다(UID precondition → 409)
+	again := cr.DeepCopy()
+	again.ResourceVersion, again.UID = "", ""
+	if err := k8s.Create(ctx, again); err != nil {
+		t.Fatal(err)
+	}
+	old := cr.DeepCopy()
+	old.ResourceVersion = again.ResourceVersion
+	if err := e.CommitStatus(ctx, old, v1alpha1.PgBouncerAuroraStatus{ObservedGeneration: 9}); !errors.Is(err, ErrStale) {
+		t.Fatalf("commit with the old UID on a recreated CR: %v", err)
 	}
 }
 

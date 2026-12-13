@@ -40,7 +40,7 @@ type fakeDialer struct {
 	rec  *recorder
 	mu   sync.Mutex
 	n    int
-	fail func(n int) error                                    // n 번째 Dial 을 실패시킨다
+	fail func(n int) error                                     // n 번째 Dial 을 실패시킨다
 	exec func(ctx context.Context, conn int, sql string) error // nil 이면 성공
 	rows func(sql string) []map[string]string
 }

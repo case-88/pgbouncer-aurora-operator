@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"go.uber.org/zap/zapcore"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"

@@ -301,3 +301,13 @@ func mustPatch(t *testing.T, s, old, new string) string {
 	}
 	return strings.Replace(s, old, new, 1)
 }
+
+func TestParseKey(t *testing.T) {
+	for key, want := range map[string]int32{"desired.v1.json": 1, "desired.v12.json": 12, "desired.v01.json": 0, "desired.v+1.json": 0,
+		"desired.v0.json": 0, "desired.v-1.json": 0, "desired.vx.json": 0, "other": 0, "desired.v1.yaml": 0} {
+		got, ok := ParseKey(key)
+		if got != want || ok != (want != 0) {
+			t.Errorf("ParseKey(%q) = %d,%v", key, got, ok)
+		}
+	}
+}

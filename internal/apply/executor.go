@@ -2,11 +2,8 @@ package apply
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"maps"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -47,7 +44,8 @@ func (e Executor) Precheck(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (m
 	for i := range list.Items {
 		cm := &list.Items[i]
 		g, err := control.ParseGroup(cm.Labels[LabelGroup])
-		if err != nil {
+		// label 은 후보를 좁힐 뿐이다. 같은 label 의 사본이 있어도 그룹 이름의 객체 하나만 그 그룹의 ConfigMap 이다.
+		if err != nil || cm.Name != contract.ConfigMapName(cr.Name, g.String()) {
 			continue
 		}
 		out[g] = cm
@@ -133,7 +131,7 @@ func (e Executor) writeKey(ctx context.Context, cr *v1alpha1.PgBouncerAurora, g 
 		return err
 	}
 	key := contract.Key(d.ContractVersion)
-	sum := sha256.Sum256(b)
+	sha := SHA(b)
 	at := e.Clock.Now().UTC().Format(time.RFC3339Nano)
 	if cm == nil {
 		obj := &corev1.ConfigMap{
@@ -142,7 +140,7 @@ func (e Executor) writeKey(ctx context.Context, cr *v1alpha1.PgBouncerAurora, g 
 				Namespace:       cr.Namespace,
 				Labels:          GroupLabels(cr.Name, g),
 				OwnerReferences: []metav1.OwnerReference{OwnerRef(cr)},
-				Annotations:     map[string]string{PublishedAtAnnotation(key): at, SHAAnnotation(key): hex.EncodeToString(sum[:])},
+				Annotations:     map[string]string{PublishedAtAnnotation(key): at, SHAAnnotation(key): sha},
 			},
 			Data: map[string]string{key: string(b)},
 		}
@@ -154,17 +152,15 @@ func (e Executor) writeKey(ctx context.Context, cr *v1alpha1.PgBouncerAurora, g 
 	if _, ok := cm.Data[key]; ok && !overwrite {
 		return nil
 	}
-	obj := cm.DeepCopy()
-	obj.Data = maps.Clone(cm.Data)
+	obj := cm.DeepCopy() // Data·Annotations 까지 깊이 복사한다
 	if obj.Data == nil {
 		obj.Data = map[string]string{}
 	}
 	obj.Data[key] = string(b)
-	obj.Annotations = maps.Clone(cm.Annotations)
 	if obj.Annotations == nil {
 		obj.Annotations = map[string]string{}
 	}
 	obj.Annotations[PublishedAtAnnotation(key)] = at
-	obj.Annotations[SHAAnnotation(key)] = hex.EncodeToString(sum[:])
+	obj.Annotations[SHAAnnotation(key)] = sha
 	return e.Client.Update(ctx, obj)
 }

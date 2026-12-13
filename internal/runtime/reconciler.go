@@ -19,6 +19,9 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observation"
 )
 
+// managerSecretIndex 는 spec.secrets.manager 로 CR 을 찾는 informer index 다. Secret 사건마다 CR 전체를 훑지 않는다.
+const managerSecretIndex = "spec.secrets.manager"
+
 // Reconciler 는 controller-runtime 진입점이다. Reconcile 은 Notify 만 한다.
 type Reconciler struct{ M *Manager }
 
@@ -31,6 +34,10 @@ func (r Reconciler) Reconcile(_ context.Context, req ctrl.Request) (ctrl.Result,
 // SetupWithManager 는 watch 를 건다. CR 은 spec 변경만, 우리가 만든 넷은 Owns, Pod·Secret 은 map 함수로.
 func SetupWithManager(mgr ctrl.Manager, m *Manager) error {
 	c := mgr.GetClient()
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &v1alpha1.PgBouncerAurora{}, managerSecretIndex,
+		func(o client.Object) []string { return []string{o.(*v1alpha1.PgBouncerAurora).Spec.Secrets.Manager} }); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("pgbouncer-aurora").
 		For(&v1alpha1.PgBouncerAurora{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
@@ -64,14 +71,12 @@ func podToCR(_ context.Context, o client.Object) []reconcile.Request {
 func secretToCRs(c client.Reader) handler.MapFunc {
 	return func(ctx context.Context, o client.Object) []reconcile.Request {
 		var list v1alpha1.PgBouncerAuroraList
-		if err := c.List(ctx, &list, client.InNamespace(o.GetNamespace())); err != nil {
+		if err := c.List(ctx, &list, client.InNamespace(o.GetNamespace()), client.MatchingFields{managerSecretIndex: o.GetName()}); err != nil {
 			return nil
 		}
-		var out []reconcile.Request
+		out := make([]reconcile.Request, 0, len(list.Items))
 		for i := range list.Items {
-			if list.Items[i].Spec.Secrets.Manager == o.GetName() {
-				out = append(out, reconcile.Request{NamespacedName: client.ObjectKey{Namespace: o.GetNamespace(), Name: list.Items[i].Name}})
-			}
+			out = append(out, reconcile.Request{NamespacedName: client.ObjectKey{Namespace: o.GetNamespace(), Name: list.Items[i].Name}})
 		}
 		return out
 	}

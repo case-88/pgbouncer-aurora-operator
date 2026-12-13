@@ -9,6 +9,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -65,7 +67,7 @@ func (a *actor) run(ctx context.Context) {
 		return
 	case <-a.wake:
 	}
-	for {
+	for ctx.Err() == nil {
 		next, stop := a.tick(ctx)
 		if stop {
 			return
@@ -182,6 +184,7 @@ func (a *actor) tick(ctx context.Context) (time.Duration, bool) {
 	}
 	if !statusEqual(cr.Status, status) {
 		log.V(1).Info("status changed", "generation", cr.Generation)
+		a.recordConditionChanges(&cr, cr.Status.Conditions, status.Conditions)
 	}
 
 	// 8 승인 latch 소비는 24단계에서 채운다.
@@ -289,4 +292,32 @@ func fixCutover(in apply.RenderInput, r *control.AgentRollout, prev v1alpha1.PgB
 		maps.Copy(out, fresh)
 	}
 	return out, nil
+}
+
+// conditionWarnWhenFalse 는 False 가 운영자에게 경고인 condition 이다. 나머지는 상태 변화 알림이다.
+var conditionWarnWhenFalse = map[string]bool{
+	control.CondReady: true, control.CondSpecAccepted: true, control.CondAgentCompatible: true,
+}
+
+// recordConditionChanges 는 커밋된 status 에서 값이나 사유가 바뀐 condition 마다 event 를 하나 남긴다.
+// 같은 내용의 tick 은 event 를 만들지 않는다(statusEqual 이 거짓일 때만 부른다).
+func (a *actor) recordConditionChanges(cr *v1alpha1.PgBouncerAurora, prev, next []metav1.Condition) {
+	rec := a.m.deps.Recorder
+	if rec == nil {
+		return
+	}
+	for _, c := range next {
+		if p := meta.FindStatusCondition(prev, c.Type); p != nil && p.Status == c.Status && p.Reason == c.Reason {
+			continue
+		}
+		kind := corev1.EventTypeNormal
+		if c.Status == metav1.ConditionFalse && conditionWarnWhenFalse[c.Type] {
+			kind = corev1.EventTypeWarning
+		}
+		msg := c.Message
+		if len(msg) > 1024 {
+			msg = truncateUTF8(msg, 1024)
+		}
+		rec.Eventf(cr, kind, c.Reason, "%s=%s: %s", c.Type, c.Status, msg)
+	}
 }

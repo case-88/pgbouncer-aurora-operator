@@ -2,7 +2,11 @@
 
 package contract
 
-import "errors"
+import (
+	"errors"
+	"strconv"
+	"strings"
+)
 
 // Version 은 이 바이너리가 이해하고 발행하는 유일한 Contract 버전이다.
 // 같은 버전에서 field 집합·의미·적용 순서는 바뀌지 않는다. 하나라도 바꾸면 이 숫자를 올린다.
@@ -16,6 +20,23 @@ var ErrVersion = errors.New("contract: unsupported contract version")
 // 같은 key 를 쓰는 ConfigMap 도 여럿이다. Agent 는 자기 Version 의 key 하나만 읽고 다른 버전을 찾아보지 않는다.
 func Key(version int32) string {
 	return "desired.v" + itoa(version) + ".json"
+}
+
+// ParseKey 는 Key 의 역이다. Key(n) 이 그대로 되돌아오는 key 만 받으므로 부호·앞자리 0·0 이하를 거부한다.
+func ParseKey(key string) (int32, bool) {
+	rest, ok := strings.CutPrefix(key, "desired.v")
+	if !ok {
+		return 0, false
+	}
+	num, ok := strings.CutSuffix(rest, ".json")
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(num, 10, 32)
+	if err != nil || n < 1 || Key(int32(n)) != key {
+		return 0, false
+	}
+	return int32(n), true
 }
 
 // CurrentKey 는 Key(Version) 이다.

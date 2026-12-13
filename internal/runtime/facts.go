@@ -2,8 +2,6 @@ package runtime
 
 import (
 	"context"
-	"strconv"
-	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -34,7 +32,8 @@ func readKubernetes(ctx context.Context, c client.Reader, cr *v1alpha1.PgBouncer
 	for i := range cms.Items {
 		cm := &cms.Items[i]
 		g, ok := groupOf(cm.Labels, cm.OwnerReferences, cr)
-		if !ok {
+		// 같은 label·owner 의 사본이 있어도 그룹 이름의 객체 하나만 담는다.
+		if !ok || cm.Name != contract.ConfigMapName(cr.Name, g.String()) {
 			continue
 		}
 		gf := facts.Groups[g]
@@ -68,7 +67,7 @@ func configMapFacts(cm *corev1.ConfigMap, in apply.RenderInput, g control.PgBoun
 	out := &control.ConfigMapFacts{}
 	var specDigest string
 	for key, raw := range cm.Data {
-		v, ok := contractOfKey(key)
+		v, ok := contract.ParseKey(key)
 		if !ok {
 			continue
 		}
@@ -102,23 +101,6 @@ func configMapFacts(cm *corev1.ConfigMap, in apply.RenderInput, g control.PgBoun
 		}
 	}
 	return out, specDigest
-}
-
-// contractOfKey 는 desired.v<정수>.json 에서 Contract 번호를 꺼낸다. 그 밖의 key 는 우리 게시가 아니다.
-func contractOfKey(key string) (int32, bool) {
-	rest, ok := strings.CutPrefix(key, "desired.v")
-	if !ok {
-		return 0, false
-	}
-	num, ok := strings.CutSuffix(rest, ".json")
-	if !ok || num == "" || (len(num) > 1 && num[0] == '0') {
-		return 0, false
-	}
-	n, err := strconv.ParseInt(num, 10, 32)
-	if err != nil || n < 1 {
-		return 0, false
-	}
-	return int32(n), true
 }
 
 // publishedAt 은 RFC3339Nano 로 파싱한다. 없거나 깨졌으면 zero — control 은 시각을 모르면 회수를 건너뛴다.
