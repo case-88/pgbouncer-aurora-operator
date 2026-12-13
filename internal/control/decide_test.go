@@ -544,3 +544,34 @@ func TestSettleIgnoresRemovedGroup(t *testing.T) {
 		t.Fatal("published a group that left the spec")
 	}
 }
+
+// 사용자가 server_tls_sslmode 를 적은 CR: 게시물에 그 값이 실리고 override 는 없다. 번호가 오르면 안 된다.
+func TestUserTLSSettingDoesNotBumpGeneration(t *testing.T) {
+	w := stableWorld()
+	s := w.snapshot()
+	for g, gf := range s.Kubernetes.Groups {
+		gf.SpecServerTLSMode = "verify-full"
+		gf.ConfigMap.Current.ServerTLSMode = "verify-full"
+		s.Kubernetes.Groups[g] = gf
+	}
+	d := Decide(s)
+	for g, p := range d.Publish {
+		if cur := s.Kubernetes.Groups[g].ConfigMap.Current; p.Generation != cur.Generation {
+			t.Fatalf("%s: generation %d -> %d for unchanged content", g, cur.Generation, p.Generation)
+		}
+	}
+	for _, c := range d.Status.Conditions {
+		if c.Type == CondReady && !c.Status {
+			t.Fatalf("Ready = %+v", c)
+		}
+	}
+	// 같은 그룹에 override(require)가 실려 있는데 사용자 설정이 verify-full 이면 되돌리는 게시가 나가야 한다.
+	g := writerGroup
+	gf := s.Kubernetes.Groups[g]
+	gf.ConfigMap.Current.ServerTLSMode = TLSRequire
+	s.Kubernetes.Groups[g] = gf
+	d = Decide(s)
+	if p, ok := d.Publish[g]; !ok || p.Generation != gf.ConfigMap.Current.Generation+1 {
+		t.Fatalf("override left in place must be republished: %+v", d.Publish)
+	}
+}

@@ -105,6 +105,8 @@ type Evidence struct {
 	// 현행 key 가 없으면 비교할 대상이 없으므로 항목을 만들지 않는다(그때 번호는 1 이다).
 	// 시나리오는 이 값으로만 설정 변경을 알 수 있다. 두 digest 문자열을 직접 비교하지 않는다.
 	SettingsChanged map[PgBouncerGroup]bool
+	// SpecServerTLS 는 그룹별 GroupFacts.SpecServerTLSMode 다. 게시 의도의 TLS 실효 값을 정할 때 쓴다.
+	SpecServerTLS map[PgBouncerGroup]string
 	// AgentConfigDrift 는 그룹별로 image 를 뺀 Agent 구성이 Deployment 와 다른지다.
 	// DeploymentFacts.AgentConfigHash 와 GroupFacts.SpecAgentConfigHash 를 비교한다.
 	// Deployment 가 없거나 두 요약 중 하나가 비어 있으면 항목을 만들지 않는다.
@@ -251,9 +253,11 @@ func refineKubernetes(s Snapshot, ev *Evidence) {
 	ev.Serving = make(map[PgBouncerGroup][]PodFacts, n)
 	ev.AllPods = make(map[PgBouncerGroup][]PodFacts, n)
 	ev.SettingsChanged = make(map[PgBouncerGroup]bool, n)
+	ev.SpecServerTLS = make(map[PgBouncerGroup]string, n)
 	ev.AgentConfigDrift = make(map[PgBouncerGroup]bool, n)
 	for _, g := range SortedGroups(k.Groups) {
 		gf := k.Groups[g]
+		ev.SpecServerTLS[g] = gf.SpecServerTLSMode
 		if cm := gf.ConfigMap; cm != nil {
 			ev.Published[g] = cm.Current
 			if len(cm.Retained) > 0 {

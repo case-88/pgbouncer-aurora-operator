@@ -19,8 +19,8 @@ import (
 // 지금은 ConfigMap 만 읽는다. Deployment·ReplicaSet·Pod 와 SpecAgentConfigHash 는 18단계에서 더한다.
 func readKubernetes(ctx context.Context, c client.Reader, cr *v1alpha1.PgBouncerAurora, in apply.RenderInput) *control.KubernetesFacts {
 	facts := &control.KubernetesFacts{Groups: make(map[control.PgBouncerGroup]control.GroupFacts, len(in.Groups))}
-	for g := range in.Groups {
-		facts.Groups[g] = control.GroupFacts{}
+	for g, gi := range in.Groups {
+		facts.Groups[g] = control.GroupFacts{SpecServerTLSMode: gi.Config.Settings["server_tls_sslmode"]}
 	}
 	var cms corev1.ConfigMapList
 	if err := c.List(ctx, &cms, client.InNamespace(cr.Namespace), client.MatchingLabels{

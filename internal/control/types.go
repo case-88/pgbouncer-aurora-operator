@@ -494,6 +494,10 @@ type GroupFacts struct {
 	// SpecSettingsDigest 는 이번 tick 의 렌더 입력으로 만든 Desired 에서 host·port 를 뺀 부분의 요약이다.
 	// PublishedFacts.SettingsDigest 와 비교해 "내용이 바뀌었나" 를 판정한다. 현행 key 가 없으면 빈 값이다.
 	SpecSettingsDigest string
+	// SpecServerTLSMode 는 이 그룹의 병합된 설정에 적힌 server_tls_sslmode 다(없으면 빈 값). spec 에 없는 그룹이면 빈 값이다.
+	// PublishedFacts.ServerTLSMode 는 게시물에 실제로 실린 값(override 가 있으면 override, 없으면 사용자 설정)이므로,
+	// 게시 의도와 견줄 때는 Publication.ServerTLSMode 가 비면 이 값을 실효 값으로 쓴다.
+	SpecServerTLSMode string
 	// SpecAgentConfigHash 는 이번 tick 의 렌더 입력 + "현재 Deployment 의 Agent image" 로 만든 Agent 구성 요약이다.
 	// DeploymentFacts.AgentConfigHash 와 비교하면 image 를 뺀 Agent 구성이 drift 했는지 알 수 있다.
 	// Deployment 가 없으면 빈 값이다.
@@ -529,7 +533,8 @@ type PublishedFacts struct {
 	// Hosts 는 게시된 backend 순서 그대로다. 정렬하지 않는다.
 	Hosts         []string
 	Port          int32
-	Mode          Mode
+	Mode Mode
+	// ServerTLSMode 는 게시물 settings 의 server_tls_sslmode 실효 값이다. override 와 사용자 설정을 구분하지 않는다.
 	ServerTLSMode string
 	// SkipReloadAfter 는 현행 Desired 의 skipReloadAfterGeneration 이다. 번호 비교에서 생략하지 않는다.
 	SkipReloadAfter int64

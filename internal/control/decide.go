@@ -295,7 +295,7 @@ func readyCondition(t Tick, groups []PgBouncerGroup, intents map[PgBouncerGroup]
 		if cur.Broken {
 			return Condition{Type: CondReady, Reason: ReasonEvidenceUnknown}
 		}
-		if want, ok := intents[g]; ok && (want.Generation != cur.Generation || !sameContent(cur, ev.SettingsChanged[g], want)) {
+		if want, ok := intents[g]; ok && (want.Generation != cur.Generation || !sameContent(cur, ev.SettingsChanged[g], want, ev.SpecServerTLS[g])) {
 			pending = append(pending, g.String())
 			continue
 		}

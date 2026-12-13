@@ -218,21 +218,31 @@ func sameHosts(a, b []string) bool {
 }
 
 // sameContent 는 번호를 뺀 다섯 값과 설정 변경 여부로 내용이 같은지 본다(6.1).
-func sameContent(cur *PublishedFacts, settingsChanged bool, want Publication) bool {
+// TLS 는 실효 값끼리 견준다 — 게시물에는 override 와 사용자 설정이 같은 자리에 실리므로,
+// 의도에 override 가 없으면 그 그룹의 사용자 설정(specTLS)이 게시될 값이다.
+func sameContent(cur *PublishedFacts, settingsChanged bool, want Publication, specTLS string) bool {
 	return cur != nil && !cur.Broken && !settingsChanged &&
 		sameHosts(cur.Hosts, want.Hosts) && cur.Port == want.Port && cur.Mode == want.Mode &&
-		cur.ServerTLSMode == want.ServerTLSMode && cur.SkipReloadAfter == want.SkipReloadAfter
+		cur.ServerTLSMode == effectiveTLS(want.ServerTLSMode, specTLS) && cur.SkipReloadAfter == want.SkipReloadAfter
+}
+
+// effectiveTLS 는 게시물에 실릴 server_tls_sslmode 다. apply.Desired 가 override 로 사용자 설정을 덮는 규칙과 같다.
+func effectiveTLS(override, spec string) string {
+	if override != "" {
+		return override
+	}
+	return spec
 }
 
 // proposeGeneration 은 이 tick 에 게시할 desiredGeneration 이다(6.1).
 // cur 은 그 그룹의 현행 Contract key 이고, nil 이면 첫 게시라 1 을 돌려준다.
 // settingsChanged 는 ev.SettingsChanged[g] 의 값이고, 항목이 없으면 false 를 넘긴다.
 // want 는 이 tick 에 게시하려는 내용이다. Generation field 는 읽지 않는다 — 그 값을 정하는 것이 이 함수다.
-func proposeGeneration(cur *PublishedFacts, settingsChanged bool, want Publication) int64 {
+func proposeGeneration(cur *PublishedFacts, settingsChanged bool, want Publication, specTLS string) int64 {
 	if cur == nil || cur.Broken || cur.Generation < 1 {
 		return 1
 	}
-	if sameContent(cur, settingsChanged, want) {
+	if sameContent(cur, settingsChanged, want, specTLS) {
 		return cur.Generation
 	}
 	return cur.Generation + 1
@@ -241,7 +251,7 @@ func proposeGeneration(cur *PublishedFacts, settingsChanged bool, want Publicati
 // numbered 는 게시 의도에 이 tick 의 번호를 채운다.
 func numbered(t Tick, g PgBouncerGroup, pub Publication) Publication {
 	pub.ContractVersion = t.ContractVersion
-	pub.Generation = proposeGeneration(t.Evidence.Published[g], t.Evidence.SettingsChanged[g], pub)
+	pub.Generation = proposeGeneration(t.Evidence.Published[g], t.Evidence.SettingsChanged[g], pub, t.Evidence.SpecServerTLS[g])
 	return pub
 }
 
