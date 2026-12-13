@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -68,7 +69,7 @@ func (s *Scheduler) Set(key observation.CRKey, spec, lastID string) error {
 		e.sch = sch
 		now := s.clock.Now().UTC()
 		e.next = nextOccurrence(sch, now)
-		if last := lastOccurrence(sch, now); !last.IsZero() && cronEventID(last) != lastID {
+		if last := lastOccurrence(sch, now); !last.IsZero() && newerThanProcessed(last, lastID) {
 			missed = &control.ApprovalEvent{ID: cronEventID(last), Source: SourceCron, OccurredAt: last}
 		}
 	}
@@ -78,6 +79,21 @@ func (s *Scheduler) Set(key observation.CRKey, spec, lastID string) error {
 		s.deliver(key, *missed)
 	}
 	return e.err
+}
+
+// newerThanProcessed 는 지난 예정 시각이 마지막으로 처리한 edge(lastID = "<source>:<UTC RFC3339>")보다 새로운지다.
+// 창을 바꾸거나 처음 넣었을 때 새 식의 지난 발생이 이미 처리한 승인보다 옛 시각이면 복원하지 않는다 — 그 승인
+// 뒤에 새로 도래한 예정이 없다. lastID 가 없거나 읽을 수 없으면 처리한 것이 없다고 본다.
+func newerThanProcessed(at time.Time, lastID string) bool {
+	_, ts, ok := strings.Cut(lastID, ":")
+	if !ok {
+		return true
+	}
+	done, err := time.Parse(time.RFC3339, ts)
+	if err != nil {
+		return true
+	}
+	return at.After(done)
 }
 
 // Remove 는 등록을 해제한다.

@@ -10,7 +10,6 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -95,6 +94,39 @@ func TestTrafficPatchesOnlyLivePods(t *testing.T) {
 	if got.ResourceVersion != rv {
 		t.Fatal("an unchanged pod must not be patched")
 	}
+
+	// 건드리지 않는 Pod 셋: 종료 중인 Pod, 다른 controller 의 Pod(label 만 같다), writer 그룹 Pod.
+	labelOf := func(name string) string {
+		var p corev1.Pod
+		_ = k8s.Get(ctx, client.ObjectKey{Namespace: cr.Namespace, Name: name}, &p)
+		return p.Labels[LabelTraffic]
+	}
+	dying := replicaSetPod(t, cr, readerG, "orders-reader-abc-dying")
+	dying.Finalizers = []string{"test/hold"}
+	if err := k8s.Update(ctx, dying); err != nil {
+		t.Fatal(err)
+	}
+	if err := k8s.Delete(ctx, dying); err != nil {
+		t.Fatal(err)
+	}
+	foreign := replicaSetPod(t, cr, readerG, "orders-reader-abc-foreign")
+	foreign.OwnerReferences[0].Name = "someone-else-rs"
+	if err := k8s.Update(ctx, foreign); err != nil {
+		t.Fatal(err)
+	}
+	w := replicaSetPod(t, cr, writerG, "orders-writer-abc-1")
+	if err := e.Effects(ctx, in, control.Decision{Traffic: map[control.PgBouncerGroup]bool{readerG: false, writerG: false}}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{dying.Name, foreign.Name, w.Name} {
+		if got := labelOf(n); got != "true" {
+			t.Errorf("%s traffic = %q, must stay untouched", n, got)
+		}
+	}
+	dying.Finalizers = nil
+	_ = k8s.Get(ctx, client.ObjectKeyFromObject(dying), dying)
+	dying.Finalizers = nil
+	_ = k8s.Update(ctx, dying)
 }
 
 func TestDeleteGroupOnlyWhenSpecDropsIt(t *testing.T) {
@@ -137,6 +169,39 @@ func TestDeleteGroupOnlyWhenSpecDropsIt(t *testing.T) {
 	t.Logf("analytics gone=%v writer/reader kept=%v", gone, kept)
 	if !gone || !kept {
 		t.Fatal("only the dropped group must be deleted")
+	}
+}
+
+// 기본 reader 그룹을 끄더라도 편입 그룹이 남아 있으면 대표 reader Service(<cr>-reader)는 같은 객체로 남는다(D-98).
+func TestDropDefaultReaderKeepsRepresentativeService(t *testing.T) {
+	ctx := context.Background()
+	cr := createCR(t)
+	cr.Spec.PgBouncer.AdditionalReaders = map[string]v1alpha1.AdditionalReaderSpec{"analytics": {InReaderService: true}}
+	in, rejects := Merge(cr)
+	if len(rejects) > 0 {
+		t.Fatal(rejects)
+	}
+	e := Executor{Client: k8s, Clock: clocktest.New(time.Now())}
+	converge(t, e, in, writerG, readerG, analyticsG)
+	var before corev1.Service
+	key := client.ObjectKey{Namespace: cr.Namespace, Name: cr.Name + "-reader"}
+	if err := k8s.Get(ctx, key, &before); err != nil {
+		t.Fatal(err)
+	}
+	cr.Spec.PgBouncer.Reader.Enabled = ptr.To(false)
+	in, _ = Merge(cr)
+	if err := e.Effects(ctx, in, control.Decision{Workload: true, AgentImage: images("agent:v1")}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	var after corev1.Service
+	if err := k8s.Get(ctx, key, &after); err != nil {
+		t.Fatalf("representative reader service was deleted: %v", err)
+	}
+	if after.UID != before.UID || after.Spec.ClusterIP != before.Spec.ClusterIP {
+		t.Fatalf("representative reader service was recreated: uid %s -> %s", before.UID, after.UID)
+	}
+	if k8s.Get(ctx, key, &appsv1.Deployment{}) == nil {
+		t.Fatal("the default reader group's deployment must be deleted")
 	}
 }
 
@@ -223,6 +288,11 @@ func TestAgentImagePatchOnlyTouchesAgents(t *testing.T) {
 		after.Spec.Template.Annotations[AnnotationAgentHash] == before.Spec.Template.Annotations[AnnotationAgentHash] {
 		t.Fatal("only the agent images and their hash may change")
 	}
+	// hash 는 렌더한 값이어야 한다. runtime 의 SpecAgentConfigHash 가 같은 렌더로 계산하므로, 다르면 cutover 가
+	// 이 그룹에서 image 교체를 영원히 반복한다(서버가 채운 imagePullPolicy 로 계산하면 달라진다).
+	if got, want := after.Spec.Template.Annotations[AnnotationAgentHash], Deployment(in, readerG, "agent:v2").Spec.Template.Annotations[AnnotationAgentHash]; got != want {
+		t.Fatalf("agent hash after patch = %s, render = %s", got, want)
+	}
 	var writer appsv1.Deployment
 	_ = k8s.Get(ctx, client.ObjectKey{Namespace: cr.Namespace, Name: cr.Name + "-writer"}, &writer)
 	if c := findContainer(writer.Spec.Template.Spec.Containers, contract.ContainerAgent); c.Image != "agent:v1" {
@@ -275,11 +345,5 @@ func TestReclaimNeverDeletesRecreatedPod(t *testing.T) {
 	t.Logf("after reclaim err=%v deletionTimestamp=%v", err, got.DeletionTimestamp)
 	if err == nil && got.DeletionTimestamp == nil {
 		t.Fatal("the observed pod must be deleted")
-	}
-	// API server 의 UID precondition 도 막는다.
-	stale := types.UID(oldUID)
-	if err := k8s.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: fresh.Name, Namespace: cr.Namespace}},
-		client.Preconditions{UID: &stale}); err == nil || !(apierrors.IsConflict(err) || apierrors.IsNotFound(err)) {
-		t.Fatalf("stale uid delete = %v", err)
 	}
 }

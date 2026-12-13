@@ -8,6 +8,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -313,21 +314,60 @@ func TestDeploymentEqualSeesUserChanges(t *testing.T) {
 	}
 }
 
-// API server 가 채우는 기본값만 다른 container 는 같다고 본다(매 tick update 가 돌지 않는다).
-func TestContainerEqualIgnoresServerDefaults(t *testing.T) {
-	want := corev1.Container{Name: "x", Image: "repo/x:v1",
-		Ports:          []corev1.ContainerPort{{ContainerPort: 1}},
-		ReadinessProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Port: intstr.FromInt(1)}}},
-		Env:            []corev1.EnvVar{{Name: "N", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}}}}
-	cur := containerDefaults(want)
-	if cur.ImagePullPolicy != corev1.PullIfNotPresent || cur.ReadinessProbe.PeriodSeconds != 10 || cur.ReadinessProbe.HTTPGet.Scheme != corev1.URISchemeHTTP {
-		t.Fatalf("defaults = %+v", cur)
+// 실제 API server(envtest)가 기본값을 채운 Deployment 를 다시 읽어도 렌더와 "같다" 여야 한다. 기본값 목록이
+// 서버와 어긋나면 매 tick Update 가 돈다. 사용자 sidecar·volume 의 까다로운 입력을 함께 넣는다.
+func TestDeploymentEqualAgainstAPIServerDefaults(t *testing.T) {
+	ctx := context.Background()
+	cr := createCR(t)
+	in, _ := Merge(cr)
+	want := Deployment(in, writerG, "repo/agent:latest@sha256:0000000000000000000000000000000000000000000000000000000000000000")
+	spec := &want.Spec.Template.Spec
+	spec.Containers = append(spec.Containers, corev1.Container{
+		Name: "user-sidecar", Image: "busybox",
+		Ports:          []corev1.ContainerPort{{ContainerPort: 9000}},
+		ReadinessProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Port: intstr.FromInt(9000)}}},
+		Lifecycle:      &corev1.Lifecycle{PreStop: &corev1.LifecycleHandler{HTTPGet: &corev1.HTTPGetAction{Port: intstr.FromInt(9000)}}},
+		Env:            []corev1.EnvVar{{Name: "N", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}}},
+	})
+	spec.Volumes = append(spec.Volumes,
+		corev1.Volume{Name: "scratch"},
+		corev1.Volume{Name: "cfg", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "x"}}}},
+		corev1.Volume{Name: "host", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/tmp"}}},
+		corev1.Volume{Name: "dapi", VolumeSource: corev1.VolumeSource{DownwardAPI: &corev1.DownwardAPIVolumeSource{
+			Items: []corev1.DownwardAPIVolumeFile{{Path: "n", FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}}}}},
+		corev1.Volume{Name: "proj", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{
+			{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Path: "token"}},
+			{DownwardAPI: &corev1.DownwardAPIProjection{Items: []corev1.DownwardAPIVolumeFile{{Path: "n", FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}}}},
+		}}}},
+		corev1.Volume{Name: "eph", VolumeSource: corev1.VolumeSource{Ephemeral: &corev1.EphemeralVolumeSource{VolumeClaimTemplate: &corev1.PersistentVolumeClaimTemplate{
+			Spec: corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}}}}}}},
+	)
+	if err := k8s.Create(ctx, want.DeepCopy()); err != nil {
+		t.Fatal(err)
 	}
-	if !containerEqual(&cur, &want) {
-		t.Fatal("server defaults alone must not count as a difference")
+	var cur appsv1.Deployment
+	if err := k8s.Get(ctx, client.ObjectKeyFromObject(want), &cur); err != nil {
+		t.Fatal(err)
+	}
+	if !deploymentEqual(&cur, want) {
+		for i := range want.Spec.Template.Spec.Containers {
+			if !containerEqual(&cur.Spec.Template.Spec.Containers[i], &want.Spec.Template.Spec.Containers[i]) {
+				t.Errorf("container %d differs after server defaults:\ncur=%+v\nwant=%+v", i,
+					containerDefaults(cur.Spec.Template.Spec.Containers[i]), containerDefaults(want.Spec.Template.Spec.Containers[i]))
+			}
+		}
+		for i := range want.Spec.Template.Spec.Volumes {
+			if !equality.Semantic.DeepEqual(volumeDefaults(cur.Spec.Template.Spec.Volumes[i]), volumeDefaults(want.Spec.Template.Spec.Volumes[i])) {
+				t.Errorf("volume %s differs after server defaults:\ncur=%+v\nwant=%+v", want.Spec.Template.Spec.Volumes[i].Name,
+					volumeDefaults(cur.Spec.Template.Spec.Volumes[i]).VolumeSource, volumeDefaults(want.Spec.Template.Spec.Volumes[i]).VolumeSource)
+			}
+		}
+		t.Fatal("a deployment read back from the API server must compare equal to its render")
 	}
 	for img, pol := range map[string]corev1.PullPolicy{"x": corev1.PullAlways, "x:latest": corev1.PullAlways,
-		"reg:5000/x": corev1.PullAlways, "reg:5000/x:v1": corev1.PullIfNotPresent, "x@sha256:abc": corev1.PullIfNotPresent} {
+		"reg:5000/x": corev1.PullAlways, "reg:5000/x:v1": corev1.PullIfNotPresent, "x@sha256:abc": corev1.PullIfNotPresent,
+		"x:latest@sha256:abc": corev1.PullAlways} {
 		if got := defaultPullPolicy(img); got != pol {
 			t.Errorf("defaultPullPolicy(%q) = %s, want %s", img, got, pol)
 		}

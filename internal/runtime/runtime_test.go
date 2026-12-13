@@ -605,3 +605,49 @@ func waitPendingTimer(t *testing.T, c *clocktest.FakeClock) {
 		}
 	}
 }
+
+// 리더 시작 때 이미 있던 CR 중 upgradeWindow 가 빈 것은 startup edge 하나를 받아 승인 status 로 커밋한다.
+func TestStartupEdgeForCRWithoutWindow(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	nsSeq++
+	ns := fmt.Sprintf("runtime-startup-%d", nsSeq)
+	if err := k8s.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
+		t.Fatal(err)
+	}
+	cr := exampleCR(t)
+	cr.Namespace = ns
+	cr.Spec.Agent.UpgradeWindow = ""
+	if err := k8s.Create(ctx, cr); err != nil {
+		t.Fatal(err)
+	}
+	clock := clocktest.New(time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC))
+	m := New(Deps{
+		Client: k8s, Cache: cache.New(),
+		PG:           pg.Deps{Dialer: blockingDialer{}, Resolver: noResolver{}, Clock: clock, Rand: func() float64 { return 0 }, Timeout: time.Second, Lifetime: time.Minute},
+		Clock:        clock,
+		Options:      config.DefaultManager(),
+		ManagerFacts: func(context.Context) control.ManagerFacts { return control.ManagerFacts{} },
+		Log:          logr.Discard(),
+	})
+	m.deps.Options.WatchNamespace = ns
+	done := make(chan error, 1)
+	go func() { done <- m.Start(ctx) }()
+	var got v1alpha1.PgBouncerAurora
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		_ = k8s.Get(ctx, client.ObjectKeyFromObject(cr), &got)
+		if c := got.Status.Collect; c != nil && c.AgentApproval != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("startup edge not committed: %+v", got.Status.Collect)
+		}
+	}
+	if id := got.Status.Collect.AgentApproval.ID; id != "startup:2026-03-01T00:00:00Z" {
+		t.Fatalf("approval id = %s", id)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

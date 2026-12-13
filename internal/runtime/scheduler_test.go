@@ -6,8 +6,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/robfig/cron/v3"
+	"k8s.io/client-go/tools/record"
 
+	v1alpha1 "github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observation"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observation/clocktest"
@@ -100,9 +103,13 @@ func TestSchedulerSet(t *testing.T) {
 	if err := s.Set(key, "0 3 * * *", "cron:2026-08-31T03:00:00Z"); err != nil || len(e.ids()) != 1 {
 		t.Fatalf("processed edge re-delivered: %v %v", err, e.ids())
 	}
-	// 창을 바꾸면 새로 파싱한다.
+	// 창을 바꾸면 새로 파싱한다. 새 식의 지난 발생(08-30 04:00)이 처리한 승인(08-31 03:00)보다 옛 시각이면
+	// 복원하지 않는다.
 	if err := s.Set(key, "0 4 * * *", "cron:2026-08-31T03:00:00Z"); err != nil {
 		t.Fatal(err)
+	}
+	if ids := e.ids(); len(ids) != 1 {
+		t.Fatalf("an occurrence older than the processed approval was restored: %v", ids)
 	}
 	if got := s.entries[key].next.Format(time.RFC3339); got != "2026-08-31T04:00:00Z" {
 		t.Fatalf("next after change = %s", got)
@@ -182,5 +189,75 @@ func waitPending(t *testing.T, c *clocktest.FakeClock) {
 			t.Fatal("scheduler never armed a timer")
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+// 잠든 사이 등록이 지워지면 예정 시각이 와도 edge 를 보내지 않는다.
+func TestSchedulerFireRechecksEntry(t *testing.T) {
+	clock := clocktest.New(time.Date(2026, 8, 31, 2, 0, 0, 0, time.UTC))
+	e := newEdges()
+	s := NewScheduler(clock, e.deliver)
+	key := observation.CRKey{Namespace: "db", Name: "orders"}
+	if err := s.Set(key, "0 3 * * *", "cron:2026-08-30T03:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = s.Run(ctx) }()
+	waitPending(t, clock)
+	// Run 이 깨기 전에 fire 가 보는 항목을 바꾼다(같은 key 의 다른 예정).
+	s.mu.Lock()
+	s.entries[key].next = time.Date(2026, 8, 31, 4, 0, 0, 0, time.UTC)
+	s.mu.Unlock()
+	clock.Advance(time.Hour)
+	time.Sleep(50 * time.Millisecond)
+	if ids := e.ids(); len(ids) != 0 {
+		t.Fatalf("a stale timer delivered %v", ids)
+	}
+}
+
+func TestNewerThanProcessed(t *testing.T) {
+	at := time.Date(2026, 8, 31, 3, 0, 0, 0, time.UTC)
+	for id, want := range map[string]bool{
+		"": true, "garbage": true, "cron:2026-08-31T03:00:00Z": false, "cron:2026-08-30T03:00:00Z": true,
+		"startup:2026-08-31T05:00:00Z": false, "startup:2026-08-31T02:00:00Z": true,
+	} {
+		if got := newerThanProcessed(at, id); got != want {
+			t.Errorf("newerThanProcessed(%q) = %v, want %v", id, got, want)
+		}
+	}
+}
+
+func TestLatchKeepsNewestAndConsumesOnlyItsID(t *testing.T) {
+	a := newActor(&Manager{}, observation.CRKey{Name: "x"})
+	a.setLatch(control.ApprovalEvent{ID: "cron:1"})
+	a.setLatch(control.ApprovalEvent{ID: "cron:2"})
+	a.consumeLatch("cron:1")
+	if l := a.latched(); l == nil || l.ID != "cron:2" {
+		t.Fatalf("latch after consuming an older id = %+v", l)
+	}
+	a.consumeLatch("cron:2")
+	if a.latched() != nil {
+		t.Fatal("latch not consumed")
+	}
+}
+
+// 잘못된 upgradeWindow 는 문자열마다 Warning event 하나만 남긴다.
+func TestInvalidWindowWarnsOncePerString(t *testing.T) {
+	rec := record.NewFakeRecorder(10)
+	clock := clocktest.New(time.Date(2026, 8, 31, 0, 0, 0, 0, time.UTC))
+	m := &Manager{deps: Deps{Recorder: rec, Clock: clock}}
+	m.sched = NewScheduler(clock, func(observation.CRKey, control.ApprovalEvent) {})
+	a := newActor(m, observation.CRKey{Namespace: "db", Name: "orders"})
+	cr := &v1alpha1.PgBouncerAurora{}
+	cr.Spec.Agent.UpgradeWindow = "bad"
+	for i := 0; i < 3; i++ {
+		a.setSchedule(cr, logr.Discard())
+	}
+	cr.Spec.Agent.UpgradeWindow = "@every 1h"
+	a.setSchedule(cr, logr.Discard())
+	a.setSchedule(cr, logr.Discard())
+	if n := len(rec.Events); n != 2 {
+		t.Fatalf("events = %d, want one per invalid string", n)
 	}
 }

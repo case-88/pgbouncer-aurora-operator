@@ -59,15 +59,18 @@ func (e Executor) convergeReaderService(ctx context.Context, in RenderInput) err
 	if err := e.Client.Get(ctx, key, &cur); err != nil {
 		return client.IgnoreNotFound(err)
 	}
-	if readers > 0 && e.Recorder != nil {
-		// reader 그룹이 있는데 편입이 하나도 없다. Service 가 조용히 사라지면 사용자가 알 방법이 없다.
-		e.Recorder.Eventf(in.CR, corev1.EventTypeWarning, "ReaderServiceRemoved",
-			"no reader group is enrolled in the representative reader Service; deleting %s", key.Name)
-	}
 	if !ownedBy(&cur, in.CR) {
 		return fmt.Errorf("service %s is not owned by %s", key, in.CR.UID)
 	}
-	return client.IgnoreNotFound(e.Client.Delete(ctx, &cur, client.Preconditions{UID: &cur.UID}))
+	if err := e.Client.Delete(ctx, &cur, client.Preconditions{UID: &cur.UID}); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if readers > 0 && e.Recorder != nil {
+		// reader 그룹이 있는데 편입이 하나도 없다. Service 가 조용히 사라지면 사용자가 알 방법이 없다.
+		e.Recorder.Eventf(in.CR, corev1.EventTypeWarning, "ReaderServiceRemoved",
+			"no reader group is enrolled in the representative reader Service; deleted %s", key.Name)
+	}
+	return nil
 }
 
 // upsertDeployment 는 읽고 → 소유자 확인 → 비교 → 다르면 쓴다. 허가된 image 가 없으면 현재 Agent image 를 잇는다.
@@ -204,7 +207,7 @@ func deploymentEqual(cur, want *appsv1.Deployment) bool {
 func containerEqual(a, b *corev1.Container) bool {
 	// §5.12 "우리가 렌더하는 field 전체" 를 본다. API server 가 채우는 기본값은 양쪽에 같은 규칙으로 채운 뒤
 	// container 전체를 Semantic.DeepEqual 로 견준다. 그래서 사용자가 resources·command·securityContext·lifecycle 같은
-	// field 를 지운 경우도 "다르다" 가 되어 수렴한다(DeepDerivative 는 want 의 빈 field 를 건너뛰어 이것을 놓친다).
+	// field 를 지운 경우도 "다르다" 가 되어 수렴한다.
 	ca, cb := containerDefaults(*a), containerDefaults(*b)
 	return equality.Semantic.DeepEqual(ca, cb)
 }
@@ -245,14 +248,16 @@ func containerDefaults(c corev1.Container) corev1.Container {
 	return c
 }
 
-// defaultPullPolicy 는 tag 가 없거나 latest 면 Always, 아니면 IfNotPresent 다(digest 로 고정한 image 도 IfNotPresent).
+// defaultPullPolicy 는 API server 규칙(parsers.ParseImageName)과 같다. tag 가 latest 이거나, tag 도 digest 도 없으면
+// Always, 그 밖은 IfNotPresent 다. `repo:latest@sha256:…` 처럼 digest 가 있어도 tag 가 latest 면 Always 다.
 func defaultPullPolicy(image string) corev1.PullPolicy {
-	if strings.Contains(image, "@") {
-		return corev1.PullIfNotPresent
+	name, digest, _ := strings.Cut(image, "@")
+	last := name[strings.LastIndexByte(name, '/')+1:]
+	tag := ""
+	if i := strings.LastIndexByte(last, ':'); i >= 0 {
+		tag = last[i+1:]
 	}
-	name := image[strings.LastIndexByte(image, '/')+1:]
-	i := strings.LastIndexByte(name, ':')
-	if i < 0 || name[i+1:] == "latest" {
+	if tag == "latest" || (tag == "" && digest == "") {
 		return corev1.PullAlways
 	}
 	return corev1.PullIfNotPresent
@@ -289,30 +294,67 @@ func httpGetDefaults(h *corev1.HTTPGetAction) {
 	}
 }
 
-// volumeDefaults 는 API server 가 volume source 에 채우는 기본값을 똑같이 채운 사본이다.
+// volumeDefaults 는 API server 가 volume 에 채우는 기본값(core/v1 SetDefaults_*)을 똑같이 채운 사본이다.
 func volumeDefaults(v corev1.Volume) corev1.Volume {
 	v = *v.DeepCopy()
-	mode := ptr.To(corev1.SecretVolumeSourceDefaultMode)
-	switch {
-	case v.Secret != nil && v.Secret.DefaultMode == nil:
-		v.Secret.DefaultMode = mode
-	case v.ConfigMap != nil && v.ConfigMap.DefaultMode == nil:
+	if equality.Semantic.DeepEqual(v.VolumeSource, corev1.VolumeSource{}) {
+		v.EmptyDir = &corev1.EmptyDirVolumeSource{} // source 를 적지 않은 volume 은 emptyDir 이 된다
+	}
+	if v.Secret != nil && v.Secret.DefaultMode == nil {
+		v.Secret.DefaultMode = ptr.To(corev1.SecretVolumeSourceDefaultMode)
+	}
+	if v.ConfigMap != nil && v.ConfigMap.DefaultMode == nil {
 		v.ConfigMap.DefaultMode = ptr.To(corev1.ConfigMapVolumeSourceDefaultMode)
-	case v.DownwardAPI != nil && v.DownwardAPI.DefaultMode == nil:
-		v.DownwardAPI.DefaultMode = ptr.To(corev1.DownwardAPIVolumeSourceDefaultMode)
-	case v.Projected != nil && v.Projected.DefaultMode == nil:
-		v.Projected.DefaultMode = ptr.To(corev1.ProjectedVolumeSourceDefaultMode)
-	case v.HostPath != nil && v.HostPath.Type == nil:
-		v.HostPath.Type = ptr.To(corev1.HostPathUnset)
 	}
 	if v.DownwardAPI != nil {
-		for i := range v.DownwardAPI.Items {
-			if f := v.DownwardAPI.Items[i].FieldRef; f != nil && f.APIVersion == "" {
-				f.APIVersion = "v1"
+		if v.DownwardAPI.DefaultMode == nil {
+			v.DownwardAPI.DefaultMode = ptr.To(corev1.DownwardAPIVolumeSourceDefaultMode)
+		}
+		fieldRefDefaults(v.DownwardAPI.Items)
+	}
+	if v.Projected != nil {
+		if v.Projected.DefaultMode == nil {
+			v.Projected.DefaultMode = ptr.To(corev1.ProjectedVolumeSourceDefaultMode)
+		}
+		for i := range v.Projected.Sources {
+			src := &v.Projected.Sources[i]
+			if src.ServiceAccountToken != nil && src.ServiceAccountToken.ExpirationSeconds == nil {
+				src.ServiceAccountToken.ExpirationSeconds = ptr.To[int64](3600)
+			}
+			if src.DownwardAPI != nil {
+				fieldRefDefaults(src.DownwardAPI.Items)
 			}
 		}
 	}
+	if v.HostPath != nil && v.HostPath.Type == nil {
+		v.HostPath.Type = ptr.To(corev1.HostPathUnset)
+	}
+	if v.Ephemeral != nil && v.Ephemeral.VolumeClaimTemplate != nil && v.Ephemeral.VolumeClaimTemplate.Spec.VolumeMode == nil {
+		v.Ephemeral.VolumeClaimTemplate.Spec.VolumeMode = ptr.To(corev1.PersistentVolumeFilesystem)
+	}
+	if d := v.AzureDisk; d != nil {
+		if d.CachingMode == nil {
+			d.CachingMode = ptr.To(corev1.AzureDataDiskCachingReadWrite)
+		}
+		if d.Kind == nil {
+			d.Kind = ptr.To(corev1.AzureSharedBlobDisk)
+		}
+		if d.FSType == nil {
+			d.FSType = ptr.To("ext4")
+		}
+		if d.ReadOnly == nil {
+			d.ReadOnly = ptr.To(false)
+		}
+	}
 	return v
+}
+
+func fieldRefDefaults(items []corev1.DownwardAPIVolumeFile) {
+	for i := range items {
+		if f := items[i].FieldRef; f != nil && f.APIVersion == "" {
+			f.APIVersion = "v1"
+		}
+	}
 }
 
 // upsertService 는 서버가 할당한 값을 비교보다 먼저 want 로 옮겨 보존한다.

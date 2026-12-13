@@ -89,9 +89,14 @@ func (e Executor) deleteGroups(ctx context.Context, in RenderInput) error {
 	for _, g := range control.SortedGroups(gone) {
 		name := control.GroupName(in.CR.Name, g)
 		cmName := contract.ConfigMapName(in.CR.Name, g.String())
-		for _, obj := range []client.Object{
-			&corev1.Service{}, &policyv1.PodDisruptionBudget{}, &appsv1.Deployment{}, &corev1.ConfigMap{},
-		} {
+		objs := []client.Object{&corev1.Service{}, &policyv1.PodDisruptionBudget{}, &appsv1.Deployment{}, &corev1.ConfigMap{}}
+		if g == defaultReaderGroup {
+			// 기본 reader 그룹의 Service 자리는 대표 reader Service 다. 그 생사는 편입 그룹이 정하고(D-98),
+			// Effects 2번(convergeReaderService)이 이미 판정했다. 여기서 지우면 편입 그룹이 남은 대표 Service 가
+			// 사라졌다가 다음 tick 에 다시 생겨 ClusterIP·NodePort 가 바뀐다.
+			objs = objs[1:]
+		}
+		for _, obj := range objs {
 			key := client.ObjectKey{Namespace: in.CR.Namespace, Name: name}
 			if _, ok := obj.(*corev1.ConfigMap); ok {
 				key.Name = cmName
@@ -223,7 +228,9 @@ func (e Executor) patchAgentImage(ctx context.Context, in RenderInput, images ma
 		if next.Spec.Template.Annotations == nil {
 			next.Spec.Template.Annotations = map[string]string{}
 		}
-		next.Spec.Template.Annotations[AnnotationAgentHash] = agentHash(*initC, *sidecar)
+		// hash 는 렌더 결과로 정한다. 읽어 온 container 에는 API server 기본값(imagePullPolicy 등)이 채워져 있어
+		// 그것으로 계산하면 runtime 의 SpecAgentConfigHash(렌더) 와 영원히 달라 cutover 가 같은 그룹에 머문다.
+		next.Spec.Template.Annotations[AnnotationAgentHash] = Deployment(in, g, want).Spec.Template.Annotations[AnnotationAgentHash]
 		if err := e.Client.Update(ctx, next); err != nil {
 			return fmt.Errorf("agent image %s: %w", g, err)
 		}
