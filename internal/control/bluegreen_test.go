@@ -308,8 +308,17 @@ func TestBlueGreenFailureResumesFirst(t *testing.T) {
 	}
 	d = e.step(t, false)
 	c = d.Status.Transition
-	if c.EndedAt.IsZero() || c.Exit != ExitFailed || d.Status.Collect.LastDeployment != "bgd-1" {
+	if c.EndedAt.IsZero() || c.Exit != ExitFailed || d.Status.Collect.LastDeployment != "" {
 		t.Fatalf("rollback end: exit=%q ended=%v last=%q", c.Exit, !c.EndedAt.IsZero(), d.Status.Collect.LastDeployment)
+	}
+	// AWS 는 실패한 배포를 남긴다. 되돌린 배포는 처리한 것으로 치지 않으므로 다시 준비해 같은 배포의 재시도를 받는다(D-111).
+	e.status, e.blueLocked = observation.SwitchAvailable, false
+	d = e.step(t, true)
+	if b := d.Status.Collect.BlueGreen; b == nil || b.DeploymentIdentifier != "bgd-1" {
+		t.Fatalf("a rolled-back deployment must be prepared again: %+v", b)
+	}
+	if w := d.Publish[writerGroup]; w.ServerTLSMode != TLSRequire {
+		t.Fatalf("prepare mode must return for the retry: %+v", w)
 	}
 }
 

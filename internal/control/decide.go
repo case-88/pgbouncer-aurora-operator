@@ -112,9 +112,10 @@ func Decide(s Snapshot) Decision {
 	collect := s.Collect
 	collect.BlueGreen = bundle
 	collect.AgentApproval, collect.AgentRollout = agent.approval, agent.rollout
-	// target IP 를 게시한 전환을 이 tick 에 끝냈으면 그 배포를 처리한 것으로 남긴다. 게시 전 취소는 남기지 않는다.
+	// 표준 이름까지 넘어간 전환(Settle 에서 끝남)만 그 배포를 처리한 것으로 남긴다(D-111). blue 로 되돌린 전환은
+	// 남기지 않는다 — AWS 는 실패한 배포를 그대로 두므로 사용자가 같은 배포로 다시 전환하면 다시 준비해야 한다.
 	if bg := activeBlueGreen(s.Transition); bg != nil && !cursor.Active() && cursor.BlueGreen != nil &&
-		len(cursor.BlueGreen.TargetIPPublished) > 0 {
+		cursor.Phase == PhaseSettle {
 		collect.LastDeployment = bg.DeploymentIdentifier
 	}
 	d.Status = StatusOut{
