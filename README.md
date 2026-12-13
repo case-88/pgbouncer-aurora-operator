@@ -10,7 +10,7 @@
 The names your applications use never change. Only the path behind them does — and it changes through PgBouncer's own `RELOAD`, `PAUSE`/`RESUME` and `KILL_CLIENT` instead of Pod restarts.
 
 > [!NOTE]
-> **v0.3.0-alpha** is a ground-up rewrite. The design lives in [`.blueprint/`](.blueprint/README.md); each layer is covered by unit and envtest suites. Rehearsals against a real Aurora cluster (failover, reader add/delete, Blue/Green switchover) have **not** been run yet — see [Project status](#project-status).
+> **v0.3.0-alpha** is a ground-up rewrite. Each layer is covered by unit and envtest suites. Rehearsals against a real Aurora cluster (failover, reader add/delete, Blue/Green switchover) have **not** been run yet — see [Project status](#project-status).
 
 ## Table of contents
 
@@ -350,13 +350,7 @@ make check      # generate + test + diagram check + "generated files are committ
 make image IMAGE=… PLATFORM=linux/arm64
 ```
 
-| Path | What it is |
-|---|---|
-| [`.blueprint/`](.blueprint/README.md) | The design: building blocks, runtime and deployment views, decision log, glossary. |
-| [`.blueprint/tutorial/`](.blueprint/tutorial/README.md) | A 25-step path that builds the operator from an empty repository, one verified layer at a time. |
-| [`test/live/`](test/live/README.md) | The live harness for a dedicated Aurora cluster. |
-
-Package imports follow the rules in [`.blueprint/05-building-blocks`](.blueprint/05-building-blocks/README.md); `internal/guard` fails the test suite when an import breaks them.
+The live harness for a dedicated Aurora cluster lives in [`test/live/`](test/live/README.md). `internal/guard` fails the test suite when a package import breaks the layering rules.
 
 ## Project status
 
