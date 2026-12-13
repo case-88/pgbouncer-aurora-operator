@@ -113,7 +113,14 @@ func Merge(cr *v1alpha1.PgBouncerAurora) (RenderInput, []string) {
 		addJoined(&rj, prefix+".config", pgbouncer.ValidateOverride(override))
 		checkOverride(&rj, prefix, &wo)
 		c := pgbouncer.Normalize(pgbouncer.Merge(common, override))
-		addJoined(&rj, "spec.pgbouncer.config", pgbouncer.Validate(c, contract.ReservedPaths))
+		if err := pgbouncer.Validate(c, contract.ReservedPaths); err != nil {
+			// 공통 설정만으로도 통과하면 위반은 역할 override 가 들여온 것이다. 사용자가 실제로 적은 자리를 가리킨다.
+			path := "spec.pgbouncer.config"
+			if pgbouncer.Validate(pgbouncer.Normalize(common), contract.ReservedPaths) == nil {
+				path = prefix + ".config"
+			}
+			addJoined(&rj, path, err)
+		}
 		roleConfigs[role] = c
 		return c
 	}

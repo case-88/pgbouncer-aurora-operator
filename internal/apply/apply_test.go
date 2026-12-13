@@ -259,3 +259,26 @@ func TestSettingsDigestIgnoresTopologyOnly(t *testing.T) {
 		t.Fatal("digest must change with the TLS override")
 	}
 }
+
+// 후보 Desired 와 wire 를 한 번 돈 Desired 의 설정 요약이 같아야 SettingsChanged 가 거짓으로 남는다.
+func TestSettingsDigestSurvivesWire(t *testing.T) {
+	in, _ := Merge(exampleCR(t))
+	pub := control.Publication{ContractVersion: contract.Version, Generation: 3, Hosts: []string{"h"}, Port: 5432, Mode: control.ModeReload}
+	for g := range in.Groups {
+		d, err := Desired(in, g, pub, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := contract.Encode(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		back, err := contract.Decode(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if SettingsDigest(d) != SettingsDigest(back) {
+			t.Fatalf("%s: digest changed across the wire", g)
+		}
+	}
+}

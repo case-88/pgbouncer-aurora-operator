@@ -192,6 +192,8 @@ func report(s Snapshot, ev Evidence, groups []PgBouncerGroup, gs GateState, verd
 		if g.Role == RoleReader {
 			gr.Traffic = verdicts[g]
 			switch {
+			case !ev.KubernetesKnown:
+				gr.TrafficReason = "kubernetes facts unavailable; traffic labels unchanged"
 			case allBad:
 				gr.TrafficReason = "all reader groups are unreachable; keeping every group in service"
 			case !ev.Traffic[g]:

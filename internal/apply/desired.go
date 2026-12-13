@@ -92,15 +92,32 @@ func SettingsDigest(d contract.Desired) string {
 		Role:                      d.Role,
 		ApplyMode:                 d.ApplyMode,
 		SkipReloadAfterGeneration: d.SkipReloadAfterGeneration,
-		Settings:                  d.Settings,
-		Databases:                 d.Databases,
-		Users:                     d.Users,
+		Settings:                  nonNil(d.Settings),
+		Databases:                 nonNilItems(d.Databases),
+		Users:                     nonNilItems(d.Users),
 	})
 	if err != nil {
 		// map[string]string 뿐인 값이라 실패할 수 없다. 만약 실패하면 빈 요약이 "현행 없음" 과 같게 보이지 않도록 표시한다.
 		return "invalid"
 	}
 	return SHA(b)
+}
+
+// nonNil·nonNilItems 는 contract.Encode 와 같은 정규화다. nil 과 빈 map 은 wire 에서 같은 {} 이므로
+// 요약도 같아야 한다. 다르면 Decode 한 현행 key 와 후보의 요약이 늘 어긋나 SettingsChanged 가 참으로 굳는다.
+func nonNil(m map[string]string) map[string]string {
+	if m == nil {
+		return map[string]string{}
+	}
+	return m
+}
+
+func nonNilItems(m map[string]map[string]string) map[string]map[string]string {
+	out := make(map[string]map[string]string, len(m))
+	for k, v := range m {
+		out[k] = nonNil(v)
+	}
+	return out
 }
 
 // SHA 는 바이트의 SHA-256 앞 8바이트를 16진수로 적는다. annotation 과 로그용이다.
