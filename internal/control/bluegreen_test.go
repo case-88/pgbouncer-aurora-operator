@@ -355,3 +355,103 @@ func TestObservationPlanKeepsCursorDeployment(t *testing.T) {
 		t.Fatalf("target must use the cursor coordinates without E's baseline: %+v", p.Target)
 	}
 }
+
+// twoWayToSwitchDone 은 두방 전환을 Switch/Done 까지 진행한다.
+func twoWayToSwitchDone(t *testing.T, e *bgEnv) {
+	t.Helper()
+	e.step(t, true)
+	e.status = observation.SwitchInitiated
+	e.step(t, true)
+	e.status, e.blueLocked = observation.SwitchInProgress, true
+	e.step(t, true)
+	if d := e.step(t, true); phaseOf(d) != "Switch/Done" {
+		t.Fatalf("setup: %s", phaseOf(d))
+	}
+}
+
+// 전환 중에 spec 에 더한 reader 그룹은 전환에 끼우지 않는다. 기존 그룹만으로 끝까지 간다(5.11b:749·917).
+func TestBlueGreenGroupAddedMidSwitchIsLeftOut(t *testing.T) {
+	e := newBG()
+	twoWayToSwitchDone(t, e)
+	added := PgBouncerGroup{Role: RoleReader, Name: "analytics"}
+	e.w.groups = append(e.w.groups, ReaderGroupOptions{Name: "analytics"})
+	e.greenWritable = true
+	for i, want := range []string{"Resume/Started", "Resume/Done"} {
+		d := e.step(t, true)
+		if phaseOf(d) != want {
+			t.Fatalf("step %d: %s, want %s", i, phaseOf(d), want)
+		}
+		if _, ok := d.Publish[added]; ok {
+			t.Fatalf("a group added mid-switch must not be published: %+v", d.Publish[added])
+		}
+	}
+	e.handedOver = true
+	if d := e.step(t, true); phaseOf(d) != "Settle/Started" {
+		t.Fatalf("settle: %s", phaseOf(d))
+	} else if _, ok := d.Publish[added]; ok {
+		t.Fatalf("a group added mid-switch must not get a canonical publication: %+v", d.Publish[added])
+	}
+	e.status = observation.SwitchCompleted
+	d := e.step(t, true)
+	if phaseOf(d) != "Settle/Done" || d.Status.Transition.Exit != ExitNormal {
+		t.Fatalf("must finish normally without the new group: %s exit=%q", phaseOf(d), d.Status.Transition.Exit)
+	}
+}
+
+// Kubernetes 사실을 모르는 tick 에는 단계를 움직이지 않고 Receipt 도 새로 만들지 않는다.
+func TestBlueGreenHoldsWithoutKubernetes(t *testing.T) {
+	e := newBG()
+	twoWayToSwitchDone(t, e)
+	e.greenWritable = true
+	before := e.w.transition
+	s := e.snapshot()
+	s.Kubernetes = nil
+	d := Decide(s)
+	c := d.Status.Transition
+	if c.Phase != before.Phase || c.Step != before.Step {
+		t.Fatalf("cursor moved without kubernetes facts: %s/%s -> %s/%s", before.Phase, before.Step, c.Phase, c.Step)
+	}
+	if len(c.BlueGreen.Published) != len(before.BlueGreen.Published) {
+		t.Fatalf("no receipt may be made without kubernetes facts: %+v", c.BlueGreen.Published)
+	}
+}
+
+// RESUME 의무는 RESUME 세대가 실제 key 에 닿은 뒤에만 지운다. 닿기 전에 실패가 오면 RESUME 을 먼저 낸다(5.11b:840).
+func TestBlueGreenResumeObligationWaitsForDurableResume(t *testing.T) {
+	e := newBG()
+	twoWayToSwitchDone(t, e)
+	e.greenWritable = true
+	d := Decide(e.snapshot()) // Resume/Started. 이 게시는 key 에 닿지 않았다(효과 실패)
+	if phaseOf(d) != "Resume/Started" || !d.Status.Transition.BlueGreen.ResumeObligation {
+		t.Fatalf("resume tick: %s obligation=%v", phaseOf(d), d.Status.Transition.BlueGreen.ResumeObligation)
+	}
+	e.w.transition, e.collect = d.Status.Transition, d.Status.Collect
+	e.w.now = e.w.now.Add(100 * time.Millisecond)
+	e.status = observation.SwitchFailed
+	d = e.step(t, false)
+	if w := d.Publish[writerGroup]; w.Mode != ModeResume || w.Hosts[0] != greenIP(0) {
+		t.Fatalf("failure before a durable RESUME must publish RESUME first, got %+v", w)
+	}
+}
+
+// target IP 를 게시한 reader 그룹의 traffic 은 target lane 의 IP probe 로 판정한다.
+func TestBlueGreenTrafficOnTargetIPs(t *testing.T) {
+	e := newBG()
+	twoWayToSwitchDone(t, e)
+	ev := refine(e.snapshot())
+	if !ev.Traffic[defaultReaderGroup] {
+		t.Fatalf("reader group on reachable target IPs must take traffic: hosts=%v", ev.Published[defaultReaderGroup].Hosts)
+	}
+}
+
+// source current 가 없어 port 를 모르는 tick 에는 writer 를 다시 쓰지 않는다(port 0 게시는 codec 이 거부한다).
+func TestStableWriterSkipsUnknownPort(t *testing.T) {
+	s := stableWorld().snapshot()
+	src := s.Discovery[observation.LaneSource]
+	src.Current = nil
+	s.Discovery[observation.LaneSource] = src
+	d := Decide(s)
+	if p, ok := d.Publish[writerGroup]; ok {
+		t.Fatalf("writer must not be republished without a port: %+v", p)
+	}
+}

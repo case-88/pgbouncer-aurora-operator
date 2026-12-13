@@ -509,6 +509,18 @@ func memberByHost(ev Evidence, host string) string {
 	return host
 }
 
+// hostReachable 은 게시 host 하나가 Known && Reachable 인지다. Blue/Green 중 target IP 를 게시한 그룹은 host 가
+// IP 이므로 target lane 의 IP 좌표로 찾는다. 이름 host 는 source lane 의 member 로 찾는다.
+func hostReachable(ev Evidence, host string) bool {
+	for _, mh := range ev.TargetHealth {
+		if mh.IP.Address == host {
+			return mh.IP.Known && mh.IP.Reachable
+		}
+	}
+	mh, ok := ev.Health[memberByHost(ev, host)]
+	return ok && mh.Known && mh.Reachable
+}
+
 func refineTraffic(s Snapshot, ev *Evidence) {
 	ev.Traffic = make(map[PgBouncerGroup]bool, len(s.Options.ReaderGroups))
 	for _, rg := range s.Options.ReaderGroups {
@@ -516,7 +528,7 @@ func refineTraffic(s Snapshot, ev *Evidence) {
 		on := false
 		if p := ev.Published[g]; p != nil && !p.Broken {
 			for _, h := range p.Hosts {
-				if mh, ok := ev.Health[memberByHost(*ev, h)]; ok && mh.Known && mh.Reachable {
+				if hostReachable(*ev, h) {
 					on = true
 					break
 				}

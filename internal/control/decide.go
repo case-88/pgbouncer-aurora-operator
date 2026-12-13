@@ -172,7 +172,8 @@ func topology(s Snapshot, t Tick, groups []PgBouncerGroup, d *Decision) (*Cursor
 	if _, fb, ok := readerCandidates(t, defaultReaderGroup); ok && fb {
 		fallback = true
 	}
-	if cur := ev.Published[writerGroup]; cur != nil && !cur.Broken && len(cur.Hosts) > 0 {
+	// port 를 모르는 tick(source current 가 없는 회차)에는 writer 를 다시 쓰지 않는다. port 0 게시는 codec 이 거부한다.
+	if cur := ev.Published[writerGroup]; cur != nil && !cur.Broken && len(cur.Hosts) > 0 && ev.Port != 0 {
 		d.Publish[writerGroup] = writerPublication(t)
 	}
 	return prev, fallback

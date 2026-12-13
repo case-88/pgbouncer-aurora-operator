@@ -386,7 +386,14 @@ func canonicalHandover(t Tick, groups []PgBouncerGroup) (hosts map[PgBouncerGrou
 			continue
 		}
 		var names []string
-		if ids, ok := targetMembers(t, g, nil); ok {
+		var inList map[string]bool
+		if r, ok := t.Cursor.BlueGreen.TargetIPPublished[g]; ok {
+			inList = make(map[string]bool, len(r.Hosts))
+			for _, h := range r.Hosts {
+				inList[h] = true // 이미 게시 중인 target reader 는 목록 안으로 본다(5.11b:342)
+			}
+		}
+		if ids, ok := targetMembers(t, g, inList); ok {
 			for _, id := range ids {
 				if id == tgt.Topology.Writer {
 					continue
@@ -485,11 +492,41 @@ func passed(t Tick, c *Cursor, g PgBouncerGroup, r Receipt) bool {
 
 // ── 5.1 단계 전진
 
+// bgGroups 는 활성 전환이 다루는 그룹이다. 현행 key 가 있거나 이 cursor 가 Receipt 를 남긴 그룹만 남긴다.
+func bgGroups(t Tick, groups []PgBouncerGroup) []PgBouncerGroup {
+	b := t.Cursor.BlueGreen
+	out := groups[:0:0]
+	for _, g := range groups {
+		_, p := b.Published[g]
+		_, ti := b.TargetIPPublished[g]
+		if t.Evidence.Published[g] != nil || p || ti {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
 // bgScenario 는 활성 Blue/Green cursor 를 한 단계만 전진시킨다.
 func bgScenario(t Tick, groups []PgBouncerGroup, d *Decision) *Cursor {
 	c := copyCursor(t.Cursor)
 	b := c.BlueGreen
+	if b == nil {
+		return c // payload 없는 cursor 는 판단할 재료가 없다. 그대로 둔다
+	}
 	ev, o := t.Evidence, t.Options
+	// 이 전환이 다루는 그룹은 현행 key 가 있거나 이미 Receipt 를 남긴 그룹뿐이다. 전환 중에 spec 에 더한 그룹은
+	// ConfigMap·Pod 가 없어 Ack 를 줄 수 없으므로 끼우지 않는다. 그 그룹은 전환이 끝난 뒤 평상시 경로가 만든다(5.11b:749).
+	groups = bgGroups(t, groups)
+	// Kubernetes 사실을 모르는 tick 에는 현행 key 의 번호도 내구 게시 여부도 모른다. 남긴 Receipt 만 다시 내고
+	// 단계는 움직이지 않는다 — 번호 1 의 Receipt 나 확인 없는 종료를 만들지 않는다.
+	if !ev.KubernetesKnown {
+		for _, g := range groups {
+			if r, ok := latestReceipt(b, g); ok {
+				d.Publish[g] = replay(t, g, r)
+			}
+		}
+		return c
+	}
 	st, from, ok := metadataStatus(ev)
 	failed := false
 	if ok && from == observation.LaneTarget {
@@ -521,7 +558,8 @@ func bgScenario(t Tick, groups []PgBouncerGroup, d *Decision) *Cursor {
 			confirmed = ok && (st == observation.SwitchInProgress || st == observation.SwitchInPostProcessing)
 		case PhaseSuspect:
 			r := ev.RDSSuccess
-			confirmed = (r != nil && r.StartedAt.After(c.Since) &&
+			confirmed = (r != nil && r.StartedAt.After(c.Since) && r.BlueGreen.Exists &&
+				r.BlueGreen.DeploymentIdentifier == b.DeploymentIdentifier &&
 				r.BlueGreen.Status == observation.DeploymentSwitchoverInProgress) || targetWriterWritable(ev)
 			if !confirmed {
 				d.RefreshRDS = c.Since
@@ -571,6 +609,9 @@ func bgScenario(t Tick, groups []PgBouncerGroup, d *Decision) *Cursor {
 		}
 		return c
 	case c.Phase == PhaseResume && c.Step == StepStarted:
+		if r, ok := b.Published[writerGroup]; ok && r.Mode == ModeResume && durablyPublished(t, writerGroup, r) {
+			b.ResumeObligation = false // RESUME 세대가 실제 key 에 닿은 뒤에만 의무를 지운다(5.11b:840)
+		}
 		for _, g := range groups {
 			r, ok := latestReceipt(b, g)
 			if !ok {
@@ -647,9 +688,8 @@ func bgResume(t Tick, d *Decision, c *Cursor) *Cursor {
 		b.Published[writerGroup] = receiptOf(pub)
 		d.Publish[writerGroup] = pub
 	}
-	if c.Exit == "" {
-		b.ResumeObligation = false // 정상 경로는 이 세대의 Ack 수렴이 해제를 확인한다. 만료 경로는 내구 게시를 본 뒤 지운다
-	}
+	// 의무는 여기서 지우지 않는다. RESUME 세대가 실제 key 에 내구 게시된 것을 Resume/Started 가 본 tick 에 지운다.
+	// 그 전에 실패가 오면 bgAbort 가 RESUME 을 먼저 내구화한 뒤 blue 를 게시한다.
 	c.Phase, c.Step, c.Since = PhaseResume, StepStarted, t.Now
 	return c
 }
@@ -755,8 +795,30 @@ func bgRefreshTargetIPs(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor)
 	}
 	b := c.BlueGreen
 	for _, g := range groups {
+		if g == writerGroup {
+			if r, ok := b.Published[writerGroup]; ok && r.Mode == ModeResume {
+				continue // RESUME 세대가 writer 의 최신이다. 같은 번호의 갱신으로 덮지 않는다(번호가 같으면 Published 가 이긴다)
+			}
+		}
 		prev, ok := b.TargetIPPublished[g]
 		if !ok {
+			// 1차 점프 때 좌표를 만들지 못한 그룹은 좌표가 생긴 tick 에 첫 target-IP Receipt 를 남긴다(5.11b:720).
+			if _, has := b.Published[g]; has {
+				continue
+			}
+			hosts, port, ok := targetIPs(t, g, nil)
+			if !ok {
+				continue
+			}
+			m := readerMode(t.Options)
+			if g.Role == RoleWriter {
+				m = ModeReload
+			}
+			pub := numbered(t, g, Publication{Hosts: hosts, Port: port, Mode: m, ServerTLSMode: TLSRequire})
+			b.TargetIPPublished[g] = receiptOf(pub)
+			if _, held := d.Publish[g]; !held {
+				d.Publish[g] = pub
+			}
 			continue
 		}
 		if latest, _ := latestReceipt(b, g); latest.Generation != prev.Generation && latest.Mode != ModeResume {
