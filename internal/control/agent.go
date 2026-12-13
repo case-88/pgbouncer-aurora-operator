@@ -1,0 +1,333 @@
+package control
+
+import (
+	"sort"
+	"time"
+)
+
+// agentOutcome 은 이번 tick 의 Agent 축 결과다(§5.11c 3.3). Decide 가 status·gate 에 반영한다.
+type agentOutcome struct {
+	approval *AgentApproval // 커밋할 승인 기록. 변화가 없으면 입력의 사본
+	rollout  *AgentRollout  // 커밋할 통행 권한과 목표. nil 이면 이 tick 에 지운다
+	action   ApprovalAction
+	// cutoverDone 은 모든 그룹의 옛 key 부재와 현행 Ack 수렴을 확인해 같은 status commit 에서
+	// Receipt 재결속과 rollout 삭제를 함께 하는 tick 이다(6.5).
+	cutoverDone bool
+	reasons     []string
+}
+
+// agentDecide 는 허가 edge, 승인 기록, 관측으로 Agent 축을 판단한다(§5.11c).
+// d 에는 AgentImage·Cutover 만 넣는다. Publish·gate·Reclaim·NextTick 은 Decide 가 정한다.
+func agentDecide(t Tick, approval *ApprovalEvent, mgr ManagerFacts, k *KubernetesFacts,
+	topologyOpen bool, d *Decision) agentOutcome {
+	ev, o := t.Evidence, t.Options
+	out := agentOutcome{
+		approval: copyApproval(t.Collect.AgentApproval),
+		rollout:  copyRollout(t.Collect.AgentRollout),
+		action:   ApprovalRetain,
+	}
+
+	// ① 허가 edge. 기록된 ID 와 다른 순간만 판정한다. 승인·거절 모두 이 tick 에는 image 를 바꾸지 않는다(4.3).
+	if approval != nil && (t.Collect.AgentApproval == nil || approval.ID != t.Collect.AgentApproval.ID) {
+		rec := &AgentApproval{ID: approval.ID, Source: approval.Source, OccurredAt: approval.OccurredAt}
+		switch {
+		case o.UpgradePolicy == UpgradeNone:
+			rec.Outcome, rec.Reason = ApprovalRejected, ReasonPolicyNone
+		case out.rollout != nil:
+			rec.Outcome, rec.Reason = ApprovalRejected, ReasonRolloutInProgress
+		case !ev.ContractMismatch && topologyOpen:
+			rec.Outcome, rec.Reason = ApprovalRejected, ReasonTopologyActive
+		default:
+			rec.Outcome = ApprovalApproved
+			out.rollout = &AgentRollout{ApprovalID: approval.ID, Policy: o.UpgradePolicy, SpecImageAtApproval: o.AgentImage}
+		}
+		out.approval, out.action = rec, ApprovalConsumeAfterStatus
+		return out
+	}
+
+	r := out.rollout
+	if r == nil {
+		return out
+	}
+	// 승인 뒤 pin 이 바뀌었거나 저장된 목표 Contract 를 이 Manager 가 해석할 수 없으면 남은 효과를 멈추고 보존한다(D-83).
+	if o.AgentImage != r.SpecImageAtApproval {
+		out.reasons = append(out.reasons, "spec.agent.image changed since approval: replacement paused")
+		return out
+	}
+	if r.TargetContract != 0 && r.TargetContract != t.ContractVersion {
+		out.reasons = append(out.reasons, "approved target contract is not this manager's contract: replacement paused")
+		return out
+	}
+	if k == nil {
+		return out
+	}
+
+	// ② 목표 준비. 한 번 정한 image 는 유지한다(4.4).
+	if r.Image == "" {
+		img, why := targetImage(o, mgr)
+		if img == "" {
+			out.reasons = append(out.reasons, "agent target image has no evidence: "+why)
+			return out
+		}
+		r.Image, r.TargetContract = img, t.ContractVersion
+	}
+	if ev.ContractMismatch && len(r.CutoverDesired) == 0 {
+		desired, ok := cutoverDesired(t, k)
+		if !ok {
+			out.reasons = append(out.reasons, "cutover desired has no fresh evidence")
+			return out
+		}
+		r.CutoverDesired = desired
+	}
+
+	// ③ 실행. cutover 는 정책과 무관하게, 일반 교체는 정책대로. 둘 다 CutoverOrder 순서다.
+	if len(r.CutoverDesired) > 0 {
+		cutoverStep(t, k, r, d, &out)
+		return out
+	}
+	if topologyOpen {
+		out.reasons = append(out.reasons, "topology transition open: agent replacement paused")
+		return out
+	}
+	replaceStep(t, k, r, d, &out)
+	return out
+}
+
+// replaceStep 은 Contract 가 일치할 때의 일반 교체다(5.1). Deployment 가 없는 그룹은 대상이 아니다 — 만드는 것은 교체가 아니다.
+func replaceStep(t Tick, k *KubernetesFacts, r *AgentRollout, d *Decision, out *agentOutcome) {
+	pending := false
+	for _, g := range CutoverOrder(SortedGroups(k.Groups)) {
+		if k.Groups[g].Deployment == nil {
+			continue
+		}
+		if groupConverged(t, k, g, r.Image) {
+			continue
+		}
+		pending = true
+		d.AgentImage[g] = r.Image
+		if k.Groups[g].Deployment.ImagePullFailing {
+			out.reasons = append(out.reasons, "agent image pull failing in "+g.String())
+		}
+		if r.Policy == UpgradeSmart {
+			return // 이 그룹이 수렴하기 전에는 다음 그룹으로 가지 않는다
+		}
+	}
+	if !pending {
+		out.rollout = nil // 모든 대상이 수렴했다. AgentApproval 은 남겨 같은 ID 를 다시 승인하지 않는다
+	}
+}
+
+// cutoverStep 은 clean cutover 의 한 단계다(6.3). 한 tick 에 한 그룹의 한 단계만 전진한다.
+func cutoverStep(t Tick, k *KubernetesFacts, r *AgentRollout, d *Decision, out *agentOutcome) {
+	for _, g := range CutoverOrder(SortedGroups(r.CutoverDesired)) {
+		switch cutoverState(t, k, g, r.Image) {
+		case cutoverNeedKey:
+			d.Cutover[g] = CutoverAction{AddCurrentKey: true}
+			return
+		case cutoverConflict:
+			out.reasons = append(out.reasons, "current desired key of "+g.String()+" differs from the approved cutover desired")
+			return
+		case cutoverNeedImage, cutoverWaiting:
+			d.AgentImage[g] = r.Image
+			if dep := k.Groups[g].Deployment; dep != nil && dep.ImagePullFailing {
+				out.reasons = append(out.reasons, "agent image pull failing in "+g.String())
+			}
+			return
+		case cutoverNeedCleanup:
+			d.Cutover[g] = CutoverAction{RemoveOldKeys: true}
+			return
+		}
+	}
+	out.cutoverDone, out.rollout = true, nil
+}
+
+// cutoverPhase 는 그룹 하나의 cutover 위치다. 저장하지 않고 매 tick 관측에서 복원한다(6.3).
+type cutoverPhase int
+
+const (
+	cutoverNeedKey     cutoverPhase = iota // 현행 Contract key 가 아직 없다
+	cutoverConflict                        // 현행 key 가 고정한 cutover Desired 와 다르다(D-84)
+	cutoverNeedImage                       // key 는 맞고 Deployment 구성이 목표와 다르다
+	cutoverWaiting                         // rollout 또는 Ack 수렴을 기다린다
+	cutoverNeedCleanup                     // 수렴했고 옛 key 가 남아 있다
+	cutoverComplete                        // 옛 key 부재까지 확인했다
+)
+
+func cutoverState(t Tick, k *KubernetesFacts, g PgBouncerGroup, image string) cutoverPhase {
+	ev := t.Evidence
+	if ev.Published[g] == nil {
+		return cutoverNeedKey
+	}
+	if !k.Groups[g].CutoverMatchesCurrent {
+		return cutoverConflict
+	}
+	dep := k.Groups[g].Deployment
+	if dep == nil || dep.AgentImage != image || dep.AgentInitImage != image || ev.AgentConfigDrift[g] {
+		return cutoverNeedImage
+	}
+	if !groupConverged(t, k, g, image) {
+		return cutoverWaiting
+	}
+	if len(ev.RetainedKeys[g]) > 0 {
+		return cutoverNeedCleanup
+	}
+	return cutoverComplete
+}
+
+// cutoverDesired 는 그룹별 cutover 게시 내용이다(6.4). 승인 당시 Deployment 가 있는 그룹만 고정한다.
+// 활성 cursor 의 Receipt 가 있으면 그 host·port·mode 를, 없으면 Fresh 근거로 지금의 최종 상태를 만든다.
+// 한 그룹이라도 근거가 없으면 ok=false — 추측해서 시작하지 않는다.
+func cutoverDesired(t Tick, k *KubernetesFacts) (map[PgBouncerGroup]Publication, bool) {
+	receipts := activeReceipts(t.Cursor)
+	out := map[PgBouncerGroup]Publication{}
+	for _, g := range SortedGroups(k.Groups) {
+		if k.Groups[g].Deployment == nil {
+			continue
+		}
+		var pub Publication
+		if rc, ok := receipts[g]; ok && len(rc.Hosts) > 0 {
+			pub = Publication{Hosts: append([]string(nil), rc.Hosts...), Port: rc.Port, Mode: rc.Mode, ServerTLSMode: rc.ServerTLSMode}
+		} else {
+			hosts, ok := stableHosts(t, g)
+			if !ok {
+				return nil, false
+			}
+			pub = Publication{Hosts: hosts, Port: int32(t.Evidence.Port), Mode: ModeReload, ServerTLSMode: tlsOverride(t)}
+		}
+		pub.ContractVersion, pub.Generation = t.ContractVersion, 1
+		out[g] = pub
+	}
+	return out, len(out) > 0
+}
+
+// stableHosts 는 Fresh 근거로 만든 그룹의 지금 host 목록이다.
+func stableHosts(t Tick, g PgBouncerGroup) ([]string, bool) {
+	if g.Role == RoleWriter {
+		host, ok := confirmedWriter(t.Evidence)
+		if !ok {
+			return nil, false
+		}
+		return []string{host}, true
+	}
+	hosts, _, ok := readerCandidates(t, g)
+	return hosts, ok && len(hosts) > 0
+}
+
+// activeReceipts 는 활성 cursor 가 고정한 그룹별 Receipt 다. 전환이 없으면 nil 이다.
+func activeReceipts(c *Cursor) map[PgBouncerGroup]Receipt {
+	switch {
+	case !c.Active():
+		return nil
+	case c.Writer != nil:
+		return c.Writer.Published
+	case c.BlueGreen != nil:
+		return c.BlueGreen.Published
+	}
+	return nil
+}
+
+// rebindReceipts 는 cutover 완료 tick 에 Receipt 의 host·port·mode 를 둔 채 Contract·번호·수렴 기록을 cutover 결과로 다시 묶는다(6.5).
+func rebindReceipts(c *Cursor, contract int32) {
+	for g, rc := range activeReceipts(c) {
+		rc.ContractVersion, rc.Generation, rc.ConvergedGeneration = contract, 1, 1
+		activeReceipts(c)[g] = rc
+	}
+}
+
+// rolloutSettled 는 최신 revision 이 원하는 replica 를 모두 갱신·Ready 했고 옛 revision desired 가 0 인지다(5.2).
+func rolloutSettled(dep *DeploymentFacts) bool {
+	return dep != nil && !dep.ImagePullFailing &&
+		dep.Generation == dep.ObservedGeneration &&
+		dep.UpdatedReplicas == dep.Replicas &&
+		dep.ReadyReplicas == dep.Replicas &&
+		dep.OldRevisionDesired == 0
+}
+
+// groupConverged 는 그룹이 목표 Agent 구성과 현재 게시에 수렴했는지다(5.2). Ready 와 Ack 는 같은 신호가 아니다.
+func groupConverged(t Tick, k *KubernetesFacts, g PgBouncerGroup, image string) bool {
+	ev := t.Evidence
+	dep := k.Groups[g].Deployment
+	if dep == nil || dep.AgentImage != image || dep.AgentInitImage != image || ev.AgentConfigDrift[g] || !rolloutSettled(dep) {
+		return false
+	}
+	cur := ev.Published[g]
+	if cur == nil || cur.Broken || !converged(t, g, t.ContractVersion, cur.Generation) {
+		return false
+	}
+	// 옛 image Pod 부재는 삭제 중인 Pod 까지 본다 — 종료 중인 옛 Pod 도 자기 key 를 읽는다.
+	for _, p := range ev.AllPods[g] {
+		if p.AgentImage != image {
+			return false
+		}
+	}
+	return true
+}
+
+// reclaim 은 회수 대상과 다음 회수 가능 시각까지의 시간이다(7.1~7.4). soonest 가 0 이면 기다릴 후보가 없다.
+func reclaim(t Tick, topologyOpen bool) (refs []PodRef, soonest time.Duration) {
+	ev := t.Evidence
+	if topologyOpen || ev.ContractMismatch {
+		return nil, 0
+	}
+	for _, g := range SortedGroups(ev.Serving) {
+		cur := ev.Published[g]
+		if cur == nil || cur.Broken || cur.PublishedAt.IsZero() {
+			continue // 게시 시각을 모르면 파괴적인 시계를 추측하지 않는다
+		}
+		pods := append([]PodFacts(nil), ev.Serving[g]...)
+		sort.Slice(pods, func(i, j int) bool { return pods[i].Name < pods[j].Name })
+		ready := 0
+		for _, p := range pods {
+			if p.Ready {
+				ready++
+			}
+		}
+		for _, p := range pods {
+			if p.AckState == AckOK && p.AckGeneration == cur.Generation {
+				continue
+			}
+			start := p.CreatedAt
+			if cur.PublishedAt.After(start) {
+				start = cur.PublishedAt
+			}
+			if wait := start.Add(t.Options.PodReclaimTimeout).Sub(t.Now); wait > 0 {
+				if soonest == 0 || wait < soonest {
+					soonest = wait
+				}
+				continue
+			}
+			if p.Ready {
+				if ready <= 1 {
+					continue // 그룹의 마지막 Ready Pod 는 남긴다
+				}
+				ready--
+			}
+			refs = append(refs, PodRef{Name: p.Name, UID: p.UID})
+		}
+	}
+	return refs, soonest
+}
+
+func copyApproval(a *AgentApproval) *AgentApproval {
+	if a == nil {
+		return nil
+	}
+	c := *a
+	return &c
+}
+
+// copyRollout 은 입력 승인 기록을 고치지 않도록 map 과 Hosts slice 까지 복사한다.
+func copyRollout(r *AgentRollout) *AgentRollout {
+	if r == nil {
+		return nil
+	}
+	c := *r
+	if r.CutoverDesired != nil {
+		c.CutoverDesired = make(map[PgBouncerGroup]Publication, len(r.CutoverDesired))
+		for g, p := range r.CutoverDesired {
+			p.Hosts = append([]string(nil), p.Hosts...)
+			c.CutoverDesired[g] = p
+		}
+	}
+	return &c
+}

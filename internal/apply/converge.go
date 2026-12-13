@@ -21,8 +21,13 @@ import (
 // convergeGroups 는 Effects 1번이다. 키 정렬한 reader 그룹 → writer, 그룹 안은 Deployment → Service → PDB.
 func (e Executor) convergeGroups(ctx context.Context, in RenderInput, d control.Decision) error {
 	for _, g := range control.CutoverOrder(control.SortedGroups(in.Groups)) {
-		if err := e.upsertDeployment(ctx, in, g, d.AgentImage[g]); err != nil {
+		exists, err := e.upsertDeployment(ctx, in, g, d.AgentImage[g], d.HoldGroupCreate)
+		if err != nil {
 			return fmt.Errorf("group %s deployment: %w", g, err)
+		}
+		// 새 그룹을 만들지 않은 tick 에는 그 그룹의 Service·PDB 도 만들지 않는다. 다른 그룹의 수렴은 계속한다.
+		if !exists {
+			continue
 		}
 		if svc := Service(in, g); svc != nil {
 			if err := e.upsertService(ctx, in.CR, svc); err != nil {
@@ -53,23 +58,25 @@ func (e Executor) convergeReaderService(ctx context.Context, in RenderInput) err
 }
 
 // upsertDeployment 는 읽고 → 소유자 확인 → 비교 → 다르면 쓴다. 허가된 image 가 없으면 현재 Agent image 를 잇는다.
-func (e Executor) upsertDeployment(ctx context.Context, in RenderInput, g control.PgBouncerGroup, image string) error {
+// exists 는 이 호출 뒤 Deployment 가 있는지다.
+// 새 그룹은 보류 중(hold)이거나 승인된 image 가 없으면 만들지 않는다 — 이유는 control 이 Gate.Reasons 에 남긴다(§5.12, D-54·D-97).
+func (e Executor) upsertDeployment(ctx context.Context, in RenderInput, g control.PgBouncerGroup, image string, hold bool) (exists bool, err error) {
 	var cur appsv1.Deployment
 	key := client.ObjectKey{Namespace: in.CR.Namespace, Name: control.GroupName(in.CR.Name, g)}
-	err := e.Client.Get(ctx, key, &cur)
+	err = e.Client.Get(ctx, key, &cur)
 	switch {
 	case apierrors.IsNotFound(err):
-		if image == "" {
-			return errors.New("no agent image approved for a new deployment")
+		if hold || image == "" {
+			return false, nil
 		}
 		want := Deployment(in, g, image)
 		want.OwnerReferences = []metav1.OwnerReference{OwnerRef(in.CR)}
-		return e.Client.Create(ctx, want)
+		return true, e.Client.Create(ctx, want)
 	case err != nil:
-		return err
+		return false, err
 	}
 	if !ownedBy(&cur, in.CR) {
-		return fmt.Errorf("deployment %s is not owned by %s", key, in.CR.UID)
+		return true, fmt.Errorf("deployment %s is not owned by %s", key, in.CR.UID)
 	}
 	var want *appsv1.Deployment
 	if image != "" {
@@ -77,12 +84,12 @@ func (e Executor) upsertDeployment(ctx context.Context, in RenderInput, g contro
 	} else {
 		cur := currentAgentImage(&cur)
 		if cur == "" {
-			return errors.New("current deployment has no agent container and no image is approved")
+			return true, errors.New("current deployment has no agent container and no image is approved")
 		}
 		want = Deployment(in, g, cur)
 	}
 	if deploymentEqual(&cur, want) {
-		return nil
+		return true, nil
 	}
 	next := cur.DeepCopy()
 	mergeInto(&next.ObjectMeta, &want.ObjectMeta)
@@ -98,7 +105,7 @@ func (e Executor) upsertDeployment(ctx context.Context, in RenderInput, g contro
 	ps.InitContainers = ws.InitContainers
 	ps.Containers = ws.Containers
 	ps.Volumes = ws.Volumes
-	return e.Client.Update(ctx, next)
+	return true, e.Client.Update(ctx, next)
 }
 
 // currentAgentImage 는 이름이 agent 인 container 의 image 다. index 로 찾지 않는다(D-43).

@@ -3,6 +3,7 @@ package control
 import (
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observation"
 )
@@ -31,10 +32,18 @@ func Decide(s Snapshot) Decision {
 	if z := zoneRefresh(t); !z.IsZero() && (d.RefreshRDS.IsZero() || z.Before(d.RefreshRDS)) {
 		d.RefreshRDS = z
 	}
-	// 그룹 생성 보류는 Blue/Green 창(과 19단계의 Agent 승인)에서만이다. writer 전환 창에서 막으면 Deployment 가 없는
-	// 그룹의 첫 게시 창이 Ack 를 영원히 기다린다(§5.11 3단계, §5.12).
-	d.HoldGroupCreate = cursor.Active() && cursor.Transition == TransitionBlueGreen
-	firstCreateImages(s, groups, &d) // 이유 문자열은 19단계가 승인 경로에서 status 에 쓴다
+	createWhy := firstCreateImages(s, groups, &d)
+
+	// 4단계: Agent 축. topology 시나리오가 끝난 뒤의 전환 여부를 넘긴다.
+	topologyOpen := cursor.Active()
+	agent := agentDecide(t, s.Approval, s.Manager, s.Kubernetes, topologyOpen, &d)
+	d.Approval = agent.action
+	if agent.cutoverDone {
+		rebindReceipts(cursor, s.ContractVersion)
+	}
+	// 그룹 생성 보류는 Blue/Green 창과 Agent 승인 중에만이다. writer 전환 창에서 막으면 Deployment 가 없는
+	// 그룹의 첫 게시 창이 Ack 를 영원히 기다린다(§5.11 3단계, §5.12, D-97).
+	d.HoldGroupCreate = (cursor.Active() && cursor.Transition == TransitionBlueGreen) || agent.rollout != nil
 
 	// gate 전에 판단 목표를 남긴다. Ready 는 gate 가 지운 Publish 가 아니라 이 목표와 실제 게시를 비교한다(D-76).
 	intents := make(map[PgBouncerGroup]Publication, len(d.Publish))
@@ -43,10 +52,29 @@ func Decide(s Snapshot) Decision {
 	}
 
 	// 5단계: gate 와 효과 마스킹.
-	d.Gate = gate(s, ev)
+	var reclaimNext time.Duration
+	cutoverReady := agent.rollout != nil && len(agent.rollout.CutoverDesired) > 0
+	d.Gate = gate(s, ev, cutoverReady)
+	if createWhy != "" {
+		d.Gate.Reasons = append(d.Gate.Reasons, "first deployment not created: "+createWhy)
+	}
+	d.Gate.Reasons = append(d.Gate.Reasons, agent.reasons...)
 	switch d.Gate.State {
 	case GateOpen:
 		d.Workload = true
+		// 6단계: Pod 회수.
+		refs, soonest := reclaim(t, topologyOpen)
+		d.Reclaim = refs
+		reclaimNext = soonest
+	case GateAgentCutoverOnly:
+		clear(d.Publish)
+		d.Reclaim = nil
+		// cutover 에 속하고 현행 key 가 고정 내용과 같은 그룹의 image patch 만 남긴다(§5.11 5단계).
+		for g := range d.AgentImage {
+			if _, ok := agent.rollout.CutoverDesired[g]; !ok || !s.Kubernetes.Groups[g].CutoverMatchesCurrent {
+				delete(d.AgentImage, g)
+			}
+		}
 	default:
 		clear(d.Publish)
 		clear(d.AgentImage)
@@ -69,11 +97,16 @@ func Decide(s Snapshot) Decision {
 	if cursor.Active() {
 		d.NextTick = s.Timing.ReconcileFastInterval
 	}
+	if reclaimNext > 0 && reclaimNext < d.NextTick {
+		d.NextTick = reclaimNext
+	}
 
 	// 9단계: status.
+	collect := s.Collect
+	collect.AgentApproval, collect.AgentRollout = agent.approval, agent.rollout
 	d.Status = StatusOut{
 		Transition: cursor,
-		Collect:    s.Collect,
+		Collect:    collect,
 		Report:     report(s, ev, groups, d.Gate.State, verdicts, allBad),
 		Conditions: conditions(s, t, groups, intents, cursor, fallback),
 	}
@@ -97,7 +130,7 @@ func topology(s Snapshot, t Tick, groups []PgBouncerGroup, d *Decision) (*Cursor
 	prev := copyCursor(s.Transition)
 	ev := t.Evidence
 	// spec 거부·삭제 중·Contract 불일치에서는 새 시나리오를 열지도, 활성 cursor 를 전진시키지도 않는다.
-	if len(s.CR.SpecRejected) > 0 || s.CR.Deleting || ev.ContractMismatch {
+	if len(s.CR.SpecRejected) > 0 || s.CR.Deleting || ev.ContractMismatch || cutoverActive(s.Collect.AgentRollout) {
 		return prev, false
 	}
 	if prev.Active() {
@@ -136,7 +169,7 @@ func publishedFallback(t Tick, d *Decision) bool {
 }
 
 // gate 는 이번 tick 의 외부 효과 범위다(5단계). 위에서 먼저 맞는 것이 이긴다.
-func gate(s Snapshot, ev Evidence) Gate {
+func gate(s Snapshot, ev Evidence, cutoverReady bool) Gate {
 	switch {
 	case s.CR.Deleting:
 		return Gate{State: GateClosed, Reasons: []string{"CR is being deleted"}}
@@ -149,6 +182,10 @@ func gate(s Snapshot, ev Evidence) Gate {
 		if p := ev.Published[g]; p != nil && p.Broken {
 			return Gate{State: GateClosed, Reasons: []string{"current desired key of " + g.String() + " cannot be decoded"}}
 		}
+	}
+	// cutover 가 진행 중이면 불일치가 이미 사라진 마지막 정리 단계도 cutover 범위로만 연다 — 일반 workload 변경을 섞지 않는다(§5.11c 6.2).
+	if cutoverReady {
+		return Gate{State: GateAgentCutoverOnly}
 	}
 	if ev.ContractMismatch {
 		return Gate{State: GateClosed, Reasons: []string{"agent contract mismatch: no approved cutover"}}
@@ -309,3 +346,7 @@ func readyCondition(t Tick, groups []PgBouncerGroup, intents map[PgBouncerGroup]
 	}
 	return Condition{Type: CondReady, Status: true, Reason: ReasonPublished}
 }
+
+// cutoverActive 는 저장된 승인이 clean cutover 중인지다. 그동안 topology 는 단계를 전진하지 않는다 —
+// 불일치가 사라진 마지막 정리 tick 과 Receipt 재결속 tick 에도 새 topology 효과를 만들지 않는다(§5.11c 5.3·6.5).
+func cutoverActive(r *AgentRollout) bool { return r != nil && len(r.CutoverDesired) > 0 }

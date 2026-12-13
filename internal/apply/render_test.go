@@ -8,6 +8,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -170,14 +171,31 @@ func TestConvergeWorkloads(t *testing.T) {
 		t.Fatalf("port not converged or image not kept: %+v", dep.Spec.Template.Spec.Containers[0].Ports)
 	}
 
-	// 새 그룹에 허가된 image 가 없으면 만들지 않고 오류다.
+	// 새 그룹에 허가된 image 가 없거나 생성이 보류 중이면 그 그룹만 건너뛰고, 뒤에 오는 writer 는 계속 수렴한다.
 	cr3 := cr.DeepCopy()
 	cr3.Spec.PgBouncer.AdditionalReaders = map[string]v1alpha1.AdditionalReaderSpec{"analytics": {}}
+	cr3.Spec.PgBouncer.Config.PgBouncer["listen_port"] = "6434"
 	in3, rj := Merge(cr3)
 	if len(rj) != 0 {
 		t.Fatal(rj)
 	}
-	if err := e.Effects(ctx, in3, control.Decision{Workload: true}, nil, nil); err == nil || !strings.Contains(err.Error(), "no agent image") {
-		t.Fatalf("new group without image: %v", err)
+	analytics := client.ObjectKey{Namespace: cr.Namespace, Name: cr.Name + "-reader-analytics"}
+	for _, d := range []control.Decision{
+		{Workload: true},
+		{Workload: true, HoldGroupCreate: true, AgentImage: map[control.PgBouncerGroup]string{{Role: control.RoleReader, Name: "analytics"}: "agent:v1"}},
+	} {
+		if err := e.Effects(ctx, in3, d, nil, nil); err != nil {
+			t.Fatalf("a skipped new group must not fail the tick: %v", err)
+		}
+		if err := k8s.Get(ctx, analytics, &appsv1.Deployment{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("new group created without approval or while held: %v", err)
+		}
+		if err := k8s.Get(ctx, analytics, &corev1.Service{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("new group service created: %v", err)
+		}
+	}
+	_ = k8s.Get(ctx, client.ObjectKeyFromObject(&dep), &dep)
+	if dep.Spec.Template.Spec.Containers[0].Ports[0].ContainerPort != 6434 {
+		t.Fatal("the writer after a skipped group must still converge")
 	}
 }

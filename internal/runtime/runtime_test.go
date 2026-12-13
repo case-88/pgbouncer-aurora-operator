@@ -449,3 +449,42 @@ func TestReadWorkloadFacts(t *testing.T) {
 		}
 	}
 }
+
+func TestCutoverMatchesCurrent(t *testing.T) {
+	g := control.PgBouncerGroup{Role: control.RoleWriter}
+	pub := contract.Desired{ContractVersion: contract.Version, Group: g.String(), Role: contract.RoleWriter, DesiredGeneration: 1,
+		ApplyMode: contract.ApplyReload, BackendHosts: []string{"10.0.0.1"}, BackendPort: 5432}
+	fixed, err := contract.Encode(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cr := &v1alpha1.PgBouncerAurora{}
+	cr.Status.Collect = &v1alpha1.CollectStatus{AgentRollout: &v1alpha1.AgentRollout{
+		TargetContract: contract.Version, CutoverDesired: map[string]string{g.String(): string(fixed)}}}
+	other := pub
+	other.BackendHosts = []string{"10.0.0.2"}
+	otherRaw, _ := contract.Encode(other)
+	bumped := pub
+	bumped.DesiredGeneration = 2
+	bumpedRaw, _ := contract.Encode(bumped)
+
+	for _, c := range []struct {
+		name string
+		data map[string]string
+		want bool
+	}{
+		{"same", map[string]string{contract.CurrentKey: string(fixed)}, true},
+		{"absent", map[string]string{}, false},
+		{"different hosts", map[string]string{contract.CurrentKey: string(otherRaw)}, false},
+		{"different generation", map[string]string{contract.CurrentKey: string(bumpedRaw)}, false},
+		{"broken", map[string]string{contract.CurrentKey: "{"}, false},
+	} {
+		if got := cutoverMatches(cr, g, &corev1.ConfigMap{Data: c.data}); got != c.want {
+			t.Fatalf("%s: got %v", c.name, got)
+		}
+	}
+	cr.Status.Collect.AgentRollout.TargetContract = contract.Version + 1
+	if cutoverMatches(cr, g, &corev1.ConfigMap{Data: map[string]string{contract.CurrentKey: string(fixed)}}) {
+		t.Fatal("a different target contract must not match")
+	}
+}

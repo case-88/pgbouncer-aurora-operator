@@ -42,6 +42,7 @@ func readKubernetes(ctx context.Context, c client.Reader, cr *v1alpha1.PgBouncer
 		}
 		gf := facts.Groups[g]
 		gf.ConfigMap, gf.SpecSettingsDigest = configMapFacts(cm, in, g)
+		gf.CutoverMatchesCurrent = cutoverMatches(cr, g, cm)
 		facts.Groups[g] = gf
 	}
 	if !readWorkloads(ctx, c, cr, in, facts) {
@@ -309,4 +310,30 @@ func publishedAt(s string) time.Time {
 		return time.Time{}
 	}
 	return t
+}
+
+// cutoverMatches 는 그룹의 현행 key 가 승인 때 고정한 cutover Desired 와 같은 generation·내용인지다(§5.13 4단계).
+// 현재 Contract 가 승인 목표와 같고 두 값을 모두 해석할 수 있을 때만 비교한다. 최신 spec 으로 다시 렌더한 값과 견주지 않는다.
+func cutoverMatches(cr *v1alpha1.PgBouncerAurora, g control.PgBouncerGroup, cm *corev1.ConfigMap) bool {
+	c := cr.Status.Collect
+	if c == nil || c.AgentRollout == nil || c.AgentRollout.TargetContract != contract.Version {
+		return false
+	}
+	fixed, ok := c.AgentRollout.CutoverDesired[g.String()]
+	if !ok {
+		return false
+	}
+	raw, ok := cm.Data[contract.CurrentKey]
+	if !ok {
+		return false
+	}
+	want, err := contract.Decode([]byte(fixed))
+	if err != nil {
+		return false
+	}
+	cur, err := contract.Decode([]byte(raw))
+	if err != nil {
+		return false
+	}
+	return cur.DesiredGeneration == want.DesiredGeneration && apply.SameContent(cur, want)
 }
