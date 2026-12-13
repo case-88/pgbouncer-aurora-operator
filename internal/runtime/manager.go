@@ -2,6 +2,8 @@ package runtime
 
 import (
 	"context"
+	"fmt"
+	"net/http"
 	"sync"
 	"time"
 
@@ -43,6 +45,12 @@ type Manager struct {
 	names  map[string]bool // --watch-names. nil 이면 범위 안 전체
 	timing control.Timing
 
+	// apiTimeout 은 tick 안의 API 단계 하나의 한도, joinTimeout 은 리더 수명이 끝난 뒤 관측 worker 합류를 기다리는 한도,
+	// stallLimit 은 /healthz 가 반복이 멈췄다고 보는 경과다. New 가 기본값을 넣고 테스트만 줄인다.
+	apiTimeout  time.Duration
+	joinTimeout time.Duration
+	stallLimit  time.Duration
+
 	// sched 와 startedAt 은 리더 수명 하나의 값이다. Start 가 정한다.
 	sched     *Scheduler
 	startedAt time.Time
@@ -54,13 +62,33 @@ type Manager struct {
 	wg        sync.WaitGroup
 }
 
+const (
+	// defaultAPITimeout 은 tick 안의 API 단계(CR Get, 사실 읽기, Precheck, status 커밋, 효과, 자격 읽기) 하나의 한도다.
+	// rest.Config.Timeout 은 informer 의 watch 연결까지 끊으므로 쓰지 않고 단계마다 ctx 로 건다. 효과 단계는 쓰기 여러 번이
+	// 한 한도에 들어가므로 쓰기 한 번(보통 수십 ms)보다 넉넉히 둔다. 넘기면 그 tick 을 끝내고 다음 tick 이 이어 간다(Q5).
+	defaultAPITimeout = 15 * time.Second
+	// defaultJoinTimeout 은 리더 수명이 끝난 뒤 actor 하나가 관측 worker 합류를 기다리는 한도다. worker 는 PostgresTimeout
+	// 안에 ctx 취소를 따르므로 정상이면 닿지 않는다.
+	defaultJoinTimeout = 10 * time.Second
+	// tickAPISteps 는 tick 하나가 apiTimeout 을 거는 단계 수다(CR Get, 사실 읽기, ManagerFacts, Precheck, status 커밋,
+	// 효과, 자격 읽기). 단계를 늘리면 이 값도 늘린다 — 아래 한도가 정상 tick 의 최악보다 작아지면 liveness 가 느린 리더를
+	// 재시작해 Lease 가 흔들린다.
+	tickAPISteps = 7
+	// defaultStallLimit 은 tick 하나 또는 cron 예정 하나가 이만큼 끝나지 않으면 /healthz 가 실패하는 경과다.
+	// 모든 API 단계가 한도까지 걸린 tick(7×15s)에 1분을 더한 값이라 한도 안에 끝나는 tick 은 여기에 닿지 않는다.
+	defaultStallLimit = tickAPISteps*defaultAPITimeout + time.Minute
+)
+
 // New 는 값만 만든다. goroutine 을 띄우지 않는다.
 func New(deps Deps) *Manager {
 	m := &Manager{
-		deps:   deps,
-		exec:   apply.Executor{Client: deps.Client, Clock: deps.Clock, Recorder: deps.Recorder},
-		actors: make(map[observation.CRKey]*actor),
-		timing: timingOf(deps.Options),
+		deps:        deps,
+		exec:        apply.Executor{Client: deps.Client, Clock: deps.Clock, Recorder: deps.Recorder},
+		actors:      make(map[observation.CRKey]*actor),
+		timing:      timingOf(deps.Options),
+		apiTimeout:  defaultAPITimeout,
+		joinTimeout: defaultJoinTimeout,
+		stallLimit:  defaultStallLimit,
 	}
 	if len(deps.Options.WatchNames) > 0 {
 		m.names = make(map[string]bool, len(deps.Options.WatchNames))
@@ -90,8 +118,39 @@ func timingOf(o config.Manager) control.Timing {
 // NeedLeaderElection 은 항상 true 다. 판단과 쓰기는 리더 하나만 한다.
 func (m *Manager) NeedLeaderElection() bool { return true }
 
+// call 은 tick 의 API 단계 하나를 apiTimeout 안에서 부른다.
+func (m *Manager) call(ctx context.Context, fn func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, m.apiTimeout)
+	defer cancel()
+	return fn(ctx)
+}
+
+// Healthy 는 /healthz 의 반복 확인이다(§5.15). tick 하나가 stallLimit 넘게 끝나지 않았거나, cron 예정이 stallLimit 넘게
+// 지났는데 Scheduler 가 전달하지 않았으면 실패한다. 리더가 아닌 복제본에는 이 반복이 없으므로 언제나 통과한다 —
+// follower 는 정상 대기자다. 판단과 같은 Clock 으로 잰다.
+func (m *Manager) Healthy(_ *http.Request) error {
+	now := m.deps.Clock.Now()
+	m.mu.Lock()
+	sched, accepting := m.sched, m.accepting
+	for key, a := range m.actors {
+		if at := a.tickStartedAt(); !at.IsZero() && now.Sub(at) > m.stallLimit {
+			m.mu.Unlock()
+			return fmt.Errorf("tick of %s/%s running since %s", key.Namespace, key.Name, at.UTC().Format(time.RFC3339))
+		}
+	}
+	m.mu.Unlock()
+	if !accepting || sched == nil {
+		return nil
+	}
+	if key, at, ok := sched.earliest(); ok && now.Sub(at) > m.stallLimit {
+		return fmt.Errorf("upgrade window of %s/%s due at %s not delivered", key.Namespace, key.Name, at.UTC().Format(time.RFC3339))
+	}
+	return nil
+}
+
 // Start 는 리더 수명 하나를 돈다. ctx 가 끝나면 새 actor 를 막고 전부 합류시킨 뒤 돌아온다.
-// 합류에 timeout 을 두지 않는다 — 돌아오기 전에는 controller-runtime 이 Lease 를 놓지 않는다.
+// 합류 자체에 timeout 을 두지 않는다 — 돌아오기 전에는 controller-runtime 이 Lease 를 놓지 않는다. 대신 합류를 늦추는
+// 일(tick 의 API 단계, 관측 worker 합류)마다 한도가 있어 합류가 유한하게 끝난다.
 func (m *Manager) Start(ctx context.Context) error {
 	m.mu.Lock()
 	m.ctx = ctx

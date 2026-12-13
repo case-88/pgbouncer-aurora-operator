@@ -11,8 +11,10 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observation/clocktest"
 )
 
@@ -101,5 +103,29 @@ func TestManagerFactsSpecImageFallback(t *testing.T) {
 	f, _ := world("rs-new", true, true, corev1.Container{Name: "manager", Image: "op:v3"})
 	if got := f.get(context.Background()); got.Image != "op:v3" || !got.ReadyLatestLeader {
 		t.Fatalf("got %+v", got)
+	}
+}
+
+// hangingReader 는 ctx 가 끝날 때까지 돌아오지 않는 API server 다.
+type hangingReader struct{ client.Reader }
+
+func (hangingReader) Get(ctx context.Context, _ client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// 응답하지 않는 API server 가 ManagerFacts 를 부르는 tick 을 붙잡지 않는다. 한도 뒤 빈 근거를 돌려준다.
+func TestManagerFactsReadBounded(t *testing.T) {
+	f := &managerFacts{reader: hangingReader{}, clock: clocktest.New(time.Unix(1000, 0)), namespace: "ops", name: "op-1",
+		timeout: 50 * time.Millisecond}
+	got := make(chan control.ManagerFacts, 1)
+	go func() { got <- f.get(context.Background()) }()
+	select {
+	case v := <-got:
+		if v != (control.ManagerFacts{}) {
+			t.Fatalf("got %+v, want empty facts", v)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ManagerFacts read has no time limit")
 	}
 }

@@ -23,7 +23,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
@@ -121,9 +120,6 @@ func run(opt config.Manager) error {
 	if err := mgr.Add(synced); err != nil {
 		return err
 	}
-	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
-		return err
-	}
 	if err := mgr.AddReadyzCheck("readyz", synced.check); err != nil {
 		return err
 	}
@@ -156,6 +152,11 @@ func run(opt config.Manager) error {
 		return fmt.Errorf("set up watches: %w", err)
 	}
 	if err := mgr.Add(rt); err != nil {
+		return err
+	}
+	// /healthz 는 리더 반복(actor tick·Scheduler)이 살아 있는지 본다. 응답한다는 것이 곧 프로세스가 살아 있다는 뜻이다.
+	// 리더가 아니면 반복이 없으므로 통과한다.
+	if err := mgr.AddHealthzCheck("loops", rt.Healthy); err != nil {
 		return err
 	}
 	log.Info("starting", "leaderElection", opt.LeaderElect, "watchNamespace", opt.WatchNamespace)

@@ -18,6 +18,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/yaml"
@@ -34,6 +35,12 @@ import (
 )
 
 var k8s client.Client
+
+// restCfg·testScheme 은 controller-runtime Manager 를 띄우는 테스트가 쓴다.
+var (
+	restCfg    *rest.Config
+	testScheme *k8sruntime.Scheme
+)
 
 // nsSeq 는 envtest 를 -count 로 여러 번 돌려도 namespace 가 겹치지 않게 한다.
 var nsSeq int
@@ -52,6 +59,7 @@ func TestMain(m *testing.M) {
 			os.Exit(1)
 		}
 	}
+	restCfg, testScheme = cfg, scheme
 	k8s, err = client.New(cfg, client.Options{Scheme: scheme})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "client:", err)
@@ -90,7 +98,7 @@ func TestStatusRoundTrip(t *testing.T) {
 		},
 		Conditions: []control.Condition{{Type: "Ready", Status: true, Reason: "Stable", Message: "ok"}},
 	}
-	st, _ := toStatus(out, nil, v1alpha1.PgBouncerAuroraStatus{}, 7, t0)
+	st, _ := toStatus(out, nil, nil, v1alpha1.PgBouncerAuroraStatus{}, 7, t0)
 	if st.ObservedGeneration != 7 || st.Conditions[0].ObservedGeneration != 7 {
 		t.Fatalf("observedGeneration = %d / %d", st.ObservedGeneration, st.Conditions[0].ObservedGeneration)
 	}
@@ -127,13 +135,13 @@ func TestStatusRoundTrip(t *testing.T) {
 
 	// 같은 내용을 다음 tick 에 다시 만들면 status 가 같다(lastTransitionTime 을 잇는다).
 	out.Transition, out.Collect = cur, col
-	again, _ := toStatus(out, nil, back, 7, t0.Add(time.Minute))
+	again, _ := toStatus(out, nil, nil, back, 7, t0.Add(time.Minute))
 	if !statusEqual(back, again) {
 		t.Fatal("re-rendering an unchanged decision changed the status")
 	}
 	// 값이 바뀌면 시각이 새로 찍힌다.
 	out.Conditions[0].Status = false
-	flipped, _ := toStatus(out, nil, back, 7, t0.Add(time.Minute))
+	flipped, _ := toStatus(out, nil, nil, back, 7, t0.Add(time.Minute))
 	if flipped.Conditions[0].LastTransitionTime.Time.Equal(back.Conditions[0].LastTransitionTime.Time) {
 		t.Fatal("lastTransitionTime must move when the status flips")
 	}
@@ -142,7 +150,7 @@ func TestStatusRoundTrip(t *testing.T) {
 func TestConditionMessageTruncated(t *testing.T) {
 	long := strings.Repeat("가", maxConditionMessage) // 3바이트 문자라 바이트 수가 상한을 넘는다
 	st, trimmed := toStatus(control.StatusOut{Conditions: []control.Condition{{Type: "SpecValid", Reason: "Rejected", Message: long}}},
-		nil, v1alpha1.PgBouncerAuroraStatus{}, 1, time.Unix(0, 0))
+		nil, nil, v1alpha1.PgBouncerAuroraStatus{}, 1, time.Unix(0, 0))
 	msg := st.Conditions[0].Message
 	if len(msg) > maxConditionMessage || !strings.HasPrefix(long, msg) || len(trimmed) != 1 {
 		t.Fatalf("len=%d trimmed=%v", len(msg), trimmed)
@@ -157,7 +165,7 @@ func TestCutoverOtherContractKeepsRaw(t *testing.T) {
 	if col.AgentRollout.CutoverDesired != nil {
 		t.Fatal("other-contract cutover must not be decoded")
 	}
-	st, _ := toStatus(control.StatusOut{Collect: col}, nil, prev, 1, time.Unix(0, 0))
+	st, _ := toStatus(control.StatusOut{Collect: col}, nil, nil, prev, 1, time.Unix(0, 0))
 	if got := st.Collect.AgentRollout.CutoverDesired["writer"]; got != `{"contractVersion":2}` {
 		t.Fatalf("raw cutover = %q", got)
 	}
@@ -404,7 +412,8 @@ func TestReadWorkloadFacts(t *testing.T) {
 	}
 	in, _ := apply.Merge(cr)
 	writer := control.PgBouncerGroup{Role: control.RoleWriter}
-	dep := apply.Deployment(in, writer, "agent:v1")
+	// 정규화되지 않은 표기다. readKubernetes 는 원문을 싣고 hash 도 원문으로 다시 렌더해야 annotation 과 같다(정규화는 Snapshot 경계에서만).
+	dep := apply.Deployment(in, writer, "docker.io/library/agent:v1")
 	dep.OwnerReferences = []metav1.OwnerReference{apply.OwnerRef(cr)}
 	if err := k8s.Create(ctx, dep); err != nil {
 		t.Fatal(err)
@@ -452,7 +461,7 @@ func TestReadWorkloadFacts(t *testing.T) {
 	}
 	gf := f.Groups[writer]
 	df := gf.Deployment
-	if df == nil || df.AgentImage != "agent:v1" || df.AgentInitImage != "agent:v1" || df.LatestRevision != "bbb" || df.OldRevisionDesired != 1 {
+	if df == nil || df.AgentImage != "docker.io/library/agent:v1" || df.AgentInitImage != "docker.io/library/agent:v1" || df.LatestRevision != "bbb" || df.OldRevisionDesired != 1 {
 		t.Fatalf("deployment facts = %+v", df)
 	}
 	if df.AgentConfigHash == "" || gf.SpecAgentConfigHash != df.AgentConfigHash {
@@ -698,23 +707,23 @@ func TestSafeTickRecoversPanic(t *testing.T) {
 func TestLastObservedHeldWhileReportUnchanged(t *testing.T) {
 	t0 := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	out := control.StatusOut{Report: control.Report{Writer: "w", Gate: control.GateOpen, LastObserved: t0}}
-	first, _ := toStatus(out, nil, v1alpha1.PgBouncerAuroraStatus{}, 1, t0)
+	first, _ := toStatus(out, nil, nil, v1alpha1.PgBouncerAuroraStatus{}, 1, t0)
 
 	out.Report.LastObserved = t0.Add(time.Second)
-	same, _ := toStatus(out, nil, first, 1, t0.Add(time.Second))
+	same, _ := toStatus(out, nil, nil, first, 1, t0.Add(time.Second))
 	if !statusEqual(first, same) {
 		t.Fatalf("an unchanged report must keep the status identical: %v -> %v", first.Report.LastObserved, same.Report.LastObserved)
 	}
 
 	out.Report.Writer = "w2"
-	changed, _ := toStatus(out, nil, first, 1, t0.Add(time.Second))
+	changed, _ := toStatus(out, nil, nil, first, 1, t0.Add(time.Second))
 	if !changed.Report.LastObserved.Time.Equal(t0.Add(time.Second)) {
 		t.Fatalf("a changed report must carry the new time: %v", changed.Report.LastObserved)
 	}
 
 	out.Report.Writer = "w"
 	out.Report.LastObserved = t0.Add(reportHeartbeat)
-	beat, _ := toStatus(out, nil, first, 1, t0.Add(reportHeartbeat))
+	beat, _ := toStatus(out, nil, nil, first, 1, t0.Add(reportHeartbeat))
 	if !beat.Report.LastObserved.Time.Equal(t0.Add(reportHeartbeat)) {
 		t.Fatalf("the heartbeat must refresh the time: %v", beat.Report.LastObserved)
 	}

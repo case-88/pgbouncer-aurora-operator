@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"maps"
 	"runtime/debug"
+	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -44,6 +47,9 @@ type actor struct {
 
 	firstSeen    map[string]time.Time
 	firstSeenGen int64
+
+	// tickStart 는 진행 중인 tick 이 시작한 시각(UnixNano)이다. tick 밖이면 0 이다. /healthz 가 다른 goroutine 에서 읽는다.
+	tickStart atomic.Int64
 }
 
 func newActor(m *Manager, key observation.CRKey) *actor {
@@ -93,7 +99,7 @@ func (a *actor) notify() {
 
 // run 은 tick 을 직렬로 돈다. ctx 가 끝나거나 CR 이 사라지면 정리하고 돌아온다.
 func (a *actor) run(ctx context.Context) {
-	defer a.cleanup()
+	defer a.cleanup(ctx)
 	clock := a.m.deps.Clock
 	// 첫 tick 은 깨움(spawn 이 넣는다)을 기다린다.
 	select {
@@ -102,7 +108,9 @@ func (a *actor) run(ctx context.Context) {
 	case <-a.wake:
 	}
 	for ctx.Err() == nil {
+		a.tickStart.Store(clock.Now().UnixNano())
 		next, stop := a.safeTick(ctx)
+		a.tickStart.Store(0)
 		if stop {
 			return
 		}
@@ -118,12 +126,21 @@ func (a *actor) run(ctx context.Context) {
 	}
 }
 
+// tickStartedAt 은 진행 중인 tick 의 시작 시각이다. tick 밖이면 zero 다.
+func (a *actor) tickStartedAt() time.Time {
+	n := a.tickStart.Load()
+	if n == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, n)
+}
+
 // cleanup 순서: ① Coordinator.Stop ② RDS Unregister ③ cache.DeleteCR ④ done 닫기.
 // Unregister 가 먼저여야 진행 중 RDS 회차가 지운 slot 을 되살리지 않는다.
 // ⑤ actors 에서 자기 삭제는 spawnLocked 의 goroutine 이 한다.
-func (a *actor) cleanup() {
+func (a *actor) cleanup(ctx context.Context) {
 	if a.co != nil {
-		a.co.Stop()
+		a.stopObservation(ctx)
 	}
 	if a.m.deps.RDS != nil {
 		a.m.deps.RDS.Unregister(a.key)
@@ -135,14 +152,46 @@ func (a *actor) cleanup() {
 	close(a.done)
 }
 
+// stopObservation 은 Coordinator 를 멈추고 worker 합류를 기다린다. 리더 수명(ctx)이 살아 있는 동안은 끝까지 기다리고,
+// 리더 수명이 끝난 뒤에는 joinTimeout 까지만 기다린다. 관측 worker 는 Postgres 읽기와 관측 cache 쓰기만 하므로
+// 남겨 두어도 새 리더의 Kubernetes 쓰기를 덮지 못한다 — 합류를 기다리는 이유(늦은 Kubernetes 쓰기)가 여기에는 없다.
+// 이 한도가 없으면 ctx 를 무시하는 worker 하나가 Start 의 합류를 kubelet 이 강제로 끝낼 때까지 붙잡고, 그동안 Lease 를
+// 쥔 채 아무 CR 도 판단하지 않는다. 시간은 판단 시각이 아니라 안전 한도라 벽시계로 잰다.
+func (a *actor) stopObservation(ctx context.Context) {
+	stopped := make(chan struct{})
+	co := a.co
+	go func() {
+		co.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		return
+	case <-ctx.Done():
+	}
+	t := time.NewTimer(a.m.joinTimeout)
+	defer t.Stop()
+	select {
+	case <-stopped:
+	case <-t.C:
+		a.m.deps.Log.Error(errObservationJoin, "leaving observation workers behind at shutdown",
+			"namespace", a.key.Namespace, "name", a.key.Name, "waited", a.m.joinTimeout)
+	}
+}
+
+var errObservationJoin = errors.New("observation workers did not stop in time")
+
 // tick 은 §5.13 5번의 순서로 한 번 돈다. 다음 간격과 actor 종료 여부를 돌려준다.
+// API 를 부르는 단계마다 apiTimeout 을 건다. API server 가 응답하지 않아도 tick 이 끝나고, 종료 합류도 그 안에 끝난다.
 func (a *actor) tick(ctx context.Context) (time.Duration, bool) {
 	m := a.m
 	log := m.deps.Log.WithValues("namespace", a.key.Namespace, "name", a.key.Name)
 
 	// 1 CR Get·UID·삭제 확인. 읽지 못한 것과 없는 것은 다르다.
 	var cr v1alpha1.PgBouncerAurora
-	if err := m.deps.Client.Get(ctx, client.ObjectKey{Namespace: a.key.Namespace, Name: a.key.Name}, &cr); err != nil {
+	if err := m.call(ctx, func(ctx context.Context) error {
+		return m.deps.Client.Get(ctx, client.ObjectKey{Namespace: a.key.Namespace, Name: a.key.Name}, &cr)
+	}); err != nil {
 		if apierrors.IsNotFound(err) {
 			return 0, true
 		}
@@ -179,6 +228,11 @@ func (a *actor) tick(ctx context.Context) (time.Duration, bool) {
 	// 4 Snapshot 조립
 	view := m.deps.Cache.Load(a.key)
 	a.updateFirstSeen(view.Discovery)
+	var kube *control.KubernetesFacts
+	_ = m.call(ctx, func(ctx context.Context) error {
+		kube = readKubernetes(ctx, m.deps.Client, &cr, in)
+		return nil
+	})
 	snap := control.Snapshot{
 		Now: m.deps.Clock.Now(),
 		CR: control.CRFacts{
@@ -195,20 +249,27 @@ func (a *actor) tick(ctx context.Context) (time.Duration, bool) {
 		Transition:      cur,
 		Collect:         col,
 		FirstSeen:       maps.Clone(a.firstSeen),
-		Kubernetes:      readKubernetes(ctx, m.deps.Client, &cr, in),
+		Kubernetes:      kube,
 		Approval:        a.latched(),
 	}
 	observed(&snap, view, epoch)
 	if m.deps.ManagerFacts != nil {
-		snap.Manager = m.deps.ManagerFacts(ctx)
+		_ = m.call(ctx, func(ctx context.Context) error {
+			snap.Manager = m.deps.ManagerFacts(ctx)
+			return nil
+		})
 	}
+	normalizeImages(&snap)
 
 	// 5 판단은 정확히 한 번
 	d := control.Decide(snap)
 
 	// 6 Precheck. 실패하면 status 도 쓰지 않는다.
-	cms, err := m.exec.Precheck(ctx, &cr)
-	if err != nil {
+	var cms map[control.PgBouncerGroup]*corev1.ConfigMap
+	if err := m.call(ctx, func(ctx context.Context) (err error) {
+		cms, err = m.exec.Precheck(ctx, &cr)
+		return err
+	}); err != nil {
 		if ctx.Err() == nil {
 			log.Error(err, "precheck group config maps")
 		}
@@ -221,11 +282,11 @@ func (a *actor) tick(ctx context.Context) (time.Duration, bool) {
 		log.Error(err, "render cutover desired")
 		return m.nextOr(d.NextTick), false
 	}
-	status, trimmed := toStatus(d.Status, cutover, cr.Status, cr.Generation, snap.Now)
+	status, trimmed := toStatus(d.Status, d.Gate.Reasons, cutover, cr.Status, cr.Generation, snap.Now)
 	for _, t := range trimmed {
 		log.Info("condition message truncated", "type", t)
 	}
-	if err := m.exec.CommitStatus(ctx, &cr, status); err != nil {
+	if err := m.call(ctx, func(ctx context.Context) error { return m.exec.CommitStatus(ctx, &cr, status) }); err != nil {
 		switch {
 		case ctx.Err() != nil:
 		case errors.Is(err, apply.ErrStale):
@@ -238,6 +299,7 @@ func (a *actor) tick(ctx context.Context) (time.Duration, bool) {
 	if !statusEqual(cr.Status, status) {
 		log.V(1).Info("status changed", "generation", cr.Generation)
 		a.recordConditionChanges(&cr, cr.Status.Conditions, status.Conditions)
+		a.recordGateReasons(&cr, cr.Status.Report, status.Report)
 	}
 
 	// 8 승인 latch 소비. 커밋이 성공했고 control 이 소비를 정한 edge 만 비운다.
@@ -246,13 +308,17 @@ func (a *actor) tick(ctx context.Context) (time.Duration, bool) {
 	}
 
 	// 9~14 효과. 실패해도 관측과 예약은 계속한다.
-	if err := m.exec.Effects(ctx, in, d, cms, cutover); err != nil && ctx.Err() == nil {
+	if err := m.call(ctx, func(ctx context.Context) error { return m.exec.Effects(ctx, in, d, cms, cutover) }); err != nil && ctx.Err() == nil {
 		log.Error(err, "apply effects")
 	}
 
 	// 15 자격을 채우고 관측 계획을 넘긴다. 자격을 읽지 못하면 넘기지 않는다.
 	plan := d.Observation
-	if creds, err := a.credentials(ctx, &cr); err != nil {
+	var creds observation.Credentials
+	if err := m.call(ctx, func(ctx context.Context) (err error) {
+		creds, err = a.credentials(ctx, &cr)
+		return err
+	}); err != nil {
 		if ctx.Err() == nil {
 			log.Error(err, "read manager secret; keeping current observation plan")
 		}
@@ -275,7 +341,7 @@ func (a *actor) resetLifetime(ctx context.Context, uid types.UID) {
 	if a.co != nil {
 		// Stop → Unregister → DeleteCR(§5.13). 등록을 남기면 옛 수명의 회차가 새 수명의 slot 을 되살리고,
 		// 마지막 성공 기록 때문에 새 수명의 첫 Refresh 가 "이미 만족" 으로 무시된다.
-		a.co.Stop()
+		a.stopObservation(ctx)
 		if a.m.deps.RDS != nil {
 			a.m.deps.RDS.Unregister(a.key)
 		}
@@ -394,6 +460,35 @@ func (a *actor) recordConditionChanges(cr *v1alpha1.PgBouncerAurora, prev, next 
 	}
 }
 
+// recordGateReasons 는 report.gateReasons 가 바뀐 커밋마다 event 하나를 남긴다. 이유가 생기거나 바뀌면 Warning,
+// 모두 사라지면 Normal 이다. Gate.Reasons 는 control 이 정한 순서라 같은 상태의 tick 은 같은 목록을 낸다.
+func (a *actor) recordGateReasons(cr *v1alpha1.PgBouncerAurora, prev, next *v1alpha1.ReportStatus) {
+	rec := a.m.deps.Recorder
+	if rec == nil {
+		return
+	}
+	var was, now []string
+	gate := ""
+	if prev != nil {
+		was = prev.GateReasons
+	}
+	if next != nil {
+		now, gate = next.GateReasons, next.Gate
+	}
+	if slices.Equal(was, now) {
+		return
+	}
+	if len(now) == 0 {
+		rec.Eventf(cr, corev1.EventTypeNormal, "GateReasonsCleared", "gate=%s: no remaining gate reasons", gate)
+		return
+	}
+	msg := strings.Join(now, "; ")
+	if len(msg) > 1024 {
+		msg = truncateUTF8(msg, 1024)
+	}
+	rec.Eventf(cr, corev1.EventTypeWarning, "GateReasons", "gate=%s: %s", gate, msg)
+}
+
 // rdsFor 는 cache 의 RDS 사본을 이번 등록 번호로 거른다(§5.13 4단계). 최근 회차가 다른 번호면 넣지 않고,
 // 마지막 성공만 다른 번호면 그것만 비운다. cache 에서 지우지는 않는다.
 func rdsFor(v *observation.RDS, epoch uint64) *observation.RDS {
@@ -456,7 +551,9 @@ func (a *actor) safeTick(ctx context.Context) (next time.Duration, stop bool) {
 			log.Error(fmt.Errorf("panic: %v", r), "tick panicked; retrying later", "stack", string(debug.Stack()), "retryAfter", panicBackoff)
 			if rec := a.m.deps.Recorder; rec != nil {
 				var cr v1alpha1.PgBouncerAurora
-				if err := a.m.deps.Client.Get(ctx, client.ObjectKey{Namespace: a.key.Namespace, Name: a.key.Name}, &cr); err == nil {
+				if err := a.m.call(ctx, func(ctx context.Context) error {
+					return a.m.deps.Client.Get(ctx, client.ObjectKey{Namespace: a.key.Namespace, Name: a.key.Name}, &cr)
+				}); err == nil {
 					rec.Eventf(&cr, corev1.EventTypeWarning, "TickPanic", "tick panicked: %v", r)
 				}
 			}

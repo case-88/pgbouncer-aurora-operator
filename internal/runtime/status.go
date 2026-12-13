@@ -186,7 +186,8 @@ func startFromStatus(s *v1alpha1.StartGeneration) *control.StartGeneration {
 
 // toStatus 는 control 의 출력을 status 로 옮긴다. 그룹 map 의 key 를 g.String() 으로 바꾸는 자리는 여기 하나다.
 // cutover 는 runtime 이 고정한 wire 바이트다(fixCutover). generation 은 이번 tick 이 처리한 cr.Generation 이다.
-func toStatus(out control.StatusOut, cutover map[control.PgBouncerGroup][]byte, prev v1alpha1.PgBouncerAuroraStatus, generation int64, now time.Time) (v1alpha1.PgBouncerAuroraStatus, []string) {
+// gateReasons 는 Decision.Gate.Reasons 다. report 의 일부라 lastObserved 고정 판정(keepLastObserved)도 이것까지 견준다.
+func toStatus(out control.StatusOut, gateReasons []string, cutover map[control.PgBouncerGroup][]byte, prev v1alpha1.PgBouncerAuroraStatus, generation int64, now time.Time) (v1alpha1.PgBouncerAuroraStatus, []string) {
 	st := v1alpha1.PgBouncerAuroraStatus{ObservedGeneration: generation}
 	if c := out.Transition; c != nil {
 		t := &v1alpha1.TransitionStatus{
@@ -230,6 +231,9 @@ func toStatus(out control.StatusOut, cutover map[control.PgBouncerGroup][]byte, 
 	}
 	st.Collect = collectToStatus(out.Collect, cutover, prev)
 	st.Report = reportToStatus(out.Report)
+	if len(gateReasons) > 0 {
+		st.Report.GateReasons = cloneStrings(gateReasons)
+	}
 	keepLastObserved(st.Report, prev.Report, now)
 	var trimmed []string
 	st.Conditions, trimmed = conditionsToStatus(out.Conditions, prev.Conditions, generation, now)

@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -19,16 +20,24 @@ import (
 // factsTTL 은 ManagerFacts 캐시 수명이다. tick 마다 API 를 네 번 읽지 않는다.
 const factsTTL = 10 * time.Second
 
+// factsReadTimeout 은 근거 읽기(API 직접 Get 3 + List 1) 한 번의 한도다. 넘기면 빈 값이 되고 control 은 Manager image 를
+// 목표로 쓰지 않는다. 한도가 없으면 응답하지 않는 API server 하나가 이것을 부르는 모든 CR 의 tick 을 붙잡는다.
+const factsReadTimeout = 3 * time.Second
+
 // managerContainer 는 deploy/manager.yaml 과 함께 지키는 container 이름이다. "첫 container" 로 대신하지 않는다.
 const managerContainer = "manager"
 
 // managerFacts 는 자기 Pod 가 목표 Agent image 의 근거가 되는지를 API server 에서 직접 읽는다(§5.15).
-// 여러 actor 가 동시에 부르므로 mu 가 캐시를 지킨다.
+// 여러 actor 가 동시에 부르므로 mu 가 캐시를 지킨다. mu 는 캐시 값을 읽고 바꿀 때만 잡고, API 읽기 동안에는 잡지 않는다.
+// 만료 뒤 동시에 들어온 호출은 flight 로 읽기 하나를 함께 기다린다.
 type managerFacts struct {
 	reader    client.Reader
 	clock     observation.Clock
 	namespace string
 	name      string
+	timeout   time.Duration // 0 이면 factsReadTimeout
+
+	flight singleflight.Group
 
 	mu     sync.Mutex
 	at     time.Time
@@ -36,15 +45,37 @@ type managerFacts struct {
 }
 
 func (f *managerFacts) get(ctx context.Context) control.ManagerFacts {
+	if v, ok := f.fresh(); ok {
+		return v
+	}
+	v, _, _ := f.flight.Do("facts", func() (any, error) {
+		// 앞선 flight 가 방금 채웠으면 다시 읽지 않는다.
+		if v, ok := f.fresh(); ok {
+			return v, nil
+		}
+		timeout := f.timeout
+		if timeout == 0 {
+			timeout = factsReadTimeout
+		}
+		rctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		v := f.read(rctx)
+		f.mu.Lock()
+		f.cached, f.at = v, f.clock.Now()
+		f.mu.Unlock()
+		return v, nil
+	})
+	return v.(control.ManagerFacts)
+}
+
+// fresh 는 캐시 수명 안의 값이다.
+func (f *managerFacts) fresh() (control.ManagerFacts, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	now := f.clock.Now()
-	if !f.at.IsZero() && now.Sub(f.at) < factsTTL {
-		return f.cached
+	if !f.at.IsZero() && f.clock.Now().Sub(f.at) < factsTTL {
+		return f.cached, true
 	}
-	f.cached = f.read(ctx)
-	f.at = now
-	return f.cached
+	return control.ManagerFacts{}, false
 }
 
 // read 는 근거를 하나라도 읽지 못하면 빈 값을 돌려준다. control 은 그때 Manager image 를 목표로 쓰지 않는다.
