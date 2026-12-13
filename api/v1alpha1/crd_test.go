@@ -4,6 +4,7 @@ package v1alpha1
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -200,6 +201,55 @@ func TestCRDIsAcceptedByAPIServerValidation(t *testing.T) {
 				"maxUnavailable": 1,
 			}
 		}, "mutually exclusive"},
+		{"imagePullPolicy Sometimes", func(spec map[string]interface{}) {
+			child(t, spec, "agent")["imagePullPolicy"] = "Sometimes"
+		}, "spec.agent.imagePullPolicy"},
+		{"secrets.manager uppercase", func(spec map[string]interface{}) {
+			child(t, spec, "secrets")["manager"] = "Orders_Manager"
+		}, "spec.secrets.manager"},
+		{"secrets.user trailing dot", func(spec map[string]interface{}) {
+			child(t, spec, "secrets")["user"] = "orders-users."
+		}, "spec.secrets.user"},
+		{"clusterName uppercase", func(spec map[string]interface{}) {
+			child(t, spec, "discovery")["clusterName"] = "Orders-Aurora"
+		}, "spec.discovery.clusterName"},
+		{"clusterName double hyphen", func(spec map[string]interface{}) {
+			child(t, spec, "discovery")["clusterName"] = "orders--aurora"
+		}, "spec.discovery.clusterName"},
+		{"clusterName trailing hyphen", func(spec map[string]interface{}) {
+			child(t, spec, "discovery")["clusterName"] = "orders-"
+		}, "spec.discovery.clusterName"},
+		{"clusterName digit first", func(spec map[string]interface{}) {
+			child(t, spec, "discovery")["clusterName"] = "1orders"
+		}, "spec.discovery.clusterName"},
+		{"clusterName 64 chars", func(spec map[string]interface{}) {
+			child(t, spec, "discovery")["clusterName"] = "a" + strings.Repeat("b", 63)
+		}, "spec.discovery.clusterName"},
+	}
+	// Duration 일곱은 단위 없는 값·잘못된 표기·0·음수를 저장 전에 거부한다.
+	// switchResumeTimeout 음수는 selfResumeAfter 관계 규칙을 통과하므로 필드 규칙이 따로 막아야 한다.
+	durations := []struct {
+		path []string
+		key  string
+	}{
+		{[]string{"agent"}, "selfResumeAfter"},
+		{[]string{"agent"}, "podReclaimTimeout"},
+		{[]string{"topologyPolicy"}, "unhealthyAfter"},
+		{[]string{"topologyPolicy"}, "healthyAfter"},
+		{[]string{"topologyPolicy"}, "missingAfter"},
+		{[]string{"topologyPolicy", "bluegreen"}, "switchTimeout"},
+		{[]string{"topologyPolicy", "bluegreen"}, "switchResumeTimeout"},
+	}
+	for _, d := range durations {
+		for _, bad := range []string{"5", "5 minutes", "-1m", "0s"} {
+			cases = append(cases, struct {
+				name   string
+				mutate func(spec map[string]interface{})
+				want   string
+			}{d.key + " " + bad, func(spec map[string]interface{}) {
+				ensure(spec, d.path...)[d.key] = bad
+			}, "spec." + strings.Join(append(append([]string{}, d.path...), d.key), ".") + ": Invalid value"})
+		}
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -213,6 +263,86 @@ func TestCRDIsAcceptedByAPIServerValidation(t *testing.T) {
 				}
 			}
 			t.Errorf("%q 를 기대했지만 오류가 없다: %v", tc.want, errs)
+		})
+	}
+}
+
+// Go client 가 Duration 을 비워 둔 CR 을 만들어도 양수 CEL 에 걸리지 않고 CRD 기본값을 받는다.
+// metav1.Duration 은 struct 라 omitempty 만으로는 "0s" 로 나간다.
+func TestTypedCRWithUnsetDurationsIsDefaulted(t *testing.T) {
+	internal, structural := schemaOf(t, readCRD(t))
+
+	cr := PgBouncerAurora{}
+	cr.APIVersion, cr.Kind = GroupVersion.String(), "PgBouncerAurora"
+	cr.Name, cr.Namespace = "orders", "db"
+	cr.Spec.Secrets.Manager = "orders-manager"
+	cr.Spec.Discovery.ClusterName = "orders-aurora"
+	cr.Spec.Discovery.EndpointDomain = "abc.ap-northeast-2.rds.amazonaws.com"
+	cr.Spec.PgBouncer.Image = "ghcr.io/imweb/pgbouncer:1.25.2"
+
+	b, err := json.Marshal(&cr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var obj map[string]interface{}
+	if err := json.Unmarshal(b, &obj); err != nil {
+		t.Fatal(err)
+	}
+	structuraldefaulting.Default(obj, structural)
+	if errs := validateCR(t, internal, structural, obj); len(errs) > 0 {
+		t.Fatalf("Duration 을 비운 Go CR 이 거부됐다:\n%s\n%s", strings.Join(errs, "\n"), b)
+	}
+	if got, _ := lookup(obj, "spec", "agent", "podReclaimTimeout"); got != "5m" {
+		t.Errorf("podReclaimTimeout = %#v, want 5m (CRD 기본값)", got)
+	}
+}
+
+// 진행 중 transition 은 종류에 맞는 payload 하나만 갖는다. 끝난 기록은 보지 않는다.
+func TestCRDTransitionPayloadMatchesKind(t *testing.T) {
+	internal, structural := schemaOf(t, readCRD(t))
+	const ts = "2026-12-14T00:00:00Z"
+	writer := map[string]interface{}{"newWriter": "orders-1"}
+	blueGreen := map[string]interface{}{"deploymentIdentifier": "bgd-1", "oneShot": false}
+	transition := func(kind string, ended bool, payload map[string]interface{}) map[string]interface{} {
+		t := map[string]interface{}{"since": ts, "openedAt": ts, "payload": payload}
+		if kind != "" {
+			t["transition"] = kind
+		}
+		if ended {
+			t["endedAt"] = ts
+		}
+		return t
+	}
+	cases := []struct {
+		name string
+		tr   map[string]interface{}
+		ok   bool
+	}{
+		{"active WriterChange + writer", transition("WriterChange", false, map[string]interface{}{"writer": writer}), true},
+		{"active BlueGreen + blueGreen", transition("BlueGreen", false, map[string]interface{}{"blueGreen": blueGreen}), true},
+		{"ended without payload", transition("WriterChange", true, map[string]interface{}{}), true},
+		{"active WriterChange without payload", transition("WriterChange", false, map[string]interface{}{}), false},
+		{"active WriterChange + blueGreen", transition("WriterChange", false, map[string]interface{}{"blueGreen": blueGreen}), false},
+		{"active BlueGreen + writer", transition("BlueGreen", false, map[string]interface{}{"writer": writer}), false},
+		{"active BlueGreen + both", transition("BlueGreen", false, map[string]interface{}{"writer": writer, "blueGreen": blueGreen}), false},
+		{"active without kind", transition("", false, map[string]interface{}{"writer": writer}), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := loadCR(t, minimalCR)
+			obj["status"] = map[string]interface{}{"transition": tc.tr}
+			structuraldefaulting.Default(obj, structural)
+			var hit bool
+			errs := validateCR(t, internal, structural, obj)
+			for _, e := range errs {
+				hit = hit || strings.Contains(e, "an active transition needs exactly the payload of its kind")
+			}
+			if tc.ok && len(errs) > 0 {
+				t.Errorf("통과해야 하는데 거부됐다: %v", errs)
+			}
+			if !tc.ok && !hit {
+				t.Errorf("종류↔payload 규칙으로 거부되지 않았다: %v", errs)
+			}
 		})
 	}
 }

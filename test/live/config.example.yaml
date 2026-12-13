@@ -174,7 +174,7 @@ minikube:
   # 쓴다(D-50). setup 이 CR 의 spec.agent.image 를 비워 두면 Manager 이미지를 쓴다.
   # 실측으로 확인했다 — status.collect.agentRollout.image 가 이 값으로 찍힌다.
   operatorImage: "pgbouncer-aurora-operator:e2e"
-  pgbouncerImage: ""     # 예: edoburu/pgbouncer:1.23.1
+  pgbouncerImage: ""     # 예: edoburu/pgbouncer:v1.25.2-p0 (D-48: 1.25.2 기준)
 
 # ---------------------------------------------------------------------------
 # 무엇을 돌릴지

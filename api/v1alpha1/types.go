@@ -112,15 +112,22 @@ type PgBouncerAuroraSpec struct {
 type SecretsSpec struct {
 	// Manager 는 Manager 가 SQL 관측에 쓰고 Agent 가 admin·stats 계정을 만드는 데 쓰는 Secret 이름이다.
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	Manager string `json:"manager"`
 	// User 는 Agent 가 userlist.txt 를 만드는 데 쓰는 Secret 이름이다. 없으면 manager 계정만 렌더한다.
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	User string `json:"user,omitempty"`
 }
 
 // DiscoverySpec 은 Aurora 를 찾는 값이다.
 type DiscoverySpec struct {
 	// ClusterName 은 현재 Aurora 클러스터 이름이자 cluster endpoint 의 prefix 다.
+	// RDS 식별자 형식이다. RDS 는 식별자를 소문자로 저장해 돌려주므로 대문자를 받으면 응답과 맞춰 볼 수 없다.
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z]([a-z0-9]|-[a-z0-9])*$`
 	ClusterName string `json:"clusterName"`
 	// EndpointDomain 은 cluster prefix 를 뺀 endpoint domain suffix 다.
 	// +kubebuilder:validation:MinLength=1
@@ -146,6 +153,7 @@ type AgentSpec struct {
 	// Image 는 승인된 Agent 교체의 목표 image pin 이다. 없으면 승인 시점의 Manager image 를 쓴다.
 	Image string `json:"image,omitempty"`
 	// ImagePullPolicy 는 init container 와 sidecar 에 함께 적용한다.
+	// +kubebuilder:validation:Enum=Always;IfNotPresent;Never
 	ImagePullPolicy corev1.PullPolicy `json:"imagePullPolicy,omitempty"`
 	// Resources 는 init container 와 sidecar 에 함께 적용한다.
 	Resources corev1.ResourceRequirements `json:"resources,omitempty"`
@@ -158,11 +166,13 @@ type AgentSpec struct {
 	// UpgradeWindow 는 교체 허가 사건을 만드는 cron 식이다. 없으면 leader 기동에서 한 번 허가한다.
 	UpgradeWindow string `json:"upgradeWindow,omitempty"`
 	// SelfResumeAfter 는 Manager 부재 중 Agent 가 스스로 RESUME 하기까지의 시간이다.
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be a positive duration such as 30s or 5m"
 	// +kubebuilder:default="1m"
-	SelfResumeAfter metav1.Duration `json:"selfResumeAfter,omitempty"`
+	SelfResumeAfter metav1.Duration `json:"selfResumeAfter,omitempty,omitzero"`
 	// PodReclaimTimeout 은 현재 게시를 Ack 하지 않는 serving Pod 를 회수하기 전에 기다리는 시간이다.
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be a positive duration such as 30s or 5m"
 	// +kubebuilder:default="5m"
-	PodReclaimTimeout metav1.Duration `json:"podReclaimTimeout,omitempty"`
+	PodReclaimTimeout metav1.Duration `json:"podReclaimTimeout,omitempty,omitzero"`
 }
 
 // PgBouncerSpec 은 data plane workload 의 공통값과 그룹 override 를 담는다.
@@ -372,18 +382,21 @@ type TopologyPolicySpec struct {
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:default=3
 	UnhealthyThreshold int32 `json:"unhealthyThreshold,omitempty"`
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be a positive duration such as 30s or 5m"
 	// +kubebuilder:default="5s"
-	UnhealthyAfter metav1.Duration `json:"unhealthyAfter,omitempty"`
+	UnhealthyAfter metav1.Duration `json:"unhealthyAfter,omitempty,omitzero"`
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:default=2
 	HealthyThreshold int32 `json:"healthyThreshold,omitempty"`
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be a positive duration such as 30s or 5m"
 	// +kubebuilder:default="5s"
-	HealthyAfter metav1.Duration `json:"healthyAfter,omitempty"`
+	HealthyAfter metav1.Duration `json:"healthyAfter,omitempty,omitzero"`
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:default=3
 	MissingThreshold int32 `json:"missingThreshold,omitempty"`
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be a positive duration such as 30s or 5m"
 	// +kubebuilder:default="30s"
-	MissingAfter metav1.Duration `json:"missingAfter,omitempty"`
+	MissingAfter metav1.Duration `json:"missingAfter,omitempty,omitzero"`
 	// WriterIsAlsoReader 는 실제 reader 가 있을 때 writer 를 기본 reader 목록에도 넣을지다.
 	WriterIsAlsoReader bool `json:"writerIsAlsoReader,omitempty"`
 	// DropOldWriterConnections 는 RELOAD 뒤 이전 writer server 를 붙든 client 를 KILL_CLIENT 할지다.
@@ -396,10 +409,12 @@ type TopologyPolicySpec struct {
 type BlueGreenSpec struct {
 	// +kubebuilder:default=true
 	Enabled *bool `json:"enabled,omitempty"`
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be a positive duration such as 30s or 5m"
 	// +kubebuilder:default="2m"
-	SwitchTimeout metav1.Duration `json:"switchTimeout,omitempty"`
+	SwitchTimeout metav1.Duration `json:"switchTimeout,omitempty,omitzero"`
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be a positive duration such as 30s or 5m"
 	// +kubebuilder:default="30s"
-	SwitchResumeTimeout metav1.Duration `json:"switchResumeTimeout,omitempty"`
+	SwitchResumeTimeout metav1.Duration `json:"switchResumeTimeout,omitempty,omitzero"`
 	// +kubebuilder:default=true
 	DropBlueConnections *bool `json:"dropBlueConnections,omitempty"`
 	// +kubebuilder:default=true

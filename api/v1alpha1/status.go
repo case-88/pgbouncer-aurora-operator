@@ -22,6 +22,10 @@ type PgBouncerAuroraStatus struct {
 }
 
 // TransitionStatus 는 전환 하나의 cursor 다.
+// 진행 중(endedAt 없음)이면 종류와 payload 갈래가 짝을 이뤄야 한다. Manager 는 이 모양만 만든다.
+// 짝이 어긋난 활성 cursor 는 어느 시나리오도 닫지 못해 topology 추종이 멈추므로 status 편집에서도 거부한다.
+// 끝난 기록은 보지 않는다.
+// +kubebuilder:validation:XValidation:rule="has(self.endedAt) || (has(self.transition) && has(self.payload) && (self.transition == 'WriterChange' ? (has(self.payload.writer) && !has(self.payload.blueGreen)) : (has(self.payload.blueGreen) && !has(self.payload.writer))))",message="an active transition needs exactly the payload of its kind: WriterChange needs payload.writer, BlueGreen needs payload.blueGreen"
 type TransitionStatus struct {
 	Transition TransitionKind `json:"transition,omitempty"`
 	// Phase 는 시나리오가 소유하는 단계 이름이다. CRD enum 으로 고정하지 않는다.

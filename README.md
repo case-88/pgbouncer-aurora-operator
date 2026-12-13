@@ -175,9 +175,10 @@ The operator ships as one image that contains both binaries (`/manager` and `/ag
 **1. Build and push the image**
 
 ```bash
-make image IMAGE=<registry>/pgbouncer-aurora-operator:<tag> PLATFORM=linux/amd64
-docker push <registry>/pgbouncer-aurora-operator:<tag>
+make image-push IMAGE=<registry>/pgbouncer-aurora-operator:<tag>   # linux/amd64 + linux/arm64
 ```
+
+`PLATFORMS` overrides the architecture list. `make image` builds a single `PLATFORM` (default `linux/arm64`) into the local Docker daemon for development.
 
 **2. Install the CRD and the Manager**
 
@@ -187,7 +188,14 @@ sed 's#image: IMAGE#image: <registry>/pgbouncer-aurora-operator:<tag>#' deploy/m
   | kubectl apply -f -
 ```
 
-This creates the `pgbouncer-aurora-system` namespace, the Manager ServiceAccount and ClusterRole, and a two-replica Deployment with leader election.
+This creates the `pgbouncer-aurora-system` namespace, the Manager ServiceAccount and ClusterRole, a two-replica Deployment with leader election (spread across nodes, Pod Security Standards `restricted`), and a PodDisruptionBudget that keeps one replica up.
+
+**Optional: restrict Agent Pod patches.** `deploy/agent-admission-policy.yaml` is a ValidatingAdmissionPolicy and binding that let the Agent ServiceAccount change only `pgbouncer-aurora.io/` annotations on the Pod its token is bound to. It is not part of the default install. It requires Kubernetes 1.30+ and Agent tokens whose user info carries the extra `authentication.kubernetes.io/pod-name`. The Kubernetes API server adds that extra for Pod-bound tokens, such as the automatically mounted projected token. This is expected to be the default on 1.30+, but it has not been verified on a live cluster. Check it on your cluster before applying: a legacy Secret token or a manually issued token has no Pod claim, so every Agent patch would be denied and no Pod could record its Ack.
+
+```bash
+kubectl apply -f deploy/agent-admission-policy.yaml
+# then confirm each Agent Pod's pgbouncer-aurora.io/ack annotation keeps updating
+```
 
 **3. Grant the Agent RBAC in every namespace that holds a `PgBouncerAurora`**
 
@@ -195,7 +203,7 @@ This creates the `pgbouncer-aurora-system` namespace, the Manager ServiceAccount
 kubectl -n db apply -f deploy/agent-rbac.yaml
 ```
 
-The Agent can only `get`/`watch` ConfigMaps and `get`/`patch` Pods in its own namespace. It never reads Secrets through the API.
+The Agent can only `get`/`watch` ConfigMaps and `get`/`patch` Pods in its own namespace; the optional admission policy from step 2 narrows `patch` to its own Pod's annotations. It never reads Secrets through the API.
 
 **4. Create the Secrets** (see [Secrets](#secrets))
 

@@ -65,6 +65,10 @@ spec:
                       type: string
                     imagePullPolicy:
                       description: ImagePullPolicy 는 init container 와 sidecar 에 함께 적용한다.
+                      enum:
+                        - Always
+                        - IfNotPresent
+                        - Never
                       type: string
                     logFormat:
                       default: plain
@@ -77,6 +81,9 @@ spec:
                       default: 5m
                       description: PodReclaimTimeout 은 현재 게시를 Ack 하지 않는 serving Pod 를 회수하기 전에 기다리는 시간이다.
                       type: string
+                      x-kubernetes-validations:
+                        - message: must be a positive duration such as 30s or 5m
+                          rule: duration(self) > duration('0s')
                     resources:
                       description: Resources 는 init container 와 sidecar 에 함께 적용한다.
                       properties:
@@ -140,6 +147,9 @@ spec:
                       default: 1m
                       description: SelfResumeAfter 는 Manager 부재 중 Agent 가 스스로 RESUME 하기까지의 시간이다.
                       type: string
+                      x-kubernetes-validations:
+                        - message: must be a positive duration such as 30s or 5m
+                          rule: duration(self) > duration('0s')
                     upgradePolicy:
                       default: rollout
                       description: UpgradePolicy 는 자동 교체 정책이다.
@@ -156,8 +166,12 @@ spec:
                   description: DiscoverySpec 은 Aurora 를 찾는 값이다.
                   properties:
                     clusterName:
-                      description: ClusterName 은 현재 Aurora 클러스터 이름이자 cluster endpoint 의 prefix 다.
+                      description: |-
+                        ClusterName 은 현재 Aurora 클러스터 이름이자 cluster endpoint 의 prefix 다.
+                        RDS 식별자 형식이다. RDS 는 식별자를 소문자로 저장해 돌려주므로 대문자를 받으면 응답과 맞춰 볼 수 없다.
+                      maxLength: 63
                       minLength: 1
+                      pattern: ^[a-z]([a-z0-9]|-[a-z0-9])*$
                       type: string
                     database:
                       default: postgres
@@ -5584,10 +5598,14 @@ spec:
                   properties:
                     manager:
                       description: Manager 는 Manager 가 SQL 관측에 쓰고 Agent 가 admin·stats 계정을 만드는 데 쓰는 Secret 이름이다.
+                      maxLength: 253
                       minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                       type: string
                     user:
                       description: User 는 Agent 가 userlist.txt 를 만드는 데 쓰는 Secret 이름이다. 없으면 manager 계정만 렌더한다.
+                      maxLength: 253
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                       type: string
                   required:
                     - manager
@@ -5771,9 +5789,15 @@ spec:
                         switchResumeTimeout:
                           default: 30s
                           type: string
+                          x-kubernetes-validations:
+                            - message: must be a positive duration such as 30s or 5m
+                              rule: duration(self) > duration('0s')
                         switchTimeout:
                           default: 2m
                           type: string
+                          x-kubernetes-validations:
+                            - message: must be a positive duration such as 30s or 5m
+                              rule: duration(self) > duration('0s')
                       type: object
                     dropOldWriterConnections:
                       description: DropOldWriterConnections 는 RELOAD 뒤 이전 writer server 를 붙든 client 를 KILL_CLIENT 할지다.
@@ -5781,6 +5805,9 @@ spec:
                     healthyAfter:
                       default: 5s
                       type: string
+                      x-kubernetes-validations:
+                        - message: must be a positive duration such as 30s or 5m
+                          rule: duration(self) > duration('0s')
                     healthyThreshold:
                       default: 2
                       format: int32
@@ -5789,6 +5816,9 @@ spec:
                     missingAfter:
                       default: 30s
                       type: string
+                      x-kubernetes-validations:
+                        - message: must be a positive duration such as 30s or 5m
+                          rule: duration(self) > duration('0s')
                     missingThreshold:
                       default: 3
                       format: int32
@@ -5797,6 +5827,9 @@ spec:
                     unhealthyAfter:
                       default: 5s
                       type: string
+                      x-kubernetes-validations:
+                        - message: must be a positive duration such as 30s or 5m
+                          rule: duration(self) > duration('0s')
                     unhealthyThreshold:
                       default: 3
                       format: int32
@@ -6329,6 +6362,9 @@ spec:
                     - openedAt
                     - since
                   type: object
+                  x-kubernetes-validations:
+                    - message: 'an active transition needs exactly the payload of its kind: WriterChange needs payload.writer, BlueGreen needs payload.blueGreen'
+                      rule: 'has(self.endedAt) || (has(self.transition) && has(self.payload) && (self.transition == ''WriterChange'' ? (has(self.payload.writer) && !has(self.payload.blueGreen)) : (has(self.payload.blueGreen) && !has(self.payload.writer))))'
               type: object
           type: object
       served: true
