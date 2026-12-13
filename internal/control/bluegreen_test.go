@@ -30,6 +30,16 @@ type bgEnv struct {
 	dupTargetIP bool
 	// nameUnknown: source 이름 좌표 probe 가 아직 없다(Known=false).
 	nameUnknown bool
+	// badName 에 든 source 이름(index)은 인계 뒤에도 blue member 에 닿는다(그 이름만 인계 증거 ⑤ 실패).
+	badName map[int]bool
+}
+
+func targetInstances(ids []string) []observation.Instance {
+	out := make([]observation.Instance, len(ids))
+	for i, id := range ids {
+		out[i] = observation.Instance{Identifier: id}
+	}
+	return out
 }
 
 func (e *bgEnv) gip(i int) string {
@@ -122,7 +132,7 @@ func (e *bgEnv) snapshot() Snapshot {
 		if e.nameUnknown {
 			continue
 		}
-		if e.handedOver && i < len(e.green) {
+		if e.handedOver && i < len(e.green) && !e.badName[i] {
 			// settle 투영: 표준 이름이 green member 에 닿는다.
 			probe(observation.LaneSource, id, observation.CoordinateName, host(id), e.green[i], e.green[i], i > 0 || !e.greenWritable)
 		} else {
@@ -143,7 +153,7 @@ func (e *bgEnv) snapshot() Snapshot {
 	if e.deployment {
 		bg = observation.BlueGreen{Checked: true, Exists: true, DeploymentIdentifier: "bgd-1",
 			TargetWriterEndpoint: "orders-green.cluster-x", TargetReaderEndpoint: "orders-green.cluster-ro-x", TargetPort: 5432,
-			Status: observation.DeploymentAvailable, TargetInstances: []observation.Instance{{Identifier: e.green[0]}, {Identifier: e.green[1]}}}
+			Status: observation.DeploymentAvailable, TargetInstances: targetInstances(e.green)}
 	}
 	s.RDS = &observation.RDS{LastSuccess: &observation.RDSRound{StartedAt: now.Add(-time.Minute), ObservedAt: now.Add(-time.Minute), BlueGreen: bg}}
 	if e.rdsRound != nil {
@@ -703,5 +713,31 @@ func TestBlueGreenSlowGroupHoldsTheStep(t *testing.T) {
 	d = Decide(e.snapshot())
 	if phaseOf(d) != "Resume/Started" {
 		t.Fatalf("a slow group holds the step: %s", phaseOf(d))
+	}
+}
+
+// reader 그룹 하나만 인계 증거가 실패하면 그 그룹은 writer 표준 이름으로, 나머지는 자기 reader 이름으로 간다(5.11b:918, D-108).
+func TestBlueGreenOneGroupHandoverFails(t *testing.T) {
+	e := newBG()
+	e.w.readers = append(e.w.readers, "orders-4")
+	e.green = []string{"orders-1-green", "orders-2-green", "orders-3-green"}
+	analytics := PgBouncerGroup{Role: RoleReader, Name: "analytics"}
+	e.w.groups = append(e.w.groups, ReaderGroupOptions{Name: "analytics", Include: []string{"orders-3-green"}})
+	e.w.published[analytics] = &PublishedFacts{Generation: 1, Hosts: []string{host("orders-3")}, Port: 5432, Mode: ModeReload, SettingsDigest: "d"}
+	e.w.acked[analytics] = 1
+	twoWayToResumeDone(t, e)
+	if _, ok := e.w.transition.BlueGreen.TargetIPPublished[analytics]; !ok {
+		t.Fatalf("setup: analytics must have a target IP receipt: %+v", e.w.transition.BlueGreen.TargetIPPublished)
+	}
+	e.handedOver, e.badName = true, map[int]bool{2: true}
+	d := e.step(t, true)
+	if phaseOf(d) != "Settle/Started" {
+		t.Fatalf("settle: %s", phaseOf(d))
+	}
+	if a := d.Publish[analytics]; len(a.Hosts) != 1 || a.Hosts[0] != host(e.w.writer) {
+		t.Fatalf("the failing group must fall back to the writer name: %+v", a)
+	}
+	if r := d.Publish[defaultReaderGroup]; len(r.Hosts) != 1 || r.Hosts[0] != host("orders-2") {
+		t.Fatalf("the other group keeps its handed-over reader names: %+v", r)
 	}
 }
