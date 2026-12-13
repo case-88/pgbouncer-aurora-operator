@@ -19,6 +19,10 @@ type Secrets struct {
 	AdminUser, AdminPassword string
 	StatsUser, StatsPassword string
 	Userlist                 string // user Secret 의 userlist.txt 원문. 없으면 빈 문자열
+	// UserlistMissing 은 user Secret mount 디렉터리는 있는데 userlist.txt 가 없다는 뜻이다. Pod 렌더는 spec.secrets.user 를
+	// 적었을 때만 그 디렉터리를 mount 하므로(§5.12), 적은 Secret 이 없거나 key 가 빠진 것이다. 렌더는 manager 계정만으로
+	// 하고(오류가 아니다) state annotation 에 경고로 남긴다.
+	UserlistMissing bool
 }
 
 // Files 는 렌더 결과 바이트다.
@@ -28,7 +32,7 @@ type Files struct {
 }
 
 // ReadSecrets 는 mount된 Secret 파일을 읽는다. manager 의 네 파일은 필수이고
-// user 의 userlist.txt 만 없어도 된다. 없는 것과 못 읽는 것은 다르다.
+// user 의 userlist.txt 만 없어도 된다. 없는 것과 못 읽는 것은 다르다. mount 는 있는데 파일만 없으면 UserlistMissing 이다.
 func ReadSecrets(managerDir, userDir string) (Secrets, error) {
 	var s Secrets
 	required := []struct {
@@ -52,6 +56,9 @@ func ReadSecrets(managerDir, userDir string) (Secrets, error) {
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		// 사용자 목록이 없다. manager 계정만으로 렌더한다. 오류가 아니다.
+		if st, serr := os.Stat(userDir); serr == nil && st.IsDir() {
+			s.UserlistMissing = true
+		}
 	case err != nil:
 		return Secrets{}, fmt.Errorf("user secret: %w", err)
 	default:
@@ -90,7 +97,11 @@ func Render(d contract.Desired, s Secrets) (Files, error) {
 	if err != nil {
 		return Files{}, err
 	}
-	return Files{INI: pgbouncer.INI(final), Userlist: userlist}, nil
+	ini, err := pgbouncer.INI(final)
+	if err != nil {
+		return Files{}, fmt.Errorf("pgbouncer.ini 렌더: %w", err)
+	}
+	return Files{INI: ini, Userlist: userlist}, nil
 }
 
 func toSections(m map[string]map[string]string) map[string]pgbouncer.Section {

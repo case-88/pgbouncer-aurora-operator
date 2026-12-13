@@ -12,7 +12,6 @@ import (
 	"syscall"
 	"time"
 
-	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
 	"github.com/case-88/pgbouncer-aurora-operator/internal/agent"
@@ -56,11 +55,11 @@ func run(opt config.Agent, env agent.Env) error {
 	if err != nil {
 		return fmt.Errorf("in-cluster config: %w", err)
 	}
-	cs, err := kubernetes.NewForConfig(cfg)
+	// watch 가 아닌 호출의 client 에만 rest.Config.Timeout 을 건다. watch 는 Timeout 없는 별도 client 로 연다.
+	k, err := agent.NewClientKube(cfg, log)
 	if err != nil {
 		return fmt.Errorf("kubernetes client: %w", err)
 	}
-	k := agent.ClientKube{Client: cs, Log: log}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()

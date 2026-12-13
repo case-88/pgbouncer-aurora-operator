@@ -171,8 +171,13 @@ func TestReadSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("userDir 없음: %v", err)
 	}
-	if s.Userlist != "" {
+	if s.Userlist != "" || s.UserlistMissing {
 		t.Errorf("없는 userlist = %q", s.Userlist)
+	}
+	// mount 디렉터리는 있는데 파일이 없다: spec 이 적은 Secret 이 없거나 key 가 빠졌다
+	s, err = ReadSecrets(manager, t.TempDir())
+	if err != nil || s.Userlist != "" || !s.UserlistMissing {
+		t.Errorf("빈 user mount = %+v %v", s.UserlistMissing, err)
 	}
 
 	// 있는데 못 읽는 것은 "없음" 이 아니다
@@ -387,5 +392,22 @@ func TestWriteAtomicLeavesNoTempOnFailure(t *testing.T) {
 		if e.Name() != "pgbouncer.ini" {
 			t.Errorf("실패 뒤 임시 파일이 남았다: %s", e.Name())
 		}
+	}
+}
+
+// kubelet 이 Secret 을 갱신하면 `..data` 가 새 디렉터리를 가리킨다. 그 바뀜을 한 번 알린다.
+func TestSecretMountsChanged(t *testing.T) {
+	dir := t.TempDir()
+	writeKubeletSecret(t, dir, "1", map[string]string{"admin_password": "a"})
+	m := newSecretMounts(dir, filepath.Join(t.TempDir(), "absent"))
+	if m.changed() {
+		t.Fatal("nothing changed yet")
+	}
+	writeKubeletSecret(t, dir, "2", map[string]string{"admin_password": "b"})
+	if !m.changed() {
+		t.Fatal("a swapped ..data must be reported")
+	}
+	if m.changed() {
+		t.Fatal("the same change must be reported once")
 	}
 }

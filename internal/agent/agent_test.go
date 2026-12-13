@@ -74,7 +74,12 @@ func (a *fakeAdmin) Exec(ctx context.Context, sql string) error {
 func (a *fakeAdmin) Query(_ context.Context, sql string) ([]map[string]string, error) {
 	a.d.rec.add(fmt.Sprintf("%s@%d", sql, a.id))
 	if a.d.rows != nil {
-		return a.d.rows(sql), nil
+		if rows := a.d.rows(sql); rows != nil {
+			return rows, nil
+		}
+	}
+	if sql == "SHOW VERSION" {
+		return []map[string]string{{"version": "PgBouncer 1.25.2"}}, nil
 	}
 	return nil, nil
 }
@@ -160,6 +165,35 @@ func newFixture(t *testing.T, ack *contract.Ack) *fixture {
 	return f
 }
 
+// restart 는 Agent container 재시작이다. 메모리 상태 없이 디스크의 marker 와 fakeAcks 의 Ack 로 새 Applier 를 만든다.
+func (f *fixture) restart(t *testing.T) {
+	t.Helper()
+	app, err := NewApplier(context.Background(), f.paths, f.app.Secrets, f.dial, f.acks, f.app.Clock, nopLog{}, f.state, f.disp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.group, app.role = "writer", "writer"
+	f.app = app
+}
+
+// layFiles 는 init 이 d 를 렌더한 Pod 를 만든다. 두 파일과 marker(cv, gen) 를 쓰고 Agent 를 다시 띄운다.
+func (f *fixture) layFiles(t *testing.T, d contract.Desired) {
+	t.Helper()
+	files, err := Render(d, mustSecrets(t, f.paths))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, data := range map[string][]byte{f.paths.INI: files.INI, f.paths.Userlist: files.Userlist} {
+		if _, err := WriteAtomic(path, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := WriteMarker(f.paths.Marker, Marker{ContractVersion: d.ContractVersion, DesiredGeneration: d.DesiredGeneration}); err != nil {
+		t.Fatal(err)
+	}
+	f.restart(t)
+}
+
 func encode(t *testing.T, d contract.Desired) []byte {
 	t.Helper()
 	b, err := contract.Encode(d)
@@ -204,15 +238,15 @@ func TestApplyOrder(t *testing.T) {
 	out := f.app.Apply(context.Background(), encode(t, desired(2, contract.ApplyPauseReloadKillResume)))
 	log := f.rec.all()
 	t.Logf("%v → %s", log, out)
-	want := []string{"PAUSE", "RELOAD", "SHOW SERVERS", "SHOW CLIENTS", "KILL_CLIENT 7", "ack(1/2)"}
+	want := []string{"SHOW VERSION", "PAUSE", "RELOAD", "SHOW SERVERS", "SHOW CLIENTS", "KILL_CLIENT 7", "ack(1/2)"}
 	if out != OutcomeAcked || strings.Join(sqls(log), ",") != strings.Join(want, ",") {
 		t.Fatalf("order = %v, outcome %s", log, out)
 	}
-	pauseConn, reloadConn := strings.Split(log[0], "@")[1], strings.Split(log[1], "@")[1]
+	pauseConn, reloadConn := strings.Split(log[1], "@")[1], strings.Split(log[2], "@")[1]
 	if pauseConn == reloadConn {
 		t.Fatalf("PAUSE and RELOAD share connection %s", pauseConn)
 	}
-	for _, l := range log[2:5] {
+	for _, l := range append([]string{log[0]}, log[3:6]...) {
 		if !strings.HasSuffix(l, "@"+reloadConn) {
 			t.Fatalf("%s did not use the B connection %s", l, reloadConn)
 		}
@@ -241,7 +275,7 @@ func TestPauseHeldDoesNotBlockReload(t *testing.T) {
 	if out != OutcomeAcked || time.Since(start) > 2*time.Second {
 		t.Fatalf("outcome %s after %v", out, time.Since(start))
 	}
-	if got := sqls(f.rec.all()); strings.Join(got, ",") != "PAUSE,RELOAD,ack(1/2)" {
+	if got := sqls(f.rec.all()); strings.Join(got, ",") != "SHOW VERSION,PAUSE,RELOAD,ack(1/2)" {
 		t.Fatalf("order = %v", got)
 	}
 	if len(f.state.bestEffortErrors) != 0 {
@@ -261,7 +295,7 @@ func TestReloadFailureSendsCleanupResume(t *testing.T) {
 	if out != OutcomeFailed {
 		t.Fatalf("outcome = %s", out)
 	}
-	if got := strings.Join(sqls(f.rec.all()), ","); got != "PAUSE,RELOAD,RESUME" {
+	if got := strings.Join(sqls(f.rec.all()), ","); got != "SHOW VERSION,PAUSE,RELOAD,RESUME" {
 		t.Fatalf("order = %s", got)
 	}
 	if a, _ := f.app.Current(); a.AppliedGeneration != 1 {
@@ -272,7 +306,7 @@ func TestReloadFailureSendsCleanupResume(t *testing.T) {
 func TestBestEffortFailuresStillAck(t *testing.T) {
 	f := newFixture(t, &contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 1})
 	f.dial.fail = func(n int) error {
-		if n == 1 { // 첫 Dial 은 A 연결(PAUSE)이다
+		if n == 2 { // 첫 Dial 은 B(SHOW VERSION), 둘째가 A 연결(PAUSE)이다
 			return errors.New("socket refused")
 		}
 		return nil
@@ -305,12 +339,15 @@ func TestBestEffortFailuresStillAck(t *testing.T) {
 }
 
 func TestResumeBranches(t *testing.T) {
-	t.Run("new pod acks without RESUME", func(t *testing.T) {
+	t.Run("new pod sends RESUME too", func(t *testing.T) {
+		// PAUSE 뒤 Ack 와 정리 RESUME 이 모두 실패했거나 PAUSE 직후 재시작한 Pod 는 Ack 없이 paused 다.
 		f := newFixture(t, nil)
-		if out := f.app.Apply(context.Background(), encode(t, desired(3, contract.ApplyResume))); out != OutcomeAcked {
+		d := desired(3, contract.ApplyResume)
+		f.layFiles(t, d) // 파일이 이 세대 그대로면 RELOAD 없이 RESUME 만 간다
+		if out := f.app.Apply(context.Background(), encode(t, d)); out != OutcomeAcked {
 			t.Fatalf("outcome = %s", out)
 		}
-		if got := strings.Join(sqls(f.rec.all()), ","); got != "ack(1/3)" {
+		if got := strings.Join(sqls(f.rec.all()), ","); got != "SHOW VERSION,RESUME,ack(1/3)" {
 			t.Fatalf("commands = %s", got)
 		}
 	})
@@ -374,24 +411,17 @@ func TestReloadSkipConditions(t *testing.T) {
 	t.Run("fresh pod with matching marker", func(t *testing.T) {
 		f := newFixture(t, nil)
 		d := desired(7, contract.ApplyReload)
-		files, err := Render(d, mustSecrets(t, f.paths))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := WriteAtomic(f.paths.INI, files.INI); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := WriteAtomic(f.paths.Userlist, files.Userlist); err != nil {
-			t.Fatal(err)
-		}
-		f.app.Marker = Marker{ContractVersion: contract.Version, DesiredGeneration: 7}
-		if out := f.app.Apply(ctx, encode(t, d)); out != OutcomeAcked || strings.Join(sqls(f.rec.all()), ",") != "ack(1/7)" {
+		f.layFiles(t, d)
+		if out := f.app.Apply(ctx, encode(t, d)); out != OutcomeAcked || strings.Join(sqls(f.rec.all()), ",") != "SHOW VERSION,ack(1/7)" {
 			t.Fatalf("outcome %s, commands %v", out, f.rec.all())
 		}
 	})
 	t.Run("fresh pod with matching marker but changed files", func(t *testing.T) {
 		f := newFixture(t, nil)
-		f.app.Marker = Marker{ContractVersion: contract.Version, DesiredGeneration: 7}
+		if err := WriteMarker(f.paths.Marker, Marker{ContractVersion: contract.Version, DesiredGeneration: 7}); err != nil {
+			t.Fatal(err)
+		}
+		f.restart(t)
 		if out := f.app.Apply(ctx, encode(t, desired(7, contract.ApplyReload))); out != OutcomeAcked || !strings.Contains(strings.Join(f.rec.all(), ","), "RELOAD") {
 			t.Fatalf("outcome %s, commands %v", out, f.rec.all())
 		}
@@ -468,6 +498,10 @@ func TestSelfResume(t *testing.T) {
 	if n := strings.Count(strings.Join(sqls(f.rec.all()), ","), "RESUME"); n != 1 {
 		t.Fatalf("RESUME count = %d", n)
 	}
+	if a, _ := f.app.Current(); a.SelfResumed {
+		t.Fatal("the watchdog must not call the Kubernetes API; selfResumed is recorded by the publish loop")
+	}
+	f.disp.publish(ctx)
 	if a, _ := f.app.Current(); !a.SelfResumed {
 		t.Fatal("selfResumed not recorded")
 	}
@@ -507,6 +541,7 @@ type fakeKube struct {
 	watched string
 	onData  func(map[string]string)
 	ready   chan struct{}
+	ann     map[string]string
 }
 
 func (k *fakeKube) WatchConfigMap(ctx context.Context, _ string, name string, onData func(map[string]string)) error {
@@ -520,8 +555,21 @@ func (k *fakeKube) WatchConfigMap(ctx context.Context, _ string, name string, on
 func (k *fakeKube) GetPodAnnotations(context.Context, string, string) (map[string]string, error) {
 	return nil, nil
 }
-func (k *fakeKube) PatchPodAnnotations(context.Context, string, string, map[string]string) error {
+func (k *fakeKube) PatchPodAnnotations(_ context.Context, _ string, _ string, set map[string]string) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.ann == nil {
+		k.ann = map[string]string{}
+	}
+	for key, v := range set {
+		k.ann[key] = v
+	}
 	return nil
+}
+func (k *fakeKube) annotation(key string) string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.ann[key]
 }
 func (k *fakeKube) send(data map[string]string) {
 	<-k.ready
@@ -581,6 +629,31 @@ func TestRunInit(t *testing.T) {
 			t.Fatalf("err = %v", err)
 		}
 	})
+	t.Run("socket coordinates are read the way PgBouncer reads them", func(t *testing.T) {
+		// PgBouncer 는 "06432" 를 8진수 3354 로 듣고 unix_socket_dir 앞뒤 공백을 뗀다. marker 좌표가 실제 socket 과 갈리면 안 된다.
+		p := testPaths(t)
+		k := &fakeKube{ready: make(chan struct{})}
+		done := make(chan error, 1)
+		go func() { done <- RunInit(context.Background(), env, k, p, nopLog{}) }()
+		octal, padded := good, good
+		octal.Settings = map[string]string{"listen_port": "06432", "unix_socket_dir": "/var/run/pgbouncer"}
+		padded.Settings = map[string]string{"listen_port": "6432", "unix_socket_dir": "/var/run/pgbouncer "}
+		for _, d := range []contract.Desired{octal, padded} {
+			k.send(map[string]string{contract.CurrentKey: string(encode(t, d))})
+			select {
+			case err := <-done:
+				t.Fatalf("init accepted settings %v: %v", d.Settings, err)
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		if _, err := os.Stat(p.Marker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("marker written for unusable socket coordinates")
+		}
+		k.send(map[string]string{contract.CurrentKey: string(encode(t, good))})
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestRunRequiresMarker(t *testing.T) {
@@ -632,29 +705,50 @@ func TestReadEnv(t *testing.T) {
 	}
 }
 
-// PAUSE 뒤 Ack 저장이 실패해도 pause 를 남기지 않고, 같은 세대의 재시도는 자가 해제 시계를 밀지 않는다.
-func TestAckFailureAfterPauseResumes(t *testing.T) {
+// PAUSE 뒤 Ack 저장이 실패하면 pause 를 남기지 않고, 같은 tuple 의 재시도는 Ack 저장만 다시 한다(PAUSE 를 다시 걸지 않는다).
+func TestAckFailureAfterPauseRetriesOnlyTheAck(t *testing.T) {
 	f := newFixture(t, &contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 1})
 	f.acks.err = errors.New("apiserver unavailable")
 	ctx := context.Background()
 	if out := f.app.Apply(ctx, encode(t, desired(2, contract.ApplyPauseReloadResume))); out != OutcomeFailed {
 		t.Fatalf("outcome %s", out)
 	}
-	if got := strings.Join(sqls(f.rec.all()), ","); got != "PAUSE,RELOAD,RESUME" {
+	if got := strings.Join(sqls(f.rec.all()), ","); got != "SHOW VERSION,PAUSE,RELOAD,RESUME" {
 		t.Fatalf("a failed ack after PAUSE must send a cleanup RESUME: %s", got)
 	}
+	n := len(f.rec.all())
+	if out := f.app.Apply(ctx, encode(t, desired(2, contract.ApplyPauseReloadResume))); out != OutcomeFailed {
+		t.Fatalf("retry outcome %s", out)
+	}
+	if extra := f.rec.all()[n:]; len(extra) != 0 {
+		t.Fatalf("a retry of an applied tuple must only store the ack, got %v", extra)
+	}
+	f.acks.err = nil
+	if out := f.app.Apply(ctx, encode(t, desired(2, contract.ApplyPauseReloadResume))); out != OutcomeAcked {
+		t.Fatalf("retry outcome %s", out)
+	}
+	if got := strings.Join(sqls(f.rec.all()[n:]), ","); got != "ack(1/2)" {
+		t.Fatalf("retry commands = %s", got)
+	}
+}
 
-	// 정리 RESUME 마저 실패한 채 재시도하면 측정 시작 시각은 첫 PAUSE 그대로다.
+// RELOAD 와 정리 RESUME 이 모두 실패한 세대를 다시 적용하면 PAUSE 를 다시 보내지만, 같은 세대의 재시도는 자가 해제 시계를 밀지 않는다.
+func TestPauseRetryKeepsSelfResumeClock(t *testing.T) {
+	f := newFixture(t, &contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 1})
 	f.dial.exec = func(_ context.Context, _ int, sql string) error {
-		if sql == "RESUME" {
-			return errors.New("socket gone")
+		if sql == "RELOAD" || sql == "RESUME" {
+			return &pgconn.PgError{Severity: "ERROR", Message: "refused"}
 		}
 		return nil
 	}
+	ctx := context.Background()
 	now := time.Unix(1000, 0)
 	f.app.Clock = func() time.Time { return now }
 	f.app.Apply(ctx, encode(t, desired(2, contract.ApplyPauseReloadResume)))
 	first := f.disp.pausedSince
+	if first.IsZero() {
+		t.Fatal("a sent PAUSE must start the measurement")
+	}
 	now = now.Add(30 * time.Second)
 	f.app.Apply(ctx, encode(t, desired(2, contract.ApplyPauseReloadResume)))
 	if !f.disp.pausedSince.Equal(first) {
@@ -670,11 +764,14 @@ func TestAckFailureAfterPauseResumes(t *testing.T) {
 func TestReloadOwedAfterFailure(t *testing.T) {
 	f := newFixture(t, nil) // Ack 없는 새 Pod: marker 가 같은 세대면 RELOAD 생략 조건이 선다
 	d := desired(1, contract.ApplyReload)
-	f.app.Marker = Marker{ContractVersion: d.ContractVersion, DesiredGeneration: d.DesiredGeneration}
+	if err := WriteMarker(f.paths.Marker, Marker{ContractVersion: d.ContractVersion, DesiredGeneration: d.DesiredGeneration}); err != nil {
+		t.Fatal(err)
+	}
+	f.restart(t)
 	fail := true
 	f.dial.exec = func(_ context.Context, _ int, sql string) error {
 		if sql == "RELOAD" && fail {
-			return errors.New("socket not ready")
+			return &pgconn.PgError{Severity: "ERROR", Message: "config file has errors"}
 		}
 		return nil
 	}
@@ -683,11 +780,12 @@ func TestReloadOwedAfterFailure(t *testing.T) {
 		t.Fatalf("outcome %s", out)
 	}
 	fail = false
+	n := len(f.rec.all())
 	if out := f.app.Apply(ctx, encode(t, d)); out != OutcomeAcked {
 		t.Fatalf("retry outcome %s", out)
 	}
-	if n := strings.Count(strings.Join(sqls(f.rec.all()), ","), "RELOAD"); n != 2 {
-		t.Fatalf("RELOAD count = %d: the retry must not skip the owed reload", n)
+	if !strings.Contains(strings.Join(f.rec.all()[n:], ","), "RELOAD") {
+		t.Fatalf("the retry must not skip the owed reload: %v", f.rec.all()[n:])
 	}
 	// Agent 가 재시작해도(새 Applier, 메모리 상태 없음) 지워진 marker 때문에 RELOAD 를 생략하지 않는다.
 	m, err := ReadMarker(f.app.Paths.Marker)
@@ -711,5 +809,410 @@ func TestSelfResumeMarksOnlyItsTuple(t *testing.T) {
 	}
 	if a, _ := f.app.Current(); !a.SelfResumed {
 		t.Fatal("selfResumed not recorded for its own generation")
+	}
+}
+
+// --- 검수 수정(§5.14 재검토) ---
+
+// 1.25.0 미만 PgBouncer 에는 어떤 세대도 Ack 하지 않는다(D-48). 파일도 다른 명령도 건드리지 않고 state 에 버전과 사유를 남긴다.
+func TestApplyRefusesOldPgBouncer(t *testing.T) {
+	f := newFixture(t, &contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 1})
+	f.dial.rows = func(sql string) []map[string]string {
+		if sql == "SHOW VERSION" {
+			return []map[string]string{{"version": "PgBouncer 1.24.1"}}
+		}
+		return nil
+	}
+	if out := f.app.Apply(context.Background(), encode(t, desired(2, contract.ApplyPauseReloadResume))); out != OutcomeFailed {
+		t.Fatalf("outcome = %s", out)
+	}
+	if got := strings.Join(sqls(f.rec.all()), ","); got != "SHOW VERSION" {
+		t.Fatalf("commands = %s", got)
+	}
+	if a, _ := f.app.Current(); a.AppliedGeneration != 1 {
+		t.Fatalf("ack advanced to %d", a.AppliedGeneration)
+	}
+	if _, err := os.Stat(f.paths.INI); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("files must stay untouched: %v", err)
+	}
+	if js := f.state.json(); !strings.Contains(js, `"pgbouncerVersion":"PgBouncer 1.24.1"`) || !strings.Contains(js, "below 1.25.0") {
+		t.Fatalf("state = %s", js)
+	}
+}
+
+func TestSupportedVersion(t *testing.T) {
+	for v, want := range map[string]bool{
+		"PgBouncer 1.25.0": true, "PgBouncer 1.25.2": true, "PgBouncer 1.26.1": true, "PgBouncer 2.0.0": true,
+		"PgBouncer 1.24.1": false, "PgBouncer 1.9.0": false, "PgBouncer 1": false, "pgbouncer 1.25.2": false, "": false,
+	} {
+		if got := supportedVersion(v); got != want {
+			t.Errorf("supportedVersion(%q) = %v", v, got)
+		}
+	}
+}
+
+// resume 세대도 파일을 렌더해 디스크와 견준다. 앞 pause 세대를 쓰지 못한 Pod 는 RESUME 전에 새 host 로 RELOAD 한다.
+func TestResumeGenerationRewritesStaleFiles(t *testing.T) {
+	f := newFixture(t, &contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 1})
+	f.layFiles(t, withDB(desired(1, contract.ApplyReload))) // blue host 로 돈다. pause 세대(green)는 이 Pod 에 닿지 못했다
+	resume := withDB(desired(3, contract.ApplyResume))
+	resume.BackendHosts = []string{"10.0.9.9"}
+	if out := f.app.Apply(context.Background(), encode(t, resume)); out != OutcomeAcked {
+		t.Fatalf("outcome = %s, commands %v", out, f.rec.all())
+	}
+	if got := strings.Join(sqls(f.rec.all()), ","); got != "SHOW VERSION,RELOAD,RESUME,ack(1/3)" {
+		t.Fatalf("commands = %s", got)
+	}
+	if ini, err := os.ReadFile(f.paths.INI); err != nil || !strings.Contains(string(ini), "10.0.9.9") {
+		t.Fatalf("the resume generation was acked with stale hosts: %s %v", ini, err)
+	}
+}
+
+// Secret 이 바뀌면 Ack 한 세대를 다시 렌더해 파일을 바꾸고 RELOAD 만 한다. PAUSE·sweep·Ack 는 건드리지 않는다.
+func TestRefreshAppliesSecretChange(t *testing.T) {
+	f := newFixture(t, &contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 1})
+	ctx := context.Background()
+	if out := f.app.Apply(ctx, encode(t, desired(2, contract.ApplyPauseReloadKillResume))); out != OutcomeAcked {
+		t.Fatalf("outcome = %s", out)
+	}
+	n := len(f.rec.all())
+	f.app.Refresh(ctx)
+	if extra := f.rec.all()[n:]; len(extra) != 0 {
+		t.Fatalf("unchanged secrets must not reload: %v", extra)
+	}
+
+	if err := os.MkdirAll(f.paths.UserSecretDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeSecret(t, f.paths.UserSecretDir, contract.SecretKeyUserlist, `"app_user" "pw"`+"\n")
+	f.app.Refresh(ctx)
+	if got := strings.Join(sqls(f.rec.all()[n:]), ","); got != "RELOAD" {
+		t.Fatalf("refresh commands = %s", got)
+	}
+	if ul, err := os.ReadFile(f.paths.Userlist); err != nil || !strings.Contains(string(ul), `"app_user" "pw"`) {
+		t.Fatalf("userlist not re-rendered: %s %v", ul, err)
+	}
+	if a, _ := f.app.Current(); a != (contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 2}) {
+		t.Fatalf("a refresh must not touch the ack: %+v", a)
+	}
+
+	// RELOAD 가 실패하면 파일이 이미 같아도 다음 회차에 다시 RELOAD 한다.
+	writeSecret(t, f.paths.UserSecretDir, contract.SecretKeyUserlist, `"app_user" "pw2"`+"\n")
+	f.dial.exec = func(_ context.Context, _ int, sql string) error {
+		if sql == "RELOAD" {
+			return &pgconn.PgError{Severity: "ERROR", Message: "config file has errors"}
+		}
+		return nil
+	}
+	f.app.Refresh(ctx)
+	if !strings.Contains(strings.Join(f.state.applyErrors, "\n"), "refresh: RELOAD") {
+		t.Fatalf("state = %v", f.state.applyErrors)
+	}
+	f.dial.exec = nil
+	n = len(f.rec.all())
+	f.app.Refresh(ctx)
+	if got := strings.Join(sqls(f.rec.all()[n:]), ","); got != "RELOAD" {
+		t.Fatalf("an owed reload must be retried: %s", got)
+	}
+
+	// 새 세대가 실패 중이면 그 세대가 쓴 파일을 Ack 한 세대로 되돌리지 않는다.
+	f.dial.exec = func(_ context.Context, _ int, sql string) error {
+		if sql == "RELOAD" {
+			return &pgconn.PgError{Severity: "ERROR", Message: "config file has errors"}
+		}
+		return nil
+	}
+	next := withDB(desired(3, contract.ApplyReload))
+	next.BackendHosts = []string{"10.0.9.9"}
+	if out := f.app.Apply(ctx, encode(t, next)); out != OutcomeFailed {
+		t.Fatalf("outcome = %s", out)
+	}
+	n = len(f.rec.all())
+	f.app.Refresh(ctx)
+	if extra := f.rec.all()[n:]; len(extra) != 0 {
+		t.Fatalf("refresh ran while a newer generation is failing: %v", extra)
+	}
+	if ini, _ := os.ReadFile(f.paths.INI); !strings.Contains(string(ini), "10.0.9.9") {
+		t.Fatal("refresh rewrote the failing generation's files")
+	}
+}
+
+// withDB 는 database 항목 하나를 더한다. backend host 는 [databases] 항목에만 렌더된다.
+func withDB(d contract.Desired) contract.Desired {
+	d.Databases = map[string]map[string]string{"app": {"dbname": "app"}}
+	return d
+}
+
+// marker 의 렌더 세대는 파일을 바꾸기 전에 지운다. 바꾸는 도중에 멈춰도 재시작한 Agent 가 RELOAD 를 건너뛰지 않는다.
+func TestMarkerClearedBeforeFilesReplaced(t *testing.T) {
+	f := newFixture(t, nil)
+	d := desired(4, contract.ApplyReload)
+	if err := WriteMarker(f.paths.Marker, Marker{ContractVersion: d.ContractVersion, DesiredGeneration: d.DesiredGeneration, SocketDir: "/s", ListenPort: 6432}); err != nil {
+		t.Fatal(err)
+	}
+	f.restart(t)
+	if err := os.Mkdir(f.paths.Userlist, 0o755); err != nil { // 두 번째 파일 쓰기가 실패한다
+		t.Fatal(err)
+	}
+	if out := f.app.Apply(context.Background(), encode(t, d)); out != OutcomeFailed {
+		t.Fatalf("outcome = %s", out)
+	}
+	m, err := ReadMarker(f.paths.Marker)
+	if err != nil || m != (Marker{SocketDir: "/s", ListenPort: 6432}) {
+		t.Fatalf("marker after a partial replace = %+v %v", m, err)
+	}
+}
+
+// SHOW STATE 를 묻는 사이 PAUSE 가 나가면, 그 질의의 paused=no 로 새 측정을 지우지 않는다.
+func TestReadKeepsMeasurementOfPauseSentDuringQuery(t *testing.T) {
+	f := newFixture(t, &contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 1})
+	f.dial.rows = func(sql string) []map[string]string {
+		if sql == "SHOW STATE" {
+			f.disp.notePause(time.Unix(1000, 0), contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 2})
+			return []map[string]string{{"key": "active", "value": "yes"}, {"key": "paused", "value": "no"}}
+		}
+		return nil
+	}
+	f.disp.read(context.Background(), time.Unix(1000, 0))
+	if f.disp.pausedSince.IsZero() {
+		t.Fatal("an observation taken before the PAUSE cleared its measurement")
+	}
+}
+
+// 나가지 않은 PAUSE 는 자가 해제 시계를 시작하지 않는다.
+func TestPauseDialFailureStartsNoMeasurement(t *testing.T) {
+	f := newFixture(t, &contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 1})
+	f.dial.fail = func(int) error { return errors.New("socket refused") }
+	if f.app.pause(context.Background(), contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 2}) {
+		t.Fatal("PAUSE reported as sent")
+	}
+	if !f.disp.pausedSince.IsZero() {
+		t.Fatal("a PAUSE that never left started the self-resume clock")
+	}
+}
+
+type blockingAcks struct{ entered, release chan struct{} }
+
+func (b blockingAcks) Load(context.Context) (contract.Ack, bool, error) {
+	return contract.Ack{}, false, nil
+}
+func (b blockingAcks) Store(context.Context, contract.Ack) error {
+	close(b.entered)
+	<-b.release
+	return nil
+}
+
+// Ack 저장이 API 에 매달려도 Current(Display 의 읽기가 부른다)는 기다리지 않는다.
+func TestAckStoreDoesNotBlockCurrent(t *testing.T) {
+	f := newFixture(t, &contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 1})
+	acks := blockingAcks{entered: make(chan struct{}), release: make(chan struct{})}
+	f.app.Acks = acks
+	done := make(chan Outcome, 1)
+	go func() { done <- f.app.Apply(context.Background(), encode(t, desired(2, contract.ApplyReload))) }()
+	<-acks.entered
+	got := make(chan struct{})
+	go func() { f.app.Current(); close(got) }()
+	select {
+	case <-got:
+	case <-time.After(time.Second):
+		t.Error("Current waited for the ack patch")
+	}
+	close(acks.release)
+	if out := <-done; out != OutcomeAcked {
+		t.Fatalf("outcome = %s", out)
+	}
+}
+
+type hangingStore struct{}
+
+func (hangingStore) StoreDisplay(ctx context.Context, _, _ string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// state·stats 게시가 API 에 매달려도 자가 해제 감시는 돈다.
+func TestSelfResumeNotBlockedByPublish(t *testing.T) {
+	f := newFixture(t, &contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 1})
+	var mu sync.Mutex
+	paused := true
+	f.dial.rows = func(sql string) []map[string]string {
+		if sql != "SHOW STATE" {
+			return nil
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		v := "no"
+		if paused {
+			v = "yes"
+		}
+		return []map[string]string{{"key": "active", "value": "yes"}, {"key": "paused", "value": v}}
+	}
+	f.dial.exec = func(_ context.Context, _ int, sql string) error {
+		if sql == "RESUME" {
+			mu.Lock()
+			paused = false
+			mu.Unlock()
+		}
+		return nil
+	}
+	f.disp.Clock, f.disp.SelfResumeAfter, f.disp.ReadEvery, f.disp.Store = time.Now, 50*time.Millisecond, 10*time.Millisecond, hangingStore{}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { f.disp.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		p := paused
+		mu.Unlock()
+		if !p {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no self RESUME while the display publish hangs")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+type deadlineKube struct {
+	fakeKube
+	mu        sync.Mutex
+	deadlines []time.Duration // 호출 때 ctx 의 남은 시간. 마감이 없으면 -1
+}
+
+func (k *deadlineKube) note(ctx context.Context) {
+	left := time.Duration(-1)
+	if dl, ok := ctx.Deadline(); ok {
+		left = time.Until(dl)
+	}
+	k.mu.Lock()
+	k.deadlines = append(k.deadlines, left)
+	k.mu.Unlock()
+}
+func (k *deadlineKube) GetPodAnnotations(ctx context.Context, _, _ string) (map[string]string, error) {
+	k.note(ctx)
+	return nil, nil
+}
+func (k *deadlineKube) PatchPodAnnotations(ctx context.Context, _, _ string, _ map[string]string) error {
+	k.note(ctx)
+	return nil
+}
+
+// Pod annotation 읽기·쓰기는 마감을 건다. API 가 응답하지 않아도 적용과 게시가 그 자리에 서지 않는다.
+func TestPodStoreCallsHaveDeadline(t *testing.T) {
+	k := &deadlineKube{}
+	s := podStore{k: k, namespace: "db", pod: "p"}
+	ctx := context.Background()
+	s.Load(ctx)
+	s.Store(ctx, contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 1})
+	s.StoreDisplay(ctx, "{}", "{}")
+	if len(k.deadlines) != 3 {
+		t.Fatalf("calls = %d", len(k.deadlines))
+	}
+	for i, left := range k.deadlines {
+		if left <= 0 || left > 10*time.Second {
+			t.Errorf("call %d: remaining deadline %v, want a deadline of at most 10s", i, left)
+		}
+	}
+}
+
+// spec 이 적은 user Secret 의 mount 는 있는데 userlist.txt 가 없으면 state 에 경고를 남기고, 파일이 생기면 지운다.
+func TestUserSecretWarning(t *testing.T) {
+	f := newFixture(t, nil)
+	ctx := context.Background()
+	f.app.Apply(ctx, encode(t, desired(1, contract.ApplyReload)))
+	if strings.Contains(f.state.json(), "userSecretWarning") {
+		t.Fatal("no user Secret mount means no user Secret was named; nothing to warn")
+	}
+	if err := os.MkdirAll(f.paths.UserSecretDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.app.Apply(ctx, encode(t, desired(2, contract.ApplyReload)))
+	if !strings.Contains(f.state.json(), "userSecretWarning") {
+		t.Fatalf("state = %s", f.state.json())
+	}
+	writeSecret(t, f.paths.UserSecretDir, contract.SecretKeyUserlist, `"app_user" "pw"`+"\n")
+	f.app.Apply(ctx, encode(t, desired(3, contract.ApplyReload)))
+	if strings.Contains(f.state.json(), "userSecretWarning") {
+		t.Fatalf("warning kept after the file appeared: %s", f.state.json())
+	}
+}
+
+type recLog struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (l *recLog) Info(msg string, _ ...any) { l.add(msg) }
+func (l *recLog) Error(msg string, err error, _ ...any) {
+	l.add(msg + ": " + err.Error())
+}
+func (l *recLog) add(s string) {
+	l.mu.Lock()
+	l.msgs = append(l.msgs, s)
+	l.mu.Unlock()
+}
+func (l *recLog) all() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.msgs...)
+}
+
+// init 의 렌더 실패는 Secret 을 고치면 알림 없이도 풀린다. 사유 문구가 바뀌면 다시 로그하고, 사유를 state annotation 에 남긴다.
+func TestRunInitRetriesRenderFailure(t *testing.T) {
+	t.Parallel()
+	env := Env{Namespace: "db", PodName: "p", Group: "writer", Role: "writer", ConfigMap: "example-writer"}
+	d := desired(5, contract.ApplyReload)
+	d.Settings = map[string]string{"listen_port": "6432", "unix_socket_dir": "/var/run/pgbouncer"}
+	p := testPaths(t)
+	if err := os.MkdirAll(p.UserSecretDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeSecret(t, p.UserSecretDir, contract.SecretKeyUserlist, `"pgba_admin" "other-pw"`+"\n") // admin 이름에 다른 password
+	k := &fakeKube{ready: make(chan struct{})}
+	log := &recLog{}
+	done := make(chan error, 1)
+	go func() { done <- RunInit(context.Background(), env, k, p, log) }()
+	send := func() { k.send(map[string]string{contract.CurrentKey: string(encode(t, d))}) }
+	send()
+	waitFor := func(what string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for !cond() {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s; logs %v, state %q", what, log.all(), k.annotation(contract.AnnotationState))
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	waitFor("render failure in the state annotation", func() bool {
+		return strings.Contains(k.annotation(contract.AnnotationState), "render failed") &&
+			strings.Contains(k.annotation(contract.AnnotationState), "password")
+	})
+
+	writeSecret(t, p.UserSecretDir, contract.SecretKeyUserlist, "pgba_admin other-pw\n") // 다른 이유로 실패한다
+	send()
+	waitFor("the changed reason logged again", func() bool {
+		n := 0
+		for _, m := range log.all() {
+			if strings.HasPrefix(m, "init waiting: render failed") {
+				n++
+			}
+		}
+		return n == 2
+	})
+
+	writeSecret(t, p.UserSecretDir, contract.SecretKeyUserlist, `"app_user" "pw"`+"\n") // 고쳤다. 새 게시는 없다
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(applyRetry + 3*time.Second):
+		t.Fatal("init did not retry the render after the secret was fixed")
+	}
+	if st := k.annotation(contract.AnnotationState); strings.Contains(st, "initWaiting") {
+		t.Fatalf("init finished but the state annotation still has its waiting reason: %s", st)
 	}
 }

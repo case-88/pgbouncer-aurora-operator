@@ -47,10 +47,8 @@ const fileMode = 0o644
 // WriteAtomic 은 파일 바이트와 mode 가 모두 같으면 쓰지 않고, 다르면 같은 디렉터리의 임시 파일을
 // 거쳐 통째로 바꾼다. 반쯤 쓰인 파일이 최종 경로에 보이는 순간은 없다.
 func WriteAtomic(path string, data []byte) (changed bool, err error) {
-	if st, statErr := os.Stat(path); statErr == nil && st.Mode().Perm() == fileMode {
-		if cur, readErr := os.ReadFile(path); readErr == nil && bytes.Equal(cur, data) {
-			return false, nil
-		}
+	if sameFile(path, data) {
+		return false, nil
 	}
 
 	dir := filepath.Dir(path)
@@ -83,6 +81,16 @@ func WriteAtomic(path string, data []byte) (changed bool, err error) {
 	return true, nil
 }
 
+// sameFile 은 path 의 바이트와 mode 가 WriteAtomic 이 쓸 것과 모두 같은지다. 읽지 못하면 다르다고 본다.
+func sameFile(path string, data []byte) bool {
+	st, err := os.Stat(path)
+	if err != nil || st.Mode().Perm() != fileMode {
+		return false
+	}
+	cur, err := os.ReadFile(path)
+	return err == nil && bytes.Equal(cur, data)
+}
+
 // ReadMarker 는 marker 를 읽는다. 파일이 없거나 비면 zero 값과 nil, 깨졌으면 zero 값과 오류다.
 func ReadMarker(path string) (Marker, error) {
 	data, err := os.ReadFile(path)
@@ -110,4 +118,29 @@ func WriteMarker(path string, m Marker) error {
 	}
 	_, err = WriteAtomic(path, data)
 	return err
+}
+
+// secretMounts 는 Secret volume 의 `..data` symlink 가 가리키는 곳을 기억한다. kubelet 은 Secret 을 갱신할 때 새
+// timestamp 디렉터리에 파일을 다 쓴 뒤 이 symlink 하나를 바꾼다. 가리키는 곳이 바뀌었으면 Secret 이 바뀐 것이다.
+// symlink 가 없거나 읽지 못하면(mount 가 없는 user Secret 등) 빈 문자열로 보고, 바뀜만 견준다.
+type secretMounts struct {
+	dirs, last []string
+}
+
+func newSecretMounts(dirs ...string) *secretMounts {
+	m := &secretMounts{dirs: dirs, last: make([]string, len(dirs))}
+	m.changed()
+	return m
+}
+
+// changed 는 지난 호출 뒤 어느 mount 의 `..data` 가 바뀌었는지다.
+func (m *secretMounts) changed() bool {
+	diff := false
+	for i, dir := range m.dirs {
+		target, _ := os.Readlink(filepath.Join(dir, "..data"))
+		if target != m.last[i] {
+			m.last[i], diff = target, true
+		}
+	}
+	return diff
 }
