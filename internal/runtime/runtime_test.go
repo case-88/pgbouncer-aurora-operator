@@ -682,3 +682,13 @@ func TestObservedCarriesEveryViewField(t *testing.T) {
 		}
 	}
 }
+
+// tick 하나의 panic 은 그 CR 만 늦게 다시 보게 하고 프로세스를 끝내지 않는다.
+func TestSafeTickRecoversPanic(t *testing.T) {
+	m := &Manager{deps: Deps{Log: logr.Discard()}} // Client 가 nil 이라 tick 첫 줄에서 panic 한다
+	a := &actor{m: m, key: observation.CRKey{Namespace: "db", Name: "orders"}}
+	next, stop := a.safeTick(context.Background())
+	if stop || next != panicBackoff {
+		t.Fatalf("panic tick = (%v, %v), want (%v, false)", next, stop, panicBackoff)
+	}
+}

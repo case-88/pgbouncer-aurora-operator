@@ -3,7 +3,9 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -100,7 +102,7 @@ func (a *actor) run(ctx context.Context) {
 	case <-a.wake:
 	}
 	for ctx.Err() == nil {
-		next, stop := a.tick(ctx)
+		next, stop := a.safeTick(ctx)
 		if stop {
 			return
 		}
@@ -438,4 +440,28 @@ func observed(s *control.Snapshot, v cache.View, epoch uint64) {
 	s.Probes = v.Probes
 	s.Metadata = v.Metadata
 	s.RDS = rdsFor(v.RDS, epoch)
+}
+
+// panicBackoff 는 tick 이 panic 한 뒤 같은 CR 을 다시 보기까지의 간격이다. 같은 입력이면 다시 panic 할 가능성이
+// 높으므로 짧게 두지 않는다. 그동안 다른 CR 의 actor 는 그대로 돈다.
+const panicBackoff = 30 * time.Second
+
+// safeTick 은 CR 하나의 tick panic 이 프로세스를 끝내지 않게 가둔다. 가두지 않으면 리더가 죽고, Lease 를 넘겨받은
+// 복제본이 같은 CR 에서 다시 죽어 두 복제본이 번갈아 crash loop 에 빠진다. controller-runtime 의 RecoverPanic 은
+// Reconcile 경로에만 걸리고 actor goroutine 에는 닿지 않는다.
+func (a *actor) safeTick(ctx context.Context) (next time.Duration, stop bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			log := a.m.deps.Log.WithValues("namespace", a.key.Namespace, "name", a.key.Name)
+			log.Error(fmt.Errorf("panic: %v", r), "tick panicked; retrying later", "stack", string(debug.Stack()), "retryAfter", panicBackoff)
+			if rec := a.m.deps.Recorder; rec != nil {
+				var cr v1alpha1.PgBouncerAurora
+				if err := a.m.deps.Client.Get(ctx, client.ObjectKey{Namespace: a.key.Namespace, Name: a.key.Name}, &cr); err == nil {
+					rec.Eventf(&cr, corev1.EventTypeWarning, "TickPanic", "tick panicked: %v", r)
+				}
+			}
+			next, stop = panicBackoff, false
+		}
+	}()
+	return a.tick(ctx)
 }
