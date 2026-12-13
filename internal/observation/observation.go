@@ -385,3 +385,27 @@ func (g *Generation) Clone() *Generation {
 	c.MemberIPs = maps.Clone(g.MemberIPs)
 	return &c
 }
+
+// Clone 은 회차 하나의 깊은 사본이다. Cluster·Members·Instances·BlueGreen 안의 slice 를 새로 만든다.
+func (r RDSRound) Clone() RDSRound {
+	if r.Cluster != nil {
+		c := *r.Cluster
+		c.Members = slices.Clone(r.Cluster.Members)
+		r.Cluster = &c
+	}
+	r.Instances = slices.Clone(r.Instances)
+	r.BlueGreen.Tasks = slices.Clone(r.BlueGreen.Tasks)
+	r.BlueGreen.Relations = slices.Clone(r.BlueGreen.Relations)
+	r.BlueGreen.TargetInstances = slices.Clone(r.BlueGreen.TargetInstances)
+	return r
+}
+
+// Clone 은 두 회차의 깊은 사본이다.
+func (r RDS) Clone() RDS {
+	r.LatestAttempt = r.LatestAttempt.Clone()
+	if r.LastSuccess != nil {
+		s := r.LastSuccess.Clone()
+		r.LastSuccess = &s
+	}
+	return r
+}

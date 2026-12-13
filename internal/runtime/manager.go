@@ -16,14 +16,17 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observation"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe/cache"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe/pg"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe/rds"
 )
 
-// Deps 는 Manager 가 배선받는 전부다. cmd/manager 가 만든다(§5.15). RDS 는 20단계에서 더한다.
+// Deps 는 Manager 가 배선받는 전부다. cmd/manager 가 만든다(§5.15).
 type Deps struct {
 	Client client.Client // 읽기는 informer cache, 쓰기는 API server
 	Cache  *cache.Cache
 	PG     pg.Deps
-	Clock  Clock
+	// RDS 는 리더 전체에 하나인 중앙 RDS worker 다. 그 Sink 는 Cache 다. nil 이면 RDS 관측이 없다.
+	RDS   *rds.Worker
+	Clock Clock
 	// Options 는 Validate 를 통과한 Manager option 이다.
 	Options config.Manager
 	// ManagerFacts 는 이 Manager Pod 의 image 와 "최신 revision·Ready" 근거다.
@@ -90,6 +93,11 @@ func (m *Manager) Start(ctx context.Context) error {
 	m.ctx = ctx
 	m.accepting = true
 	m.mu.Unlock()
+	var rdsDone chan struct{}
+	if m.deps.RDS != nil {
+		rdsDone = make(chan struct{})
+		go func() { defer close(rdsDone); m.deps.RDS.Run(ctx) }()
+	}
 
 	var list v1alpha1.PgBouncerAuroraList
 	opts := []client.ListOption{}
@@ -109,6 +117,9 @@ func (m *Manager) Start(ctx context.Context) error {
 	m.accepting = false
 	m.mu.Unlock()
 	m.wg.Wait()
+	if rdsDone != nil {
+		<-rdsDone // Run 이 돌아온 뒤에는 cache 에 쓰지 않는다
+	}
 	return nil
 }
 

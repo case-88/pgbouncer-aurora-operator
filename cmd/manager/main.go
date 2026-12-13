@@ -27,6 +27,7 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observation"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe/cache"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe/pg"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe/rds"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/runtime"
 )
 
@@ -113,9 +114,18 @@ func run(opt config.Manager) error {
 
 	clock := observation.RealClock{}
 	facts := &managerFacts{reader: mgr.GetAPIReader(), clock: clock, namespace: podNamespace, name: podName}
+	ctx := ctrl.SetupSignalHandler()
+	api, err := rds.NewAWSAPI(ctx, opt.RDSAPIRegion)
+	if err != nil {
+		return fmt.Errorf("load aws config: %w", err)
+	}
+	obs := cache.New()
 	rt := runtime.New(runtime.Deps{
 		Client: mgr.GetClient(),
-		Cache:  cache.New(),
+		Cache:  obs,
+		RDS: rds.New(api, obs, rds.Config{
+			Interval: opt.RDSAPIInterval, Timeout: opt.RDSAPITimeout, PerSecond: opt.RDSAPIPerSecond,
+		}, clock),
 		PG: pg.Deps{
 			Dialer: pg.PgxDialer{}, Resolver: net.DefaultResolver, Clock: clock, Rand: rand.Float64,
 			Timeout: opt.PostgresTimeout, Lifetime: opt.PostgresConnectInterval,
@@ -133,7 +143,7 @@ func run(opt config.Manager) error {
 		return err
 	}
 	log.Info("starting", "leaderElection", opt.LeaderElect, "watchNamespace", opt.WatchNamespace)
-	return mgr.Start(ctrl.SetupSignalHandler())
+	return mgr.Start(ctx)
 }
 
 // syncedFlag 는 informer 첫 동기화 뒤에 Start 되는 Runnable 이다. 모든 복제본에서 돈다.

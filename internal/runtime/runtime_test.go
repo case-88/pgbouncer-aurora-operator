@@ -488,3 +488,25 @@ func TestCutoverMatchesCurrent(t *testing.T) {
 		t.Fatal("a different target contract must not match")
 	}
 }
+
+func TestRDSForRegistration(t *testing.T) {
+	v := func(latest, last uint64) *observation.RDS {
+		r := &observation.RDS{LatestAttempt: observation.RDSRound{Registration: latest}}
+		if last != 0 {
+			r.LastSuccess = &observation.RDSRound{Registration: last}
+		}
+		return r
+	}
+	if rdsFor(v(1, 1), 2) != nil {
+		t.Fatal("a latest attempt of another registration must not enter the snapshot")
+	}
+	if got := rdsFor(v(2, 1), 2); got == nil || got.LastSuccess != nil {
+		t.Fatalf("a last success of another registration must be cleared: %+v", got)
+	}
+	if got := rdsFor(v(2, 2), 2); got == nil || got.LastSuccess == nil {
+		t.Fatalf("matching registration must pass: %+v", got)
+	}
+	if rdsFor(v(1, 1), 0) != nil || rdsFor(nil, 1) != nil {
+		t.Fatal("no worker or no slot means no RDS")
+	}
+}

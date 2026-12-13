@@ -238,3 +238,38 @@ func TestConcurrentWriteAndLoad(t *testing.T) {
 		t.Fatal("concurrent view mutation leaked")
 	}
 }
+
+func TestRDSKeepsLastSuccess(t *testing.T) {
+	c := New()
+	cr := observation.CRKey{Namespace: "db", Name: "orders"}
+	if v := c.Load(cr); v.RDS != nil {
+		t.Fatal("no slot must load as nil")
+	}
+	t0 := time.Date(2026, 1, 1, 0, 0, 1, 0, time.UTC)
+	ok := observation.RDSRound{Registration: 1, StartedAt: t0, Outcome: observation.RDSSuccess,
+		Cluster:   &observation.Cluster{Identifier: "orders-aurora", Members: []observation.ClusterMember{{Identifier: "i-0"}}},
+		Instances: []observation.Instance{{Identifier: "i-0"}}}
+	c.Put(cr, ok)
+	ok.Cluster.Members[0].Identifier = "mutated" // 게시한 쪽이 뒤에 고쳐도 slot 은 그대로다
+	c.Put(cr, observation.RDSRound{Registration: 1, StartedAt: t0.Add(time.Second), Outcome: observation.RDSFailed, Err: "throttled"})
+	c.Put(cr, observation.RDSRound{Registration: 1, StartedAt: t0.Add(2 * time.Second), Outcome: observation.RDSSkipped})
+
+	v := c.Load(cr)
+	if v.RDS == nil || v.RDS.LatestAttempt.Outcome != observation.RDSSkipped || v.RDS.LastSuccess == nil {
+		t.Fatalf("rds = %+v", v.RDS)
+	}
+	ls := v.RDS.LastSuccess
+	t.Logf("latest=%s/%q lastSuccess=%s cluster=%s", v.RDS.LatestAttempt.Outcome, v.RDS.LatestAttempt.Err, ls.StartedAt.Format("15:04:05"), ls.Cluster.Identifier)
+	if !ls.StartedAt.Equal(t0) || ls.Cluster.Identifier != "orders-aurora" || ls.Cluster.Members[0].Identifier != "i-0" {
+		t.Fatalf("last success = %+v", ls)
+	}
+	// View 를 고쳐도 다음 Load 는 그대로다.
+	v.RDS.LastSuccess.Instances[0].Identifier = "x"
+	if c.Load(cr).RDS.LastSuccess.Instances[0].Identifier != "i-0" {
+		t.Fatal("view mutation leaked into the cache")
+	}
+	c.DeleteCR(cr)
+	if c.Load(cr).RDS != nil {
+		t.Fatal("DeleteCR must remove the RDS slot")
+	}
+}

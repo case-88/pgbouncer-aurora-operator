@@ -20,6 +20,7 @@ import (
 	"github.com/case-88/pgbouncer-aurora-operator/internal/control"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observation"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observe"
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observe/rds"
 )
 
 // actor 는 CR 하나의 tick goroutine 이다. 아래 값은 run 을 도는 goroutine 하나만 만진다.
@@ -84,11 +85,15 @@ func (a *actor) run(ctx context.Context) {
 	}
 }
 
-// cleanup 순서: ① Coordinator.Stop ② (20단계) RDS Unregister ③ cache.DeleteCR ④ done 닫기.
+// cleanup 순서: ① Coordinator.Stop ② RDS Unregister ③ cache.DeleteCR ④ done 닫기.
+// Unregister 가 먼저여야 진행 중 RDS 회차가 지운 slot 을 되살리지 않는다.
 // ⑤ actors 에서 자기 삭제는 spawnLocked 의 goroutine 이 한다.
 func (a *actor) cleanup() {
 	if a.co != nil {
 		a.co.Stop()
+	}
+	if a.m.deps.RDS != nil {
+		a.m.deps.RDS.Unregister(a.key)
 	}
 	a.m.deps.Cache.DeleteCR(a.key)
 	close(a.done)
@@ -120,10 +125,21 @@ func (a *actor) tick(ctx context.Context) (time.Duration, bool) {
 	// 2 Merge·SpecFacts
 	in, rejects := apply.Merge(&cr)
 
-	// 3 rds.Register·sched.Set 은 20·24단계에서 채운다.
+	// 4 에서 쓰는 status 사실을 먼저 읽는다. 3 의 Blue/Green 등록이 활성 전환을 본다.
+	cur, col := fromStatus(cr.Status)
+	opts := apply.SpecFacts(in)
+
+	// 3 rds.Register. sched.Set 은 24단계에서 채운다.
+	// 끝나지 않은 Blue/Green 전환이 있으면 spec 이 기능을 꺼도 관측을 이어 간다(D-85).
+	var epoch uint64
+	if m.deps.RDS != nil {
+		epoch = m.deps.RDS.Register(a.key, rds.Registration{
+			Cluster:          opts.ClusterName,
+			BlueGreenEnabled: opts.BlueGreenEnabled || (cur.Active() && cur.Transition == control.TransitionBlueGreen),
+		})
+	}
 
 	// 4 Snapshot 조립
-	cur, col := fromStatus(cr.Status)
 	view := m.deps.Cache.Load(a.key)
 	a.updateFirstSeen(view.Discovery)
 	snap := control.Snapshot{
@@ -136,7 +152,7 @@ func (a *actor) tick(ctx context.Context) (time.Duration, bool) {
 			Deleting:     !cr.DeletionTimestamp.IsZero(),
 			SpecRejected: rejects,
 		},
-		Options:         apply.SpecFacts(in),
+		Options:         opts,
 		ContractVersion: contract.Version,
 		Timing:          m.timing,
 		Transition:      cur,
@@ -145,6 +161,7 @@ func (a *actor) tick(ctx context.Context) (time.Duration, bool) {
 		Probes:          view.Probes,
 		FirstSeen:       maps.Clone(a.firstSeen),
 		Kubernetes:      readKubernetes(ctx, m.deps.Client, &cr, in),
+		RDS:             rdsFor(view.RDS, epoch),
 	}
 	if m.deps.ManagerFacts != nil {
 		snap.Manager = m.deps.ManagerFacts(ctx)
@@ -205,7 +222,10 @@ func (a *actor) tick(ctx context.Context) (time.Duration, bool) {
 		a.co.Sync(plan)
 	}
 
-	// 16 RefreshRDS 는 20단계에서 채운다.
+	// 16 status 커밋이 성공한 뒤에만 당긴다. 기다리지 않는다.
+	if m.deps.RDS != nil && !d.RefreshRDS.IsZero() {
+		m.deps.RDS.Refresh(a.key, d.RefreshRDS)
+	}
 
 	// 17 다음 tick
 	return m.nextOr(d.NextTick), false
@@ -320,4 +340,16 @@ func (a *actor) recordConditionChanges(cr *v1alpha1.PgBouncerAurora, prev, next 
 		}
 		rec.Eventf(cr, kind, c.Reason, "%s=%s: %s", c.Type, c.Status, msg)
 	}
+}
+
+// rdsFor 는 cache 의 RDS 사본을 이번 등록 번호로 거른다(§5.13 4단계). 최근 회차가 다른 번호면 넣지 않고,
+// 마지막 성공만 다른 번호면 그것만 비운다. cache 에서 지우지는 않는다.
+func rdsFor(v *observation.RDS, epoch uint64) *observation.RDS {
+	if v == nil || epoch == 0 || v.LatestAttempt.Registration != epoch {
+		return nil
+	}
+	if v.LastSuccess != nil && v.LastSuccess.Registration != epoch {
+		v.LastSuccess = nil
+	}
+	return v
 }

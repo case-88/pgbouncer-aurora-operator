@@ -6,6 +6,7 @@ import "github.com/case-88/pgbouncer-aurora-operator/internal/observation"
 type View struct {
 	Discovery map[observation.Lane]observation.Discovery
 	Probes    map[observation.ProbeKey]observation.Probe
+	RDS       *observation.RDS // 그 CR 에 RDS slot 이 없으면 nil
 }
 
 // Load 는 잠금 아래에서 slot 참조만 모으고, 잠금을 놓은 뒤 깊이 복사한다.
@@ -20,6 +21,7 @@ func (c *Cache) Load(cr observation.CRKey) View {
 	for k, s := range c.probe[cr] {
 		probes[k] = s
 	}
+	rds := c.rds[cr]
 	c.mu.Unlock()
 
 	v := View{
@@ -31,6 +33,10 @@ func (c *Cache) Load(cr observation.CRKey) View {
 	}
 	for k, s := range probes {
 		v.Probes[k] = s.Value()
+	}
+	if rds != nil {
+		r := rds.Value()
+		v.RDS = &r
 	}
 	return v
 }

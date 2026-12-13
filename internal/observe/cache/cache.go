@@ -12,6 +12,7 @@ type Cache struct {
 	mu        sync.Mutex
 	discovery map[observation.CRKey]map[observation.Lane]*DiscoverySlot
 	probe     map[observation.CRKey]map[observation.ProbeKey]*ProbeSlot
+	rds       map[observation.CRKey]*RDSSlot
 }
 
 // New 는 빈 캐시를 만든다.
@@ -19,6 +20,7 @@ func New() *Cache {
 	return &Cache{
 		discovery: map[observation.CRKey]map[observation.Lane]*DiscoverySlot{},
 		probe:     map[observation.CRKey]map[observation.ProbeKey]*ProbeSlot{},
+		rds:       map[observation.CRKey]*RDSSlot{},
 	}
 }
 
@@ -92,4 +94,5 @@ func (c *Cache) DeleteCR(cr observation.CRKey) {
 	defer c.mu.Unlock()
 	delete(c.discovery, cr)
 	delete(c.probe, cr)
+	delete(c.rds, cr)
 }
