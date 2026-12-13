@@ -40,7 +40,15 @@ deploy-manifests: ## CRD 와 Manager 를 설치한다(server-side apply, CRD 크
 	kubectl apply --server-side -f deploy/crd.yaml
 	sed 's#image: IMAGE#image: $(IMAGE)#' deploy/manager.yaml | kubectl apply -f -
 
-# AWS Emulator 를 상대로 RDS 어댑터·회차를 돌린다. emulator 를 띄우고 AWS_ENDPOINT_URL 등을 맞춘 뒤 실행한다.
+.PHONY: emulator-up
+emulator-up: ## AWS Emulator 컨테이너를 127.0.0.1:9297 에 띄운다
+	docker build -q -t aws-emulator hack/aws-emulator
+	mkdir -p $$HOME/.aws/emulator
+	docker run -d --rm --name awsemu --memory=2g -p 127.0.0.1:9297:9297 -v "$$HOME/.aws/emulator:/home/emulator/.aws/emulator" aws-emulator -b 0.0.0.0 -p 9297 -t off
+
 .PHONY: test-emulator
-test-emulator:
+test-emulator: ## emulator-up 으로 띄운 AWS Emulator 를 상대로 RDS 어댑터·회차를 돌린다
+	AWS_PROFILE= AWS_ENDPOINT_URL=https://127.0.0.1:9297 AWS_CA_BUNDLE=$$HOME/.aws/emulator/9297/ca.pem AWS_REGION=us-east-1 \
+	AWS_ACCESS_KEY_ID=$$(awk -F" = " "/aws_access_key_id/{print \$$2}" $$HOME/.aws/emulator/9297/emulator_credentials) \
+	AWS_SECRET_ACCESS_KEY=$$(awk -F" = " "/aws_secret_access_key/{print \$$2}" $$HOME/.aws/emulator/9297/emulator_credentials) \
 	go test -tags emulator -count=1 -run Emulator ./internal/observe/rds/
