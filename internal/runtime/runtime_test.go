@@ -692,3 +692,30 @@ func TestSafeTickRecoversPanic(t *testing.T) {
 		t.Fatalf("panic tick = (%v, %v), want (%v, false)", next, stop, panicBackoff)
 	}
 }
+
+// 표시 내용이 같으면 lastObserved 를 고정해 status 가 tick 마다 달라지지 않게 한다. 내용이 바뀌거나 heartbeat 가
+// 지나면 새 시각을 쓴다.
+func TestLastObservedHeldWhileReportUnchanged(t *testing.T) {
+	t0 := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	out := control.StatusOut{Report: control.Report{Writer: "w", Gate: control.GateOpen, LastObserved: t0}}
+	first, _ := toStatus(out, nil, v1alpha1.PgBouncerAuroraStatus{}, 1, t0)
+
+	out.Report.LastObserved = t0.Add(time.Second)
+	same, _ := toStatus(out, nil, first, 1, t0.Add(time.Second))
+	if !statusEqual(first, same) {
+		t.Fatalf("an unchanged report must keep the status identical: %v -> %v", first.Report.LastObserved, same.Report.LastObserved)
+	}
+
+	out.Report.Writer = "w2"
+	changed, _ := toStatus(out, nil, first, 1, t0.Add(time.Second))
+	if !changed.Report.LastObserved.Time.Equal(t0.Add(time.Second)) {
+		t.Fatalf("a changed report must carry the new time: %v", changed.Report.LastObserved)
+	}
+
+	out.Report.Writer = "w"
+	out.Report.LastObserved = t0.Add(reportHeartbeat)
+	beat, _ := toStatus(out, nil, first, 1, t0.Add(reportHeartbeat))
+	if !beat.Report.LastObserved.Time.Equal(t0.Add(reportHeartbeat)) {
+		t.Fatalf("the heartbeat must refresh the time: %v", beat.Report.LastObserved)
+	}
+}

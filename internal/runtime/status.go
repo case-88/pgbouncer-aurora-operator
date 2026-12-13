@@ -230,6 +230,7 @@ func toStatus(out control.StatusOut, cutover map[control.PgBouncerGroup][]byte, 
 	}
 	st.Collect = collectToStatus(out.Collect, cutover, prev)
 	st.Report = reportToStatus(out.Report)
+	keepLastObserved(st.Report, prev.Report, now)
 	var trimmed []string
 	st.Conditions, trimmed = conditionsToStatus(out.Conditions, prev.Conditions, generation, now)
 	return st, trimmed
@@ -476,3 +477,21 @@ func cloneStringSlices(m map[string][]string) map[string][]string {
 }
 
 var errNoCredentials = errors.New("manager secret has no admin_username/admin_password")
+
+// reportHeartbeat 는 표시 내용이 그대로일 때 lastObserved 만 새로 쓰는 간격이다.
+const reportHeartbeat = time.Minute
+
+// keepLastObserved 는 표시 내용이 직전과 같으면 lastObserved 를 직전 값으로 둔다. tick 시각을 매번 쓰면 status 가
+// 매 tick 달라져(평시 초당 1회, 전환 중 초당 10회) CR 마다 실제 etcd 쓰기와 watch 사건이 생긴다. 내용이 같은
+// 커밋은 API server 가 etcd 쓰기를 건너뛰므로(5.13 "왜 같은 내용도 커밋하나요") 이 값만 고정하면 그 전제가 선다.
+// 살아 있음을 보이도록 reportHeartbeat 마다 한 번은 새 시각을 쓴다.
+func keepLastObserved(cur, prev *v1alpha1.ReportStatus, now time.Time) {
+	if cur == nil || prev == nil || prev.LastObserved == nil || now.Sub(prev.LastObserved.Time) >= reportHeartbeat {
+		return
+	}
+	a, b := *cur, *prev
+	a.LastObserved, b.LastObserved = nil, nil
+	if equality.Semantic.DeepEqual(a, b) {
+		cur.LastObserved = prev.LastObserved.DeepCopy()
+	}
+}
