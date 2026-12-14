@@ -250,7 +250,7 @@ A complete example is in [`deploy/example-cr.yaml`](deploy/example-cr.yaml). Def
 | Field | Default | Description |
 |---|---|---|
 | `image` | — | PgBouncer image. See [Requirements](#requirements). |
-| `config.pgbouncer` / `databases` / `users` | — | The three INI sections. Keys the operator owns (`auth_file`, `load_balance_hosts`, `server_round_robin`, and each database's `host`, `port`, `load_balance_hosts`) are rejected, `[databases]` needs at least one entry, and `listen_port` must be a plain decimal. |
+| `config.pgbouncer` / `databases` / `users` | — | The three INI sections. Keys the operator owns (`auth_file`, `conffile`, `load_balance_hosts`, `server_round_robin`, and each database's `host`, `port`, `load_balance_hosts`) are rejected, `[databases]` needs at least one entry, `listen_port` must be a plain decimal, and names, keys and values may not contain line breaks or NUL. |
 | `replicas`, `resources`, `affinity`, `tolerations`, `nodeSelector`, probes, `env`, `volumes`, `sidecars`, … | `replicas: 1` | Workload settings shared by every group. |
 | `podDisruptionBudget` | — | One PDB per group when set. |
 | `writer`, `reader` | — | Per-role overrides (`replicas`, `resources`, `config`, …). `reader.enabled` (default `true`) turns the default reader group on or off. |
