@@ -42,6 +42,9 @@ type bgEnv struct {
 	// greenGone: 이름 교체로 green member 의 신원이 바뀌어 target probe 가 모두 도달 실패다. 그 전에 본 마지막 응답은
 	// 읽기 전용이었다(steady 전).
 	greenGone bool
+	// tempNames: source cluster endpoint 가 이름 교체 전의 green 을 가리킨다. source current 의 member 가 green 임시
+	// 이름이고, 그 이름 좌표는 green member 에 닿는다(라이브 관측 2026-12-14).
+	tempNames bool
 }
 
 func targetInstances(ids []string) []observation.Instance {
@@ -108,10 +111,19 @@ func (e *bgEnv) snapshot() Snapshot {
 		}
 		cur.MemberIPs[host(id)] = observation.MemberIP{Address: ip}
 	}
-	src.Current = &cur
-	start := *src.Current
+	start := cur
 	start.MemberIPs = startIPs
 	src.Start = &start
+	if e.tempNames {
+		cur.Topology = observation.Topology{Writer: e.green[0], WriterCount: 1, Readers: e.green[1:], Port: 5432,
+			Endpoints: map[string]string{}}
+		cur.MemberIPs = map[string]observation.MemberIP{}
+		for i, id := range e.green {
+			cur.Topology.Endpoints[id] = host(id)
+			cur.MemberIPs[host(id)] = observation.MemberIP{Address: e.gip(i)}
+		}
+	}
+	src.Current = &cur
 	s.Discovery[observation.LaneSource] = src
 
 	// target: green topology 와 IP.
@@ -152,6 +164,11 @@ func (e *bgEnv) snapshot() Snapshot {
 		ro := i > 0 || !e.greenWritable
 		probe(observation.LaneTarget, id, observation.CoordinateIP, e.gip(i), id, id, ro)
 		probe(observation.LaneTarget, id, observation.CoordinateName, host(id), id, id, ro)
+	}
+	if e.tempNames {
+		for i, id := range e.green {
+			probe(observation.LaneSource, id, observation.CoordinateName, host(id), id, id, i > 0 || !e.greenWritable)
+		}
 	}
 	for i, id := range blue {
 		ro := i > 0 || e.blueLocked
@@ -952,6 +969,29 @@ func TestBlueGreenUnknownNameCoordinateWaits(t *testing.T) {
 	e.nameUnknown = false
 	if d := e.step(t, true); phaseOf(d) != "Settle/Started" {
 		t.Fatalf("known coordinate hands over: %s", phaseOf(d))
+	}
+}
+
+// 전환 직후 source cluster endpoint 가 이름 교체 전의 green 을 가리키면 source current 의 member 가 green 임시
+// 이름이다. 그 이름은 곧 사라지므로 표준 이름으로 인계하지 않고 target IP 게시에 머문다. 원래 이름이 green 을
+// 가리키게 되면 그때 인계한다(D-126).
+func TestBlueGreenTemporaryNamesDoNotHandOver(t *testing.T) {
+	e := newBG()
+	twoWayToResumeDone(t, e)
+	e.tempNames = true
+	for i := 0; i < 3; i++ {
+		d := e.step(t, true)
+		if phaseOf(d) != "Resume/Done" || d.Status.Transition.Exit != "" {
+			t.Fatalf("temporary green names must not hand over: %s exit=%q publish=%+v", phaseOf(d), d.Status.Transition.Exit, d.Publish)
+		}
+	}
+	e.tempNames, e.handedOver = false, true
+	d := e.step(t, true)
+	if phaseOf(d) != "Settle/Started" {
+		t.Fatalf("original names hand over: %s", phaseOf(d))
+	}
+	if p := d.Publish[writerGroup]; len(p.Hosts) != 1 || p.Hosts[0] != host(e.w.writer) {
+		t.Fatalf("writer must get its original name: %+v", p)
 	}
 }
 

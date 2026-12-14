@@ -340,13 +340,23 @@ func targetIPs(t Tick, g PgBouncerGroup, inList map[string]bool) (hosts []string
 func canonicalHandover(t Tick, groups []PgBouncerGroup) (hosts map[PgBouncerGroup][]string, ok bool) {
 	ev := t.Evidence
 	if !ev.DiscoveryLive || !ev.SourceCurrentFresh || !ev.TargetCurrentFresh || ev.SourceCurrent == nil ||
-		ev.Target == nil || ev.Target.Current == nil {
+		ev.SourceStart == nil || ev.Target == nil || ev.Target.Current == nil {
 		return nil, false
 	}
 	src, tgt := ev.SourceCurrent, ev.Target.Current
+	// 표준 이름은 준비 때 고정한 source start generation 의 hostname 이다. 전환 직후 source cluster endpoint 는
+	// 이름 교체가 끝나기 전의 green 을 가리켜, source current 에 green 임시 이름이 member 로 나온다. 그 이름은
+	// 잠시 뒤 사라지므로 표준 이름으로 게시하지 않는다(5.11b 위험 표 "임시 이름을 최종 backend로 남기면", D-126).
+	canonical := make(map[string]bool, len(ev.SourceStart.Topology.Endpoints))
+	for _, h := range ev.SourceStart.Topology.Endpoints {
+		canonical[h] = true
+	}
 	// ④ IP 하나에 source 이름 하나, target member 하나일 때만 짝을 짓는다.
 	srcByIP := map[string][]string{}
 	for _, h := range src.Topology.Endpoints {
+		if !canonical[h] {
+			continue
+		}
 		if ip := src.MemberIPs[h].Address; ip != "" {
 			srcByIP[ip] = append(srcByIP[ip], h)
 		}
