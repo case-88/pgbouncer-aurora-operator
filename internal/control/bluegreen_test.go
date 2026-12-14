@@ -42,6 +42,8 @@ type bgEnv struct {
 	// greenGone: 이름 교체로 green member 의 신원이 바뀌어 target probe 가 모두 도달 실패다. 그 전에 본 마지막 응답은
 	// 읽기 전용이었다(steady 전).
 	greenGone bool
+	// writerIPUnknown: green writer 의 IP 좌표 probe 결과가 아직 없다.
+	writerIPUnknown bool
 	// staleWriterDNS: 이름 교체 직후 target writer member 의 이름이 아직 옛 blue writer IP 로 풀린다. 그 IP 좌표는
 	// blue 의 -old1 신원으로 답한다(라이브 관측 2026-12-14 03:52:57).
 	staleWriterDNS bool
@@ -172,7 +174,9 @@ func (e *bgEnv) snapshot() Snapshot {
 		if i == 0 && e.staleWriterDNS {
 			ident = e.w.writer + "-old1"
 		}
-		probe(observation.LaneTarget, id, observation.CoordinateIP, e.gip(i), id, ident, ro)
+		if !(i == 0 && e.writerIPUnknown) {
+			probe(observation.LaneTarget, id, observation.CoordinateIP, e.gip(i), id, ident, ro)
+		}
 		probe(observation.LaneTarget, id, observation.CoordinateName, host(id), id, id, ro)
 	}
 	if e.tempNames {
@@ -1031,6 +1035,32 @@ func TestBlueGreenRefreshRejectsUnverifiedTargetIP(t *testing.T) {
 	}
 	if got := e.w.transition.BlueGreen.TargetIPPublished[writerGroup]; len(got.Hosts) != 1 || got.Hosts[0] != before.Hosts[0] {
 		t.Fatalf("writer target IP must stay %v: %+v", before.Hosts, got)
+	}
+}
+
+// 1차 점프도 green writer IP 가 그 신원으로 답한 뒤에만 나간다. 결과가 없는 동안은 PAUSE 를 걸지 않고 입구에 머물며
+// 실패로 세지 않는다. 결과가 생기면 그 tick 에 뛴다(D-127).
+func TestBlueGreenFirstJumpWaitsForVerifiedWriterIP(t *testing.T) {
+	e := newBG()
+	e.step(t, true)
+	e.status = observation.SwitchInitiated
+	e.step(t, true)
+	e.status, e.blueLocked, e.writerIPUnknown = observation.SwitchInProgress, true, true
+	for i := 0; i < 2; i++ {
+		d := e.step(t, true)
+		if c := d.Status.Transition; c == nil || c.Phase == PhaseSwitch || c.Exit != "" {
+			t.Fatalf("no jump without a verified writer IP: %s exit=%v", phaseOf(d), c)
+		}
+		for g, p := range d.Publish {
+			if p.Mode.Pauses() {
+				t.Fatalf("group %s must not be paused before the jump: %+v", g, p)
+			}
+		}
+	}
+	e.writerIPUnknown = false
+	d := e.step(t, true)
+	if phaseOf(d) != "Switch/Started" || !d.Publish[writerGroup].Mode.Pauses() || d.Publish[writerGroup].Hosts[0] != greenIP(0) {
+		t.Fatalf("verified writer IP jumps: %s %+v", phaseOf(d), d.Publish[writerGroup])
 	}
 }
 
