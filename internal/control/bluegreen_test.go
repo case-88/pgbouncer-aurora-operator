@@ -19,6 +19,8 @@ type bgEnv struct {
 	from   observation.Lane
 	// greenWritable: green writer 가 쓰기 가능하다. blueLocked: blue writer 가 읽기 전용이다.
 	greenWritable, blueLocked bool
+	// noSuspend·noDrop: suspendBlueWriteConnections·dropBlueConnections 를 끈다(기본은 둘 다 켜짐).
+	noSuspend, noDrop bool
 	// handedOver: source 표준 이름이 green IP 로 resolve 되고 그 이름 probe 가 green member 에 닿는다.
 	handedOver bool
 	deployment bool // RDS 가 배포를 확인했다. false 면 "없음" 을 성공적으로 답한다
@@ -137,7 +139,7 @@ func (e *bgEnv) snapshot() Snapshot {
 	s.Collect = e.collect
 	s.Options.BlueGreenEnabled = true
 	s.Options.SwitchTimeout, s.Options.SwitchResumeTimeout = 2*time.Minute, 30*time.Second
-	s.Options.SuspendBlueWriteConnections, s.Options.DropBlueConnections = true, true
+	s.Options.SuspendBlueWriteConnections, s.Options.DropBlueConnections = !e.noSuspend, !e.noDrop
 	s.Timing.MetadataFunction = "rds_tools.show_topology"
 	s.Timing.MetadataInterval, s.Timing.MetadataPrepared, s.Timing.MetadataFast = time.Minute, time.Second, 100*time.Millisecond
 
@@ -1611,5 +1613,50 @@ func TestBlueGreenSettleWaitsForRenames(t *testing.T) {
 	e.renamed = map[int]bool{0: true, 1: true}
 	if d = e.step(t, true); phaseOf(d) != "Settle/Done" {
 		t.Fatalf("all renamed: %s", phaseOf(d))
+	}
+}
+
+// 1차 점프의 적용 방법은 green writer 상태와 두 옵션의 조합으로 정해진다(5.11b 5.2 표). reader 그룹에는 PAUSE 를 주지 않고,
+// PAUSE 를 건 경로만 RESUME 의무를 남긴다.
+func TestBlueGreenSwitchModeMatrix(t *testing.T) {
+	cases := []struct {
+		name           string
+		greenWritable  bool
+		suspend, drop  bool
+		writer, reader Mode
+	}{
+		{"locked/none", false, false, false, ModeReload, ModeReload},
+		{"locked/drop", false, false, true, ModeReloadKill, ModeReloadKill},
+		{"locked/suspend", false, true, false, ModePauseReloadResume, ModeReload},
+		{"locked/suspend+drop", false, true, true, ModePauseReloadKillResume, ModeReloadKill},
+		{"writable/suspend", true, true, false, ModeReload, ModeReload},
+		{"writable/suspend+drop", true, true, true, ModeReloadKill, ModeReloadKill},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newBG()
+			e.noSuspend, e.noDrop = !tc.suspend, !tc.drop
+			e.step(t, true)
+			e.status, e.greenWritable = observation.SwitchInitiated, tc.greenWritable
+			e.step(t, true)
+			e.status, e.blueLocked = observation.SwitchInProgress, !tc.greenWritable
+			var d Decision
+			for i := 0; i < 3; i++ {
+				if d = e.step(t, true); phaseOf(d) == "Switch/Started" {
+					break
+				}
+			}
+			if phaseOf(d) != "Switch/Started" {
+				t.Fatalf("no first jump: %s", phaseOf(d))
+			}
+			w, r := d.Publish[writerGroup], d.Publish[defaultReaderGroup]
+			if w.Mode != tc.writer || r.Mode != tc.reader {
+				t.Fatalf("modes writer=%s reader=%s, want %s %s", w.Mode, r.Mode, tc.writer, tc.reader)
+			}
+			b := d.Status.Transition.BlueGreen
+			if b.ResumeObligation != tc.writer.Pauses() || b.OneShot != !tc.writer.Pauses() {
+				t.Fatalf("oneShot=%v resumeObligation=%v for %s", b.OneShot, b.ResumeObligation, tc.writer)
+			}
+		})
 	}
 }
