@@ -1,0 +1,13 @@
+PgBouncerAurora {{ include "pgbouncer-aurora.name" . }} in namespace {{ .Release.Namespace }}.
+{{- if eq .Values.secrets.manager.source "existing" }}
+
+Secret {{ include "pgbouncer-aurora.managerSecretName" . }} must exist with admin_username, admin_password, stats_username and stats_password.
+{{- end }}
+{{- if eq .Values.secrets.user.source "existing" }}
+Secret {{ include "pgbouncer-aurora.userSecretName" . }} should hold userlist.txt; without it only the manager accounts can log in.
+{{- end }}
+
+Applications connect to {{ include "pgbouncer-aurora.name" . }}-writer and {{ include "pgbouncer-aurora.name" . }}-reader in this namespace.
+Conditions:
+
+  kubectl -n {{ .Release.Namespace }} get pgbounceraurora {{ include "pgbouncer-aurora.name" . }} -o jsonpath='{.status.conditions}'

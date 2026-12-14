@@ -1,0 +1,79 @@
+# PgBouncerAurora name. Empty means the release name. Group objects are named after it
+# (<name>-writer, <name>-reader, <name>-reader-<key>).
+name: ""
+# Extra labels and annotations on the PgBouncerAurora object.
+labels: {}
+annotations: {}
+
+# The two Secrets the resource names in spec.secrets. Each has a source:
+#   existing        the Secret is created outside this chart (recommended for production)
+#   create          this chart creates it from the values below. The values are stored in plain text
+#                   in your values files and in the Helm release history: development only
+#   externalSecret  this chart renders an external-secrets.io ExternalSecret that creates it
+secrets:
+  manager:
+    # spec.secrets.manager. Empty means <name>-manager.
+    name: ""
+    source: existing
+    # Every key is required with source create. The Manager uses admin_* for discovery and probes;
+    # the Agent uses both accounts on PgBouncer's admin console.
+    data:
+      admin_username: ""
+      admin_password: ""
+      stats_username: ""
+      stats_password: ""
+    # Remote secret for each key with source externalSecret. property selects a field of a structured
+    # remote secret; leave it empty to take the whole value.
+    remoteRefs:
+      admin_username: { key: "", property: "" }
+      admin_password: { key: "", property: "" }
+      stats_username: { key: "", property: "" }
+      stats_password: { key: "", property: "" }
+  user:
+    # spec.secrets.user, the PgBouncer userlist.txt. Empty means <name>-user.
+    name: ""
+    # The sources above, or none: spec.secrets.user is left out and only the manager accounts can log in.
+    source: existing
+    # userlist.txt content with source create.
+    userlist: ""
+    # Remote secret holding the userlist.txt content with source externalSecret.
+    remoteRef: { key: "", property: "" }
+
+# Settings shared by the ExternalSecrets that source externalSecret renders.
+externalSecret:
+  apiVersion: external-secrets.io/v1
+  refreshInterval: 1h
+  secretStoreRef:
+    name: ""
+    kind: SecretStore
+
+agentRBAC:
+  # ServiceAccount pgbouncer-aurora-agent with its Role and RoleBinding (deploy/agent-rbac.yaml).
+  # PgBouncer Pods always run as this ServiceAccount, and it is shared by every PgBouncerAurora in the
+  # namespace: when several releases share a namespace, keep this true in exactly one of them and keep
+  # that release installed while the others exist.
+  create: true
+
+# spec of the PgBouncerAurora, written exactly as in the resource (README "Configuration",
+# deploy/example-cr.yaml). spec.secrets is filled from `secrets` above and cannot be set here.
+# Fields left out take the CRD defaults.
+spec:
+  discovery:
+    # Aurora cluster identifier. Required.
+    clusterName: ""
+    # Endpoint domain without the cluster prefix, e.g. abc123.ap-northeast-2.rds.amazonaws.com. Required.
+    endpointDomain: ""
+    sslMode: require
+  pgbouncer:
+    # 1.25.2 is the baseline and 1.25.0 the minimum. Pin it by digest after checking pgbouncer --version.
+    image: ghcr.io/cloudnative-pg/pgbouncer:1.25.2
+    replicas: 2
+    config:
+      pgbouncer:
+        pool_mode: transaction
+        listen_port: "6432"
+        # Recommended. With PgBouncer's default 15, a failed login to the old writer delays connections
+        # to the new writer after a failover, and RELOAD does not reset that wait.
+        server_login_retry: "1"
+      databases:
+        "*": {}

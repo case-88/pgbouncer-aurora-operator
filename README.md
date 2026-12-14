@@ -23,6 +23,7 @@ The names your applications use never change. Only the path behind them does —
   - [Failover reference measurements](#failover-reference-measurements)
 - [Requirements](#requirements)
 - [Installation](#installation)
+  - [Install with Helm](#install-with-helm)
 - [Configuration](#configuration)
   - [PgBouncerAurora resource](#pgbounceraurora-resource)
   - [Secrets](#secrets)
@@ -204,6 +205,7 @@ postgresql://orders-reader.db.svc.cluster.local:6432/app
 | Docker Buildx | Recent BuildKit, for `make image` |
 | kubectl | Matching your cluster |
 | `controller-gen`, `setup-envtest` | Pinned as Go tools in `go.mod`; no separate install |
+| Helm, yq | Helm 4 and yq v4, for `make helm-check` |
 
 ## Installation
 
@@ -257,6 +259,28 @@ kubectl -n db create secret generic orders-user --from-file=userlist.txt
 kubectl apply -f deploy/example-cr.yaml   # edit images, cluster name and endpoint domain first
 kubectl -n db get pgbounceraurora orders -o jsonpath='{.status.conditions}' | jq
 ```
+
+### Install with Helm
+
+The charts under [`charts/`](charts/) install the same objects as the steps above.
+
+| Chart | Installs |
+|---|---|
+| `pgbouncer-aurora-crds` | The CRD, copied from `deploy/crd.yaml`. It is a regular template, so `helm upgrade` updates the schema, and `helm uninstall` leaves the CRD in place unless `resourcePolicy.keep=false`. |
+| `pgbouncer-aurora-operator` | The Manager: ServiceAccount, ClusterRole, Deployment and PodDisruptionBudget. `agentAdmissionPolicy.enabled=true` adds the optional admission policy from step 2, under the same precondition. |
+| `pgbouncer-aurora` | One `PgBouncerAurora`, the Agent ServiceAccount and Role of its namespace (step 3), and optionally its Secrets, created from values or through an external-secrets.io `ExternalSecret`. |
+
+```bash
+helm install pgbouncer-aurora-crds charts/pgbouncer-aurora-crds
+helm install pgbouncer-aurora-operator charts/pgbouncer-aurora-operator \
+  --namespace pgbouncer-aurora-system --create-namespace \
+  --set image.repository=<registry>/pgbouncer-aurora-operator --set image.tag=<tag>
+helm install orders charts/pgbouncer-aurora --namespace db \
+  --set spec.discovery.clusterName=orders-aurora \
+  --set spec.discovery.endpointDomain=abc123.ap-northeast-2.rds.amazonaws.com
+```
+
+The instance chart's `spec` value is the resource's `spec` as described in [Configuration](#configuration); the chart fills in `spec.secrets` from `secrets.manager` and `secrets.user`. By default both Secrets already exist, named `<release>-manager` and `<release>-user` (step 4). Install one release per `PgBouncerAurora`. The Agent ServiceAccount belongs to the namespace, so when several releases share one, set `agentRBAC.create=false` on all but one of them.
 
 ## Configuration
 
@@ -377,6 +401,7 @@ It returns `503` until the first snapshot is taken, so "no CRs" and "not read ye
 make build      # bin/manager and bin/agent
 make test       # go vet + go test -race, with envtest wired in
 make check      # generate + test + diagram check + "generated files are committed"
+make helm-check # lint the charts and compare their default render with deploy/
 make image IMAGE=… PLATFORM=linux/arm64
 ```
 

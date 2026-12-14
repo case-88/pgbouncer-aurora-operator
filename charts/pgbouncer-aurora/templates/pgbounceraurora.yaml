@@ -1,0 +1,21 @@
+apiVersion: pgbouncer-aurora.io/v1alpha1
+kind: PgBouncerAurora
+metadata:
+  name: {{ include "pgbouncer-aurora.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pgbouncer-aurora.labels" . | nindent 4 }}
+    {{- with .Values.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  secrets:
+    manager: {{ include "pgbouncer-aurora.managerSecretName" . }}
+    {{- if ne .Values.secrets.user.source "none" }}
+    user: {{ include "pgbouncer-aurora.userSecretName" . }}
+    {{- end }}
+  {{- toYaml .Values.spec | nindent 2 }}

@@ -1,0 +1,11 @@
+The Manager runs as Deployment {{ include "pgbouncer-aurora-operator.fullname" . }} in namespace {{ .Release.Namespace }}.
+
+This chart installs neither the CRD (chart pgbouncer-aurora-crds) nor any PgBouncerAurora (chart pgbouncer-aurora).
+Every namespace that holds a PgBouncerAurora also needs the Agent ServiceAccount and Role, which the
+pgbouncer-aurora chart creates by default.
+
+The status screen is served by every replica on the metrics port. It exposes CR, instance and Pod
+names, so the chart puts no Service in front of it:
+
+  kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ include "pgbouncer-aurora-operator.fullname" . }} 8080:8080
+  curl -s localhost:8080/status

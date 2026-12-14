@@ -1,0 +1,17 @@
+# Both Secrets created by the chart from values (development mode).
+secrets:
+  manager:
+    source: create
+    data:
+      admin_username: pgbouncer_admin
+      admin_password: admin-secret
+      stats_username: pgbouncer_stats
+      stats_password: stats-secret
+  user:
+    source: create
+    userlist: |
+      "app" "SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy"
+spec:
+  discovery:
+    clusterName: orders-aurora
+    endpointDomain: abc.ap-northeast-2.rds.amazonaws.com

@@ -1,0 +1,5 @@
+resourcePolicy:
+  # Keep the CRD when this release is uninstalled (helm.sh/resource-policy: keep).
+  # Deleting the CRD deletes every PgBouncerAurora, and through owner references
+  # every Deployment, Service, ConfigMap and PodDisruptionBudget the operator made for them.
+  keep: true

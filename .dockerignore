@@ -5,3 +5,5 @@ hack/diagrams.py
 hack/diagrams.sh
 test
 *.md
+charts
+.github

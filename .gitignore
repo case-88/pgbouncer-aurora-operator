@@ -10,6 +10,7 @@
 # 빌드 산출물. Makefile 은 go run 을 쓰므로 이 파일이 있을 이유가 없다.
 /trimcrd
 /.*/
+!/.github/
 bin/
 /manager
 /agent

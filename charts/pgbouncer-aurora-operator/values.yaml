@@ -1,0 +1,99 @@
+# Manager replicas. Leader election lets one replica change the cluster; the others wait and serve /status.
+replicaCount: 2
+
+image:
+  # The Manager image also holds /agent. A PgBouncerAurora whose spec.agent.image is empty runs the
+  # Agent from the image the leading Manager runs.
+  repository: quay.io/case-88/pgbouncer-aurora-operator
+  # Empty means the chart appVersion.
+  tag: ""
+  # Empty leaves the Kubernetes default.
+  pullPolicy: ""
+
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  # Empty means the release fullname. Required when create is false.
+  name: ""
+  # On EKS, bind an IAM role that carries deploy/iam-policy.json through IRSA:
+  #   eks.amazonaws.com/role-arn: arn:aws:iam::<account>:role/<role>
+  annotations: {}
+
+rbac:
+  # ClusterRole and ClusterRoleBinding for the Manager ServiceAccount. Set false to bind your own
+  # permissions instead, for example Roles narrowed to the namespace in args.watch-namespace.
+  create: true
+
+# Manager flags, rendered as --<name>=<value> in name order. Set a default to null to drop it.
+# README "Manager flags" and `/manager --help` list every flag. health-probe-bind-address is not
+# accepted here because the chart's liveness and readiness probes use port 8081.
+args:
+  leader-elect: true
+  log-format: json
+  # workers: 4
+  # watch-namespace: db
+  # watch-names: orders,payments
+  # rds-api-region: ap-northeast-2
+
+# Plain environment variables for the manager container, rendered in name order. POD_NAME and
+# POD_NAMESPACE always come from the downward API. Set a default to null to drop it.
+env:
+  # Root CA bundle used only when spec.discovery.sslMode is verify-ca or verify-full. The image ships
+  # the AWS RDS global bundle at this path.
+  PGSSLROOTCERT: /etc/ssl/rds/global-bundle.pem
+
+# Additional environment variables as full EnvVar entries (valueFrom and so on).
+extraEnv: []
+
+# The Manager waits for in-flight work on shutdown without its own timeout; this bounds it.
+terminationGracePeriodSeconds: 120
+
+podAnnotations: {}
+podLabels: {}
+
+# Pod Security Standards "restricted".
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  runAsNonRoot: true
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+  seccompProfile:
+    type: RuntimeDefault
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+nodeSelector: {}
+tolerations: []
+# Empty spreads the replicas across nodes with a preferred pod anti-affinity, so one node failure or
+# drain does not take the leader and the standby together. A non-empty value replaces it.
+affinity: {}
+
+podDisruptionBudget:
+  # Keeps one replica up during voluntary disruptions. Disable it with replicaCount 1, or drains block.
+  enabled: true
+  minAvailable: 1
+
+agentAdmissionPolicy:
+  # ValidatingAdmissionPolicy (Kubernetes 1.30+) that lets the Agent ServiceAccount change only
+  # pgbouncer-aurora.io/ annotations on the Pod its token is bound to (deploy/agent-admission-policy.yaml).
+  # Before enabling it, make sure Agent requests carry the user info extra
+  # authentication.kubernetes.io/pod-name. The API server adds it for Pod-bound tokens such as the
+  # automatically mounted projected token; a legacy Secret token or a manually issued token has none,
+  # and then every Agent patch is denied and no Agent can record its Ack. After enabling, check that
+  # each Agent Pod's pgbouncer-aurora.io/ack annotation keeps updating.
+  enabled: false
