@@ -146,7 +146,7 @@ The operator updates Kubernetes Services and PgBouncer configuration when the to
 | Aurora | PostgreSQL 17.9, 1 writer + 2 readers, `db.t4g.medium`, 2 AZs |
 | PgBouncer | 1.25.2, `server_login_retry = 1`, 2 writer + 4 reader Pods |
 | Clients | 11 drivers × 3 connections per Service; connect timeout 3 s, retry after 1 s |
-| Recovery | Time a connection spent failing until its next successful query |
+| Recovery | From a failed query or transaction to the connection's next successful query, including the client's 1 s retry |
 
 > One small test cluster. Your numbers depend on your pool, timeouts and workload.
 
@@ -154,6 +154,7 @@ The operator updates Kubernetes Services and PgBouncer configuration when the to
 
 - New writer published within about 2 s of Aurora's `Completed failover`.
 - Each affected writer connection failed once.
+- Reader failures were in-flight transactions: cut by the promoted replica's restart (57), or cancelled on the other replica by recovery conflicts (16). A new reader query failed once in three runs.
 
 **Blue/Green switchover** (1 run, default settings, engine with `get_blue_green_fast_switchover_metadata()`)
 
