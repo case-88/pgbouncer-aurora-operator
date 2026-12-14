@@ -141,31 +141,34 @@ The operator updates Kubernetes Services and PgBouncer configuration when the to
 
 ## Reference measurements
 
-**Setup.** Aurora PostgreSQL 17.9 with 3 instances (1 writer, 2 readers, `db.t4g.medium`, two AZs), PgBouncer 1.25.2 with `server_login_retry = 1`, 2 writer and 4 reader PgBouncer Pods, and the operator on minikube. Eleven driver clients each held three connections to each Service; each connection probes its role every second and holds a 10-second transaction in turn. Connect timeout is 3 s, statement timeout 30 s, and any error discards the connection and retries after 1 s. **Recovery** is the time a connection spent failing (from each failure to the next successful query, summed); a writer query counts only when it reached the writer.
+| Setup | |
+|---|---|
+| Aurora | PostgreSQL 17.9, 1 writer + 2 readers, `db.t4g.medium`, 2 AZs |
+| PgBouncer | 1.25.2, `server_login_retry = 1`, 2 writer + 4 reader Pods |
+| Clients | 11 drivers × 3 connections per Service; connect timeout 3 s, retry after 1 s |
+| Recovery | Time a connection spent failing until its next successful query |
 
-> These numbers come from one small test cluster and these clients. Your recovery depends on your pool, timeouts, validation, retry policy and workload.
+> One small test cluster. Your numbers depend on your pool, timeouts and workload.
 
-**Writer failover.** Three forced failovers (`aws rds failover-db-cluster`; two cross-AZ, one same-AZ).
+**Writer failover** (3 runs, `aws rds failover-db-cluster`)
 
-- The operator published the new writer, and every writer Pod acknowledged it, within about 2 s of Aurora's `Completed failover` event. Aurora restarted both the promoted replica and the old writer (RDS events `DB instance restarted`, `Restarting database as a reader`).
-- Each affected writer connection failed once. Reader connections failed only on the promoted replica; 13 of them failed twice, about 5–10 s apart. Clients retrying every second reconnected two to four times per failover.
+- New writer published within about 2 s of Aurora's `Completed failover`.
+- Each affected writer connection failed once.
 
-**Blue/Green switchover.** One `aws rds switchover-blue-green-deployment` (`--switchover-timeout 300`) with the default `bluegreen` settings (`suspendBlueWriteConnections` and `dropBlueConnections` on). The engine provides the fast-switchover metadata function `get_blue_green_fast_switchover_metadata()`, so the operator saw the switchover start from SQL and paused writes before moving to green. Times from RDS events and the operator's published generations:
+**Blue/Green switchover** (1 run, default settings, engine with `get_blue_green_fast_switchover_metadata()`)
 
 | Time (UTC) | Event |
 |---|---|
-| 06:30:09.4 | RDS: switchover started |
-| 06:30:15 | Operator: writer paused (`PAUSE`), writer and readers pointed at the green IPs, clients on blue disconnected (`KILL_CLIENT`) |
-| 06:30:17.4 | RDS: sequence sync completed |
+| 06:30:09.4 | Aurora: switchover started |
+| 06:30:15 | Operator: `PAUSE`, PgBouncer moved to green IPs |
 | 06:30:18 | Operator: `RESUME` |
-| 06:30:19.0 | RDS: green accepts reads and writes |
-| 06:30:45–58 | RDS: switchover completed, instances renamed |
-| 06:30:55 | Operator: original instance names published again once they resolve to green and answer as green |
+| 06:30:19.0 | Aurora: green accepts writes |
+| 06:30:55 | Operator: original instance names restored |
 
-- Each interrupted connection failed once, between 06:30:14 and 06:30:20; none reached the old blue instance, and none failed again after the rename.
-- Writes cannot resume before Aurora opens green for writes, so most of the writer recovery is Aurora's own switchover; the rest is the clients' 1-second retry.
+- Each affected connection failed once; none reached the old blue instance.
+- Most of the writer recovery is Aurora's own switchover.
 
-**Results per client.** Average recovery of the connections that failed, with *affected* connections in parentheses: of 9 per client for failover (3 runs × 3), of 3 for Blue/Green.
+**Results per client** — average recovery of failed connections (affected / total).
 
 | Client | Driver | Failover writer | Failover reader | Blue/Green writer | Blue/Green reader |
 |---|---|---:|---:|---:|---:|

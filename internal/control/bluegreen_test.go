@@ -54,7 +54,7 @@ type bgEnv struct {
 	// 없이 인계할 때 ⑤·⑥ 이 각각 필요한지 본다.
 	srcNameIdentity, srcIPIdentity map[int]string
 	// renamed 에 든 member(index)는 인스턴스 이름 교체가 끝났다. target member id 가 원래(blue) 이름이 되고
-	// (라이브 2026-12-14: pg-poc-0-green-xxxx → pg-poc-0), 옛 blue IP 는 -old1 신원으로 답한다.
+	// (예: orders-0-green-xxxx → orders-0), 옛 blue IP 는 -old1 신원으로 답한다.
 	renamed map[int]bool
 	// staleDNS 에 든 member(index)는 이름 교체 직후 원래 이름이 아직 옛 blue IP 로 풀린다(몇 초~십수 초). 그 이름과 그
 	// IP 로 닿는 곳은 옛 blue 라 -old1 신원으로 답한다(라이브 2026-12-14 03:52:57).

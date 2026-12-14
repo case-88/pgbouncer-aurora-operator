@@ -38,7 +38,7 @@ spec:
     clusterName: orders-aurora
     endpointDomain: abc.ap-northeast-2.rds.amazonaws.com
   pgbouncer:
-    image: ghcr.io/imweb/pgbouncer:1.25.2
+    image: ghcr.io/cloudnative-pg/pgbouncer:1.25.2
 `
 
 func TestCRDDefaults(t *testing.T) {
@@ -278,7 +278,7 @@ func TestTypedCRWithUnsetDurationsIsDefaulted(t *testing.T) {
 	cr.Spec.Secrets.Manager = "orders-manager"
 	cr.Spec.Discovery.ClusterName = "orders-aurora"
 	cr.Spec.Discovery.EndpointDomain = "abc.ap-northeast-2.rds.amazonaws.com"
-	cr.Spec.PgBouncer.Image = "ghcr.io/imweb/pgbouncer:1.25.2"
+	cr.Spec.PgBouncer.Image = "ghcr.io/cloudnative-pg/pgbouncer:1.25.2"
 
 	b, err := json.Marshal(&cr)
 	if err != nil {
