@@ -7,7 +7,6 @@ spec:
     port: 5432
     database: postgres
   agent:
-    image: quay.io/case-88/pgbouncer-aurora-operator:v0.3.0-alpha
     logFormat: plain
     upgradePolicy: rollout
     upgradeWindow: "0 3 * * *"
