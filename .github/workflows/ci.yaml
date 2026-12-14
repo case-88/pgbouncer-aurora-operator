@@ -137,7 +137,7 @@ jobs:
     if: needs.publish-gate.outputs.enabled == 'true'
     runs-on: ubuntu-latest
     env:
-      # Where the previous build (v0.2.0) published. Not yet decided for this build.
+      # Official registry: quay.io/case-88.
       REGISTRY: quay.io
       IMAGE: quay.io/case-88/pgbouncer-aurora-operator
       CHART_REPOSITORY: oci://quay.io/case-88/charts

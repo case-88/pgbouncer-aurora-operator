@@ -29,7 +29,7 @@ rbac:
   create: true
 
 # Manager flags, rendered as --<name>=<value> in name order. Set a default to null to drop it.
-# README "Manager flags" and `/manager --help` list every flag. health-probe-bind-address is not
+# `/manager --help` lists every flag; README "Manager flags" shows the main ones. health-probe-bind-address is not
 # accepted here because the chart's liveness and readiness probes use port 8081.
 args:
   leader-elect: true
