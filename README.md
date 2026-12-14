@@ -167,9 +167,26 @@ Time no new query could succeed:
 | Rust tokio-postgres 0.7.18 | 3.8 s | 0 s | 3.8 s | 0 s |
 | **All drivers** | **3.3 s** (2.3–4.1) | **0 s** | **about 4 s** | **0 s** |
 
+Transactions that failed, with connections that saw a failure in parentheses (failover: 3 runs × 3 connections; Blue/Green: 3 connections):
+
+| Driver | Failover writer | Failover reader | Blue/Green writer | Blue/Green reader |
+|---|---:|---:|---:|---:|
+| C libpq 15.20 | 4 (6/9) | 4 (4/9) | 3 (3/3) | 3 (3/3) |
+| Go `lib/pq` 1.12.3 | 7 (8/9) | 4 (4/9) | 3 (3/3) | 3 (3/3) |
+| Go `pgx/v5` 5.5.5 | 6 (7/9) | 10 (6/9) | 3 (3/3) | 1 (1/3) |
+| Java pgjdbc 42.7.7 | 6 (7/9) | 11 (7/9) | 2 (2/3) | 3 (3/3) |
+| Node.js `pg` 8.23.1 | 9 (9/9) | 7 (7/9) | 3 (3/3) | 3 (3/3) |
+| Node.js `pg-native` 3.9.1 | 8 (8/9) | 5 (5/9) | 3 (3/3) | 3 (3/3) |
+| PHP `pgsql` 8.2.36 | 8 (8/9) | 5 (5/9) | 3 (3/3) | 3 (3/3) |
+| Python asyncpg 0.32.0 | 7 (9/9) | 3 (3/9) | 3 (3/3) | 3 (3/3) |
+| Python psycopg 3.3.10 | 7 (9/9) | 8 (6/9) | 3 (3/3) | 3 (3/3) |
+| Ruby `pg` 1.7.1 | 6 (8/9) | 5 (5/9) | 3 (3/3) | 3 (3/3) |
+| Rust tokio-postgres 0.7.18 | 7 (9/9) | 11 (8/9) | 2 (2/3) | 3 (3/3) |
+| **All drivers** | **75** (88/99) | **73** (60/99) | **31** (31/33) | **31** (31/33) |
+
 - **Failover** (3 runs): average per driver. The new writer was published within about 2 s of Aurora's `Completed failover`. One reader query failed in three runs.
 - **Blue/Green** (1 run, default settings, engine with `get_blue_green_fast_switchover_metadata()`): writes are held, not failed, while paused, so the writer time runs from `PAUSE` (06:30:15) to the first success. Aurora opened green for writes at 06:30:19.0; no connection reached the old blue instance.
-- **In-flight transactions** still fail: failover cut 75 writer and 73 reader transactions (reader: 57 by the promoted replica's restart, 16 by recovery conflicts on the other replica); Blue/Green cut 31 and 31.
+- **Failed transactions** were in flight when the instance changed. On readers during failover, 57 were cut by the promoted replica's restart and 16 cancelled on the other replica by recovery conflicts.
 - Waiting before the first failure (connect timeout) is not included in the failover times.
 
 ## Recommended settings
