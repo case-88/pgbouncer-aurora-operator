@@ -182,19 +182,6 @@ The operator updates Kubernetes Services and PgBouncer configuration when the to
 | `rust-tokio-postgres` | tokio-postgres 0.7.18 | 4.6 s (9/9) | 2.2 s (8/9) | 4.8 s (2/3) | 1.1 s (3/3) |
 | **All clients** | | **4.1 s** (median 4.3, worst 5.9) | **2.0 s** (median 1.4, worst 6.1) | **4.7 s** (worst 5.6; 31/33) | **1.1 s** (worst 1.3; 31/33) |
 
-### Blue/Green without the fast-switchover function
-
-A second switchover ran on Aurora PostgreSQL 16.8, which does not provide `get_blue_green_fast_switchover_metadata()`. The operator then detects the switch from RDS and its own probes, and moves PgBouncer without `PAUSE`. Same clients, one run.
-
-| Phase | Time |
-|---|---:|
-| Aurora: first client failure → green accepts writes | about 22 s |
-| Operator: green accepts writes → writer moved to green | about 2 s |
-| Writer recovery, average (worst) | 23.6 s (24.6 s); 29 of 33 connections |
-| Reader recovery, average (worst) | 18.2 s (19.1 s); 33 of 33 connections |
-
-Most of the interruption is Aurora's own switchover, which took about 26 s from start to sequence sync on 16.8, compared with about 8 s on 17.9 above. From one run each, the engine version and the switchover path cannot be told apart.
-
 ## Recommended settings
 
 ### Application settings
