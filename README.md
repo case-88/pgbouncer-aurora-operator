@@ -10,7 +10,7 @@
 The names your applications use never change. Only the path behind them does — and it changes through PgBouncer's own `RELOAD`, `PAUSE`/`RESUME` and `KILL_CLIENT` instead of Pod restarts.
 
 > [!NOTE]
-> **v0.3.0-alpha** is a ground-up rewrite. Each layer is covered by unit and envtest suites. Rehearsals against a real Aurora cluster (failover, reader add/delete, Blue/Green switchover) have **not** been run yet — see [Project status](#project-status).
+> **v0.3.0-alpha** is a ground-up rewrite. Each layer is covered by unit and envtest suites, and it has been rehearsed on one small Aurora test cluster (failover, reader add/delete, Blue/Green switchover). It has not run in production — see [Project status](#project-status).
 
 ## Table of contents
 
@@ -132,25 +132,25 @@ The **representative reader Service** `<cr>-reader` selects the default reader g
 
 Measured on a test cluster: Aurora PostgreSQL 17.9, **3 instances** (1 writer, 2 readers, `db.t4g.medium`, two AZs), PgBouncer 1.25.2 with `server_login_retry = 1`, 2 writer and 4 reader PgBouncer Pods, the operator on minikube. Three forced failovers (`aws rds failover-db-cluster`, two cross-AZ and one same-AZ) were run while eleven driver clients held three connections each against both Services.
 
-Each client connection probes its role every second and holds a 10-second transaction in turn. Connect timeout is 3 seconds, statement timeout 30 seconds, and any error discards the connection and retries after 1 second. **Recovery** is the time from a connection's first failure to its next successful query; a writer query counts only when it reached the writer. Values are averages over the connections that failed in the three runs; *affected* is how many of the nine connections (3 runs × 3) failed at all.
+Each client connection probes its role every second and holds a 10-second transaction in turn. Connect timeout is 3 seconds, statement timeout 30 seconds, and any error discards the connection and retries after 1 second. **Recovery** is the time a connection spent failing: from each failure to the next successful query, summed when a connection was interrupted more than once. A writer query counts only when it reached the writer. Values are averages over the connections that failed in the three runs; *affected* is how many of the nine connections (3 runs × 3) failed at all.
 
 | Client | Driver | Writer recovery (affected) | Reader recovery (affected) |
 |---|---|---:|---:|
 | `c-libpq` | libpq 15.20 | 4.2 s (6/9) | 2.5 s (4/9) |
 | `go-libpq` | `lib/pq` 1.12.3 | 4.1 s (8/9) | 1.3 s (4/9) |
-| `go-pgx` | `pgx/v5` 5.5.5 | 4.8 s (7/9) | 2.5 s (6/9) |
-| `java-pgjdbc` | pgjdbc 42.7.7 | 4.6 s (7/9) | 1.7 s (7/9) |
+| `go-pgx` | `pgx/v5` 5.5.5 | 4.8 s (7/9) | 3.3 s (6/9) |
+| `java-pgjdbc` | pgjdbc 42.7.7 | 4.6 s (7/9) | 2.3 s (7/9) |
 | `node-pg` | `pg` 8.23.1 | 4.4 s (9/9) | 2.1 s (7/9) |
 | `node-pg-native` | `pg-native` 3.9.1 | 3.7 s (8/9) | 1.3 s (5/9) |
 | `php-pgsql` | PHP 8.2.36 `pgsql` | 3.9 s (8/9) | 1.5 s (5/9) |
 | `python-asyncpg` | asyncpg 0.32.0 | 3.8 s (9/9) | 1.5 s (3/9) |
-| `python-psycopg3` | psycopg 3.3.10 | 3.8 s (9/9) | 1.6 s (6/9) |
+| `python-psycopg3` | psycopg 3.3.10 | 3.8 s (9/9) | 1.9 s (6/9) |
 | `ruby-pg` | `pg` 1.7.1 | 3.6 s (8/9) | 1.3 s (5/9) |
-| `rust-tokio-postgres` | tokio-postgres 0.7.18 | 4.6 s (9/9) | 1.7 s (8/9) |
+| `rust-tokio-postgres` | tokio-postgres 0.7.18 | 4.6 s (9/9) | 2.2 s (8/9) |
 
-Across all clients, writer recovery averaged 4.1 s (median 4.3 s, worst 5.9 s) and reader recovery 1.8 s (median 1.2 s, worst 5.0 s). The operator published the new writer and every writer Pod acknowledged it within about 2 seconds of Aurora's `Completed failover` event.
+Across all clients, writer recovery averaged 4.1 s (median 4.3 s, worst 5.9 s) and reader recovery 2.0 s (median 1.4 s, worst 6.1 s). Every writer connection was interrupted once; 13 reader connections were interrupted twice, about 5–10 s apart. The operator published the new writer and every writer Pod acknowledged it within about 2 seconds of Aurora's `Completed failover` event.
 
-- **Every connection on the old writer loses its transaction.** Aurora restarts both the promoted replica and the old writer (RDS events `DB instance restarted`, `Restarting database as a reader`), so in-flight work fails no matter what sits in front of it.
+- **In-flight transactions fail.** Aurora restarts both the promoted replica and the old writer (RDS events `DB instance restarted`, `Restarting database as a reader`), so in-flight work fails no matter what sits in front of it.
 - **A reconnect does not mean the database is back.** PgBouncer accepts the client login itself, so a client can reconnect, fail its first query while no writer is reachable, and reconnect again. Clients that retry every second logged two to four reconnects per failover; this is expected.
 - **Readers mostly stay up.** Reader connections fail only on the replica that gets promoted (it restarts); the other replica keeps serving.
 
@@ -390,9 +390,10 @@ The live harness for a dedicated Aurora cluster lives in [`test/live/`](test/liv
 | Kubernetes writes (status commit, publication, workloads, traffic gate, group deletion, cutover, Pod reclaim) | envtest against a real 1.34.1 API server |
 | Agent apply sequences (`PAUSE`/`RELOAD`/`KILL_CLIENT`/`RESUME`, self-resume, no `CancelRequest`) | Fakes plus a real Unix-socket test |
 | Build, image, CRD generation | `make check`, `make image` |
-| **Real cluster install and Aurora rehearsals** | **Not yet run** |
+| Real cluster install and Aurora rehearsals | minikube against a 3-instance Aurora PostgreSQL 17.9 test cluster: failover (4 runs), reader delete and add, Blue/Green switchover (2 runs; defects found there were fixed) |
+| **Production use** | **None yet** |
 
-Until the live rehearsals pass on a dedicated Aurora cluster, treat this release as alpha and do not point it at production.
+Treat this release as alpha and do not point it at production until it has run on a cluster shaped like yours.
 
 ## License
 
