@@ -178,7 +178,21 @@ Same cluster and clients as above, one `aws rds switchover-blue-green-deployment
 | Recovery, average | 4.7 s | 1.1 s |
 | Recovery, worst | 5.6 s | 1.3 s |
 
-Every connection was interrupted once, between 06:30:14 and 06:30:20; none reached the old blue instance and none failed again after the rename. Per client, writer recovery ranged from 3.8 s (`ruby-pg`) to 5.5 s (`java-pgjdbc`). Writes cannot resume before Aurora opens green for writes, so most of the writer figure is Aurora's own switchover; the rest is the clients' 1-second retry.
+| Client | Writer recovery (affected) | Reader recovery (affected) |
+|---|---:|---:|
+| `c-libpq` | 5.1 s (3/3) | 1.1 s (3/3) |
+| `go-libpq` | 4.2 s (3/3) | 1.2 s (3/3) |
+| `go-pgx` | 5.3 s (3/3) | 1.1 s (1/3) |
+| `java-pgjdbc` | 5.5 s (2/3) | 1.2 s (3/3) |
+| `node-pg` | 4.6 s (3/3) | 1.1 s (3/3) |
+| `node-pg-native` | 5.2 s (3/3) | 1.1 s (3/3) |
+| `php-pgsql` | 4.8 s (3/3) | 1.1 s (3/3) |
+| `python-asyncpg` | 4.4 s (3/3) | 1.1 s (3/3) |
+| `python-psycopg3` | 4.2 s (3/3) | 1.1 s (3/3) |
+| `ruby-pg` | 3.8 s (3/3) | 1.1 s (3/3) |
+| `rust-tokio-postgres` | 4.8 s (2/3) | 1.1 s (3/3) |
+
+Driver versions are those in the failover table. Every connection was interrupted once, between 06:30:14 and 06:30:20; none reached the old blue instance and none failed again after the rename. Writes cannot resume before Aurora opens green for writes, so most of the writer figure is Aurora's own switchover; the rest is the clients' 1-second retry.
 
 ### Recommended application settings
 
