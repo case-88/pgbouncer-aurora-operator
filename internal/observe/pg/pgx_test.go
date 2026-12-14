@@ -2,7 +2,16 @@ package pg
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
 	"net"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -121,4 +130,48 @@ func deadlineQuery(t *testing.T, c Conn) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("connection cleanup did not finish")
 	}
+}
+
+// PGSSLROOTCERT 가 있어도 require 는 인증서를 검증하지 않는다. verify-ca 는 그 CA 로 체인을 검증한다(D-125).
+func TestParseConfigKeepsRequireUnverified(t *testing.T) {
+	t.Setenv("PGSSLROOTCERT", writeTestCA(t))
+	target := DialTarget{Host: "10.0.0.1", Port: 5432, Database: "postgres", Username: "u", Password: "p"}
+	for _, tc := range []struct {
+		mode     string
+		verifies bool
+	}{{"require", false}, {"prefer", false}, {"verify-ca", true}} {
+		target.SSLMode = tc.mode
+		cfg, err := parseConfig(target)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.mode, err)
+		}
+		tls := cfg.TLSConfig
+		if tls == nil {
+			t.Fatalf("%s: no TLS config", tc.mode)
+		}
+		if got := tls.VerifyPeerCertificate != nil || !tls.InsecureSkipVerify; got != tc.verifies {
+			t.Fatalf("%s: verifies chain = %v, want %v", tc.mode, got, tc.verifies)
+		}
+	}
+}
+
+// writeTestCA 는 자체 서명 CA 하나를 PEM 파일로 쓴다.
+func writeTestCA(t *testing.T) string {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test-ca"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageCertSign}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }

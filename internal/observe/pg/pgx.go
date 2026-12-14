@@ -13,21 +13,11 @@ import (
 )
 
 // PgxDialer 는 DialTarget 으로 단일 *pgx.Conn 을 연다. pool 이 아니다 — 연결 수명은 link 가 소유한다.
-// TLS 루트 CA 는 pgx 가 읽는 PGSSLROOTCERT 환경 변수로 받는다.
+// TLS 루트 CA 는 pgx 가 읽는 PGSSLROOTCERT 환경 변수로 받는다. 그 값은 verify-ca·verify-full 에서만 쓴다.
 type PgxDialer struct{}
 
 func (PgxDialer) Dial(ctx context.Context, t DialTarget) (Conn, error) {
-	u := url.URL{
-		Scheme: "postgres",
-		User:   url.UserPassword(t.Username, t.Password),
-		Host:   net.JoinHostPort(t.Host, strconv.Itoa(t.Port)),
-		Path:   "/" + t.Database,
-	}
-	q := url.Values{}
-	q.Set("sslmode", t.SSLMode)
-	q.Set("application_name", "pgbouncer-aurora-manager")
-	u.RawQuery = q.Encode()
-	cfg, err := pgx.ParseConfig(u.String())
+	cfg, err := parseConfig(t)
 	if err != nil {
 		return nil, err
 	}
@@ -39,6 +29,26 @@ func (PgxDialer) Dial(ctx context.Context, t DialTarget) (Conn, error) {
 	}
 	established.Store(true)
 	return pgxConn{c}, nil
+}
+
+// parseConfig 는 DialTarget 을 pgx 설정으로 바꾼다. pgx 는 libpq 처럼 루트 CA 가 있으면 require 를 verify-ca 로
+// 다룬다. PGSSLROOTCERT 가 이미지에 늘 있으므로 그대로 두면 require 가 조용히 체인 검증이 된다 — 사용자가 고른
+// mode 를 operator 가 올리는 것이다(D-125). verify-* 가 아니면 sslrootcert 를 빈 값으로 덮어 환경 변수를 끈다.
+func parseConfig(t DialTarget) (*pgx.ConnConfig, error) {
+	u := url.URL{
+		Scheme: "postgres",
+		User:   url.UserPassword(t.Username, t.Password),
+		Host:   net.JoinHostPort(t.Host, strconv.Itoa(t.Port)),
+		Path:   "/" + t.Database,
+	}
+	q := url.Values{}
+	q.Set("sslmode", t.SSLMode)
+	q.Set("application_name", "pgbouncer-aurora-manager")
+	if t.SSLMode != "verify-ca" && t.SSLMode != "verify-full" {
+		q.Set("sslrootcert", "")
+	}
+	u.RawQuery = q.Encode()
+	return pgx.ParseConfig(u.String())
 }
 
 // errCancelDial 은 연결이 선 뒤의 dial 을 거절한 오류다.

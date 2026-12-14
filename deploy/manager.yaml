@@ -124,7 +124,7 @@ spec:
               valueFrom: { fieldRef: { fieldPath: metadata.name } }
             - name: POD_NAMESPACE
               valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
-            # sslMode 를 verify-ca·verify-full 로 올렸을 때 쓰는 루트 CA(기본 require 는 쓰지 않는다). 이미지가 AWS RDS global 번들을 이 경로에 넣는다(D-31).
+            # sslMode 를 verify-ca·verify-full 로 올렸을 때만 쓰는 루트 CA. require 이하 연결은 Dialer 가 이 값을 끈다(D-125). 이미지가 AWS RDS global 번들을 이 경로에 넣는다(D-31).
             - name: PGSSLROOTCERT
               value: /etc/ssl/rds/global-bundle.pem
           ports:
