@@ -16,7 +16,7 @@ spec:
     database: postgres
     sslMode: require
   agent:
-    image: ghcr.io/imweb/pgbouncer-agent:v0.3.0
+    image: quay.io/case-88/pgbouncer-aurora-operator:v0.3.0-alpha
     logFormat: plain
     upgradePolicy: rollout
     upgradeWindow: "0 3 * * *"

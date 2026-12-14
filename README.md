@@ -214,7 +214,7 @@ The operator ships as one image that contains both binaries (`/manager` and `/ag
 **1. Build and push the image**
 
 ```bash
-make image-push IMAGE=<registry>/pgbouncer-aurora-operator:<tag>   # linux/amd64 + linux/arm64
+make image-push IMAGE=quay.io/case-88/pgbouncer-aurora-operator:<tag>   # linux/amd64 + linux/arm64
 ```
 
 `PLATFORMS` overrides the architecture list. `make image` builds a single `PLATFORM` (default `linux/arm64`) into the local Docker daemon for development.
@@ -223,7 +223,7 @@ make image-push IMAGE=<registry>/pgbouncer-aurora-operator:<tag>   # linux/amd64
 
 ```bash
 kubectl apply --server-side -f deploy/crd.yaml   # the CRD is too large for client-side apply
-sed 's#image: IMAGE#image: <registry>/pgbouncer-aurora-operator:<tag>#' deploy/manager.yaml \
+sed 's#image: IMAGE#image: quay.io/case-88/pgbouncer-aurora-operator:<tag>#' deploy/manager.yaml \
   | kubectl apply -f -
 ```
 
@@ -262,25 +262,95 @@ kubectl -n db get pgbounceraurora orders -o jsonpath='{.status.conditions}' | jq
 
 ### Install with Helm
 
-The charts under [`charts/`](charts/) install the same objects as the steps above.
+The Helm packaging is split into three charts under [`charts/`](charts/):
 
-| Chart | Installs |
-|---|---|
-| `pgbouncer-aurora-crds` | The CRD, copied from `deploy/crd.yaml`. It is a regular template, so `helm upgrade` updates the schema, and `helm uninstall` leaves the CRD in place unless `resourcePolicy.keep=false`. |
-| `pgbouncer-aurora-operator` | The Manager: ServiceAccount, ClusterRole, Deployment and PodDisruptionBudget. `agentAdmissionPolicy.enabled=true` adds the optional admission policy from step 2, under the same precondition. |
-| `pgbouncer-aurora` | One `PgBouncerAurora`, the Agent ServiceAccount and Role of its namespace (step 3), and optionally its Secrets, created from values or through an external-secrets.io `ExternalSecret`. |
+| Chart | Installs | Notes |
+|---|---|---|
+| `pgbouncer-aurora-crds` | The `PgBouncerAurora` CRD only | A byte copy of `deploy/crd.yaml` rendered as a regular template, so `helm upgrade` updates the schema. Kept on `helm uninstall` (`resourcePolicy.keep: true`). |
+| `pgbouncer-aurora-operator` | The Manager: ServiceAccount, ClusterRole/Binding, Deployment (2 replicas, leader election), PodDisruptionBudget | Installs no CRD and no resource. `agentAdmissionPolicy.enabled=true` adds the optional admission policy from step 2, under the same precondition. |
+| `pgbouncer-aurora` | One `PgBouncerAurora`, its Secrets (existing, created from values, or an external-secrets.io `ExternalSecret`), and the Agent ServiceAccount/Role of its namespace | Install one release per resource. |
 
-```bash
-helm install pgbouncer-aurora-crds charts/pgbouncer-aurora-crds
-helm install pgbouncer-aurora-operator charts/pgbouncer-aurora-operator \
-  --namespace pgbouncer-aurora-system --create-namespace \
-  --set image.repository=<registry>/pgbouncer-aurora-operator --set image.tag=<tag>
-helm install orders charts/pgbouncer-aurora --namespace db \
-  --set spec.discovery.clusterName=orders-aurora \
-  --set spec.discovery.endpointDomain=abc123.ap-northeast-2.rds.amazonaws.com
+The default topology is one operator for the whole cluster and one instance release per Aurora cluster:
+
+```text
+crds chart -> one operator chart -> N pgbouncer-aurora instance releases
 ```
 
-The instance chart's `spec` value is the resource's `spec` as described in [Configuration](#configuration); the chart fills in `spec.secrets` from `secrets.manager` and `secrets.user`. By default both Secrets already exist, named `<release>-manager` and `<release>-user` (step 4). Install one release per `PgBouncerAurora`. The Agent ServiceAccount belongs to the namespace, so when several releases share one, set `agentRBAC.create=false` on all but one of them.
+Images are published to `quay.io/case-88/pgbouncer-aurora-operator` and charts to `oci://quay.io/case-88/charts` on release tags; neither is published yet for this version. Until then install from a checkout:
+
+```bash
+CHARTS=charts            # once published: oci://quay.io/case-88/charts with --version <chart version>
+OPERATOR_NS=pgbouncer-aurora-system
+```
+
+**1. CRD**
+
+```bash
+helm upgrade --install pgbouncer-aurora-crds ${CHARTS}/pgbouncer-aurora-crds
+```
+
+**2. Operator**
+
+```bash
+helm upgrade --install pgbouncer-aurora-operator ${CHARTS}/pgbouncer-aurora-operator \
+  --namespace ${OPERATOR_NS} --create-namespace \
+  --set image.tag=<tag> \
+  --set-string serviceAccount.annotations.eks\.amazonaws\.com/role-arn=arn:aws:iam::<account>:role/<role>
+```
+
+The role needs the RDS read permissions listed in [Requirements](#requirements). Manager flags go under `args` as `name: value` (rendered as `--name=value`, for example `--set args.workers=8`); the chart's schema rejects unknown flags.
+
+**3. One release per Aurora cluster**
+
+Put the resource in a values file. `spec` is the resource's `spec` exactly as in [Configuration](#configuration); the chart fills in `spec.secrets`:
+
+```yaml
+# orders-values.yaml
+secrets:
+  manager:
+    source: existing          # Secret orders-manager already exists (step 4)
+  user:
+    source: existing          # Secret orders-user holds userlist.txt
+spec:
+  discovery:
+    clusterName: orders-aurora
+    endpointDomain: abc123.ap-northeast-2.rds.amazonaws.com
+  pgbouncer:
+    image: ghcr.io/cloudnative-pg/pgbouncer:1.25.2
+    config:
+      pgbouncer:
+        pool_mode: transaction
+        server_login_retry: "1"
+      databases:
+        "*": {}
+```
+
+```bash
+helm upgrade --install orders ${CHARTS}/pgbouncer-aurora --namespace db --create-namespace -f orders-values.yaml
+```
+
+Secret sources, per Secret (`secrets.manager`, `secrets.user`):
+
+| `source` | Behaviour |
+|---|---|
+| `existing` (default) | The Secret is managed outside the chart, named `<release>-manager` / `<release>-user` unless `name` is set. Recommended for production. |
+| `create` | The chart creates it from `data` (manager: `admin_username`, `admin_password`, `stats_username`, `stats_password`) or `userlist`. Values end up in your values files and the Helm release history: development only. |
+| `externalSecret` | The chart renders an `ExternalSecret` from `remoteRefs` / `remoteRef` and `externalSecret.secretStoreRef`. |
+| `none` (user only) | No userlist; only the manager accounts can log in. |
+
+The Agent ServiceAccount is per namespace. When several releases share a namespace, keep `agentRBAC.create=true` in exactly one of them and keep that release installed while the others exist. Examples for each mode are in [`charts/pgbouncer-aurora/ci/`](charts/pgbouncer-aurora/ci/).
+
+**Upgrade.** Upgrade the CRD chart first, then the operator, then the instances:
+
+```bash
+helm upgrade pgbouncer-aurora-crds ${CHARTS}/pgbouncer-aurora-crds
+helm upgrade pgbouncer-aurora-operator ${CHARTS}/pgbouncer-aurora-operator --namespace ${OPERATOR_NS} --reuse-values
+helm upgrade orders ${CHARTS}/pgbouncer-aurora --namespace db -f orders-values.yaml
+```
+
+**Uninstall.** Remove instance releases before the operator. The CRD stays unless you set `resourcePolicy.keep=false` before uninstalling; deleting it deletes every `PgBouncerAurora`.
+
+**Moving from the manifests.** Objects already applied from `deploy/` are not owned by Helm, and `helm install` refuses them. With Helm 3.17 or later, adopt them with `--take-ownership` on the first install of each chart, or delete and reinstall.
 
 ## Configuration
 
