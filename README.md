@@ -3,7 +3,7 @@
 [![License](https://img.shields.io/github/license/case-88/pgbouncer-aurora-operator)](LICENSE)
 [![Go](https://img.shields.io/badge/go-1.27-00ADD8?logo=go&logoColor=white)](go.mod)
 [![Kubernetes](https://img.shields.io/badge/kubernetes-1.34%20API-326CE5?logo=kubernetes&logoColor=white)](#requirements)
-[![Status](https://img.shields.io/badge/status-v0.3.0--alpha-orange)](#project-status)
+[![Status](https://img.shields.io/badge/version-v0.3.0-blue)](#project-status)
 
 `pgbouncer-aurora-operator` runs PgBouncer in front of **Aurora PostgreSQL** and keeps PgBouncer's backend hosts in step with the cluster's actual topology.
 
@@ -12,7 +12,7 @@
 - **Confirmed changes.** A change counts as done only when every PgBouncer Pod reports that it has loaded it.
 
 > [!NOTE]
-> **Alpha (v0.3.0-alpha).** Covered by unit and envtest suites and exercised on one Aurora test cluster, but not yet used in production. Please validate it on a cluster shaped like yours before relying on it.
+> **v0.3.0.** Covered by unit and envtest suites and exercised on one Aurora test cluster, but not yet used in production. Please validate it on a cluster shaped like yours before relying on it.
 
 ## Table of contents
 
@@ -121,6 +121,7 @@ PgBouncer is a connection pooler, not a high-availability proxy. The operator ch
 - **Applications must reconnect.** Retrying and choosing a role per query stay with the application and its driver. PgBouncer accepts logins itself, so a reconnect can succeed while the first query still fails.
 - **Reads may go to the writer.** Without a healthy reader, the default reader group serves from the writer. Role-checking clients must accept a primary on read connections (pgjdbc: `targetServerType=preferSecondary` or `any`).
 - **Write pauses are bounded.** The Manager sends `RESUME` at most `bluegreen.switchResumeTimeout` (default `30s`) after `PAUSE`; if it is unreachable, the Agent resumes on its own after `spec.agent.selfResumeAfter` (default `1m`).
+- **One transition at a time.** While a Blue/Green switchover is open, writer failovers are not followed, and Agent upgrades, Pod reclaim and new reader groups wait. A switchover still waiting for the original names after `switchTimeout` reports `Ready=False` with reason `HandoverStalled`.
 
 ## Reference measurements
 
@@ -187,7 +188,7 @@ PgBouncer is a connection pooler, not a high-availability proxy. The operator ch
 
 ## Installation
 
-One image contains both binaries, `/manager` and `/agent`. Release tags publish the image to `quay.io/case-88/pgbouncer-aurora-operator` and the charts to `oci://quay.io/case-88/charts`; v0.3.0-alpha is not published yet, so build the image and install from a checkout.
+One image contains both binaries, `/manager` and `/agent`. Release tags publish the image to `quay.io/case-88/pgbouncer-aurora-operator` and the charts to `oci://quay.io/case-88/charts`; v0.3.0 is not published yet, so build the image and install from a checkout.
 
 ### Install with manifests
 
@@ -214,8 +215,8 @@ kubectl apply -f deploy/example-cr.yaml
 kubectl -n db get pgbounceraurora orders -o jsonpath='{.status.conditions}' | jq
 ```
 
-- **Step 2** creates the `pgbouncer-aurora-system` namespace, the Manager's RBAC, a two-replica Manager Deployment with leader election (Pod Security Standards `restricted`), and a PodDisruptionBudget that keeps one replica available.
-- **Step 3** lets the Agent `get`/`watch` ConfigMaps and `get`/`patch` Pods in that namespace. It cannot read Secrets through the API.
+- **The Manager install** creates the `pgbouncer-aurora-system` namespace, the Manager's RBAC, a two-replica Manager Deployment with leader election (Pod Security Standards `restricted`), and a PodDisruptionBudget that keeps one replica available.
+- **The Agent RBAC** lets the Agent `get`/`watch` ConfigMaps and `get`/`patch` Pods in its namespace. It cannot read Secrets through the API.
 - **Connect applications** to `<cr>-writer` for writes and `<cr>-reader` for reads (port `spec.services.*.port`, default `6432`), for example `postgresql://orders-writer.db.svc.cluster.local:6432/app`.
 
 **Optional: restrict Agent Pod patches.** RBAC lets the Agent patch any Pod in its namespace. `deploy/agent-admission-policy.yaml` (Kubernetes 1.30+) limits it to `pgbouncer-aurora.io/` annotations on its own Pod, which it identifies from the Pod name that the API server attaches to Pod-bound tokens such as the default projected token. With a legacy Secret token or a manually issued token, every Agent patch is denied and no Pod can record its Ack. After `kubectl apply -f deploy/agent-admission-policy.yaml`, confirm that each Agent Pod's `pgbouncer-aurora.io/ack` annotation keeps updating.

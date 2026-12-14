@@ -1,5 +1,5 @@
-# §5.15 · 1차 설계(configuration.md)의 예시 CR 그대로다. api/v1alpha1 테스트가 이 내용이 CRD 검증을 통과하는지 본다.
-# spec.pgbouncer.image 와 spec.agent.image 는 사용자 환경의 저장소로 바꾼다. agent.image 를 비우면 Manager 이미지를 쓴다.
+# Example PgBouncerAurora. The api/v1alpha1 tests check that it passes CRD validation.
+# Replace spec.pgbouncer.image with your registry. Leave spec.agent.image unset to run the Manager image as the Agent.
 apiVersion: pgbouncer-aurora.io/v1alpha1
 kind: PgBouncerAurora
 metadata:
@@ -28,8 +28,8 @@ spec:
       pgbouncer:
         pool_mode: transaction
         listen_port: "6432"
-        # 권장값. PgBouncer 기본 15초는 failover 뒤 옛 writer 연결 실패를 그만큼 기억해 새 writer 로의
-        # 연결을 미룬다(RELOAD 로 host 를 바꿔도 풀리지 않는다). 라이브 측정에서 쓰기 중단이 약 16초였다.
+        # Recommended. With the default 15, PgBouncer delays connections to the new writer after a failover
+        # (a RELOAD does not reset it); writes stayed blocked about 16 s in a live test.
         server_login_retry: "1"
       databases:
         "*": {}
