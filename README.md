@@ -235,8 +235,7 @@ kubectl -n db get pgbounceraurora orders -o jsonpath='{.status.conditions}' | jq
 
 A complete example is in [`deploy/example-cr.yaml`](deploy/example-cr.yaml). Defaults below come from the CRD.
 
-<details open>
-<summary><b><code>spec.discovery</code></b> — where Aurora lives</summary>
+#### `spec.discovery` — where Aurora lives
 
 | Field | Default | Description |
 |---|---|---|
@@ -246,10 +245,7 @@ A complete example is in [`deploy/example-cr.yaml`](deploy/example-cr.yaml). Def
 | `database` | `postgres` | Database used for discovery and probes. |
 | `sslMode` | `require` | TLS mode for the Manager's own connections. `verify-ca`/`verify-full` are lowered to `require` while a Blue/Green deployment is observed. |
 
-</details>
-
-<details>
-<summary><b><code>spec.pgbouncer</code></b> — groups, configuration and workload</summary>
+#### `spec.pgbouncer` — groups, configuration and workload
 
 | Field | Default | Description |
 |---|---|---|
@@ -261,17 +257,11 @@ A complete example is in [`deploy/example-cr.yaml`](deploy/example-cr.yaml). Def
 | `additionalReaders.<key>` | — | Extra reader groups: `zone`, `include`, `exclude`, `inReaderService` (default `false`). Keys are RFC 1123 labels other than `writer`/`reader`. |
 | `zoneNodeLabel` | `topology.kubernetes.io/zone` | Node label used to place zone-pinned groups. |
 
-</details>
-
-<details>
-<summary><b><code>spec.services</code></b> — the Writer and Reader Services</summary>
+#### `spec.services` — the Writer and Reader Services
 
 `writer` and `reader` each take `type` (default `ClusterIP`), `port` (default `6432`), `labels`, `annotations`, `nodePort`, `externalTrafficPolicy`, `internalTrafficPolicy`, `trafficDistribution` (`PreferSameZone`), `sessionAffinity`, `loadBalancerClass`, `loadBalancerSourceRanges` and `allocateLoadBalancerNodePorts`. A fixed `nodePort` applies only to the representative reader Service.
 
-</details>
-
-<details>
-<summary><b><code>spec.topologyPolicy</code></b> — how fast lists change</summary>
+#### `spec.topologyPolicy` — how fast lists change
 
 | Field | Default | Description |
 |---|---|---|
@@ -286,10 +276,7 @@ A complete example is in [`deploy/example-cr.yaml`](deploy/example-cr.yaml). Def
 | `bluegreen.suspendBlueWriteConnections` | `true` | Hold writes with `PAUSE` while the green writer is not yet writable. |
 | `bluegreen.dropBlueConnections` | `true` | `KILL_CLIENT` clients still connected to blue after the hosts change. |
 
-</details>
-
-<details>
-<summary><b><code>spec.agent</code></b> — the PgBouncer sidecar</summary>
+#### `spec.agent` — the PgBouncer sidecar
 
 | Field | Default | Description |
 |---|---|---|
@@ -300,8 +287,6 @@ A complete example is in [`deploy/example-cr.yaml`](deploy/example-cr.yaml). Def
 | `upgradeWindow` | — | Cron expression (`0 3 * * *`, `CRON_TZ=Asia/Seoul 0 3 * * *`, `@daily`) that opens an approval. Empty means one approval per leader start. `@every` is rejected. |
 | `selfResumeAfter` | `1m` | The Agent's own safety net: `RESUME` if a pause outlives this. |
 | `podReclaimTimeout` | `5m` | How long a serving Pod may fail to Ack the current publication before the operator deletes it. |
-
-</details>
 
 ### Secrets
 
