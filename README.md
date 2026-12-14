@@ -18,7 +18,7 @@
 
 - [Why it exists](#why-it-exists)
 - [How it works](#how-it-works)
-- [Limitations](#limitations)
+- [Operating recommendations and limitations](#operating-recommendations-and-limitations)
 - [Reference measurements](#reference-measurements)
 - [Recommended settings](#recommended-settings)
   - [Application settings](#application-settings)
@@ -115,15 +115,29 @@ When none of a reader group's hosts is reachable, the operator sets `pgbouncer-a
 | **Spec change** | Merged and validated. A rejected spec closes the gate and reports `SpecAccepted=False`. |
 | **Agent upgrade** | A new Agent image or wire contract rolls out after an approval: the cron window `spec.agent.upgradeWindow`, or each Manager leader start when it is empty. |
 
-## Limitations
+## Operating recommendations and limitations
 
-PgBouncer is a connection pooler, not a high-availability proxy. The operator changes where PgBouncer points; it cannot keep a connection alive across a database role change.
+The operator detects topology changes and updates where connections go, and it tries to keep client connections alive where it can. Its scope is as follows.
 
-- **Failover interrupts in-flight work.** Open transactions fail when Aurora restarts instances to change the writer.
-- **Applications must reconnect.** Retrying and choosing a role per query stay with the application and its driver. PgBouncer accepts logins itself, so a reconnect can succeed while the first query still fails.
-- **Reads may go to the writer.** Without a healthy reader, the default reader group serves from the writer. Role-checking clients must accept a primary on read connections (pgjdbc: `targetServerType=preferSecondary` or `any`).
-- **Write pauses are bounded.** The Manager sends `RESUME` at most `bluegreen.switchResumeTimeout` (default `30s`) after `PAUSE`; if it is unreachable, the Agent resumes on its own after `spec.agent.selfResumeAfter` (default `1m`).
-- **One transition at a time.** While a Blue/Green switchover is open, writer failovers are not followed, and Agent upgrades, Pod reclaim and new reader groups wait. A switchover still waiting for the original names after `switchTimeout` reports `Ready=False` with reason `HandoverStalled`.
+### High availability
+
+PgBouncer is a lightweight connection pooler, not a high-availability proxy that preserves connections, and this operator does not change that. Instead it detects Aurora role changes quickly and keeps the fixed writer and reader Service addresses leading to the right instances.
+
+> [!NOTE]
+> An Aurora failover or Blue/Green switchover restarts instances and closes their connections. Active transactions always fail, and no proxy can avoid that interruption. Aurora instances can also stop without notice because of host failures, hardware replacement or zone outages. Applications must tolerate these interruptions whatever the cause.
+
+- **Writer change:** on a failover the operator changes the writer PgBouncer's host with `RELOAD`. With `pool_mode = transaction`, a transaction already running finishes on its current server connection, which is then closed, while new transactions go to the new writer. With `dropOldWriterConnections: true`, clients still on the old writer are disconnected (`KILL_CLIENT`).
+- **Multiple PgBouncer Pods:** run at least two replicas per group so there is no window without a Pod to connect to. Deployments use the RollingUpdate strategy, and a PodDisruptionBudget (`spec.pgbouncer.podDisruptionBudget`) keeps Pods available during node maintenance.
+- **Reader fallback is built in:** availability comes first, so when no reader is healthy the default reader group serves from the writer. This cannot be turned off. Applications with a role check should use `targetServerType=preferSecondary` or `any` on read connections. It matters most on a two-instance cluster (one writer, one reader).
+- **Blue/Green switchover:** when a Blue/Green deployment appears, the operator prepares for the switch. As soon as the switchover starts, every PgBouncer is pointed at the green instances, briefly paused with `PAUSE` and resumed (at most `bluegreen.switchResumeTimeout`, default `30s`; the Agent resumes on its own after `spec.agent.selfResumeAfter`, default `1m`). While a switchover is open, writer failovers are not followed, and Agent upgrades, Pod reclaim and new reader groups wait.
+
+If you need failover that fully preserves existing connections, consider a layer built for that purpose, such as RDS Proxy, Pgpool-II or PgCat.
+
+### What the application is responsible for
+
+Detecting disconnects, reconnecting, retrying, and choosing which role (writer or reader) to use stay with the application. High availability, zero-downtime failover, in-flight transaction recovery and query-time role selection are outside this project's scope.
+
+The operator updates Kubernetes Services and PgBouncer configuration when the topology changes; it does not move established application-to-PgBouncer connections to another Pod. An existing connection keeps using its PgBouncer process until the application or PgBouncer closes it, or until that Pod is drained and terminated; how long that takes depends on PgBouncer's shutdown and `spec.pgbouncer.terminationGracePeriodSeconds` (default 30). PgBouncer accepts logins itself, so a reconnect can succeed while the first query still fails until the new path is ready.
 
 ## Reference measurements
 
@@ -209,7 +223,16 @@ postgresql://orders-writer.db.svc.cluster.local:6432,orders-reader.db.svc.cluste
 
 - The driver picks the Service whose role matches when it opens a connection. Use `primary` for writes, and `preferSecondary` or `any` for reads, so the reader fallback to the writer stays usable while no reader is healthy.
 
-> Connect to PgBouncer's port (`6432` by default), not Aurora's.
+**Option 3 — additional reader group Services as a host-list**
+
+```text
+postgresql://orders-reader-zone-a.db.svc.cluster.local:6432,orders-reader-zone-c.db.svc.cluster.local:6432/app?targetServerType=preferSecondary
+```
+
+- Each additional reader group (`spec.pgbouncer.additionalReaders.<key>`) has its own Service, `<cr>-reader-<key>`. Listing them lets the driver walk the groups, for example to prefer readers in the application's zone.
+- **Groups do not follow scale-out on their own:** a new reader joins a group only if it matches the group's `zone`, `include` and `exclude`. Options 1 and 2 follow every topology change automatically.
+
+> Connect to PgBouncer's port (`listen_port`, `6432` by default), not Aurora's (`5432`).
 
 ### PgBouncer settings
 
