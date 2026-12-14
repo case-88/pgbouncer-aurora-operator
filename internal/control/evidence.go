@@ -1,6 +1,7 @@
 package control
 
 import (
+	"net/netip"
 	"sort"
 	"strings"
 	"time"
@@ -348,10 +349,13 @@ func refineHealth(s Snapshot, ev *Evidence) {
 	if len(ev.Members) == 0 {
 		return
 	}
-	// source 의 IP 좌표는 전환 전 blue IP 다. Start 가 있으면 그 회차의 주소, 없으면 현재 회차의 주소로 고른다.
+	// source 의 IP 좌표는 전환 전 blue IP 다(prepare·switch 투영). Start 가 있으면 그 회차의 주소, 없으면 현재 회차의
+	// 주소로 고른다. settle 투영의 source IP 좌표는 target lane 없이 인계할 때(SettleViaSource, D-128) source current 의
+	// 주소에만 생기므로 그 구간에는 현재 회차의 주소로 고른다. 이 tick 의 probe 는 직전 tick 계획이 만든 것이고, 그
+	// 계획의 구간은 직전 tick 이 커밋한 cursor·묶음에서 다시 계산된다.
 	var ips map[string]observation.MemberIP
 	switch {
-	case ev.SourceStart != nil:
+	case ev.SourceStart != nil && planPhase(s.Transition, s.Collect.BlueGreen) != observation.PhaseSettle:
 		ips = ev.SourceStart.MemberIPs
 	case ev.SourceCurrent != nil:
 		ips = ev.SourceCurrent.MemberIPs
@@ -581,21 +585,64 @@ func hostReachable(ev Evidence, host string) bool {
 	return ok && mh.Known && mh.Reachable
 }
 
+// bgHostOn 은 활성 Blue/Green 전환 중 이 전환이 게시한 IP 와 blue(start) 이름 host 의 traffic 판정이다(§5.11 traffic 의
+// Blue/Green 예외, D-132). 그 host 를 겨눈 좌표(두 lane 의 이름·IP) 중 Fresh 하게 도달한 것이 있으면 켜고, Fresh 하게
+// 실패한 것만 있으면 끈다. 좌표가 없거나 결과가 없으면 모름이고 끄지 않는다 — 이름 교체로 member id 가 바뀌면 게시 중인
+// green IP 를 보는 좌표가 잠시 없고, switch 구간에는 source 이름 좌표가 아예 없다.
+func bgHostOn(ev Evidence, host string) bool {
+	failed := false
+	scan := func(lane map[string]MemberHealth) bool {
+		for _, mh := range lane {
+			for _, c := range [2]CoordinateHealth{mh.Name, mh.IP} {
+				if c.Address != host || !c.Known {
+					continue
+				}
+				if c.Reachable {
+					return true
+				}
+				failed = true
+			}
+		}
+		return false
+	}
+	if scan(ev.Health) || scan(ev.TargetHealth) {
+		return true
+	}
+	return !failed
+}
+
 func refineTraffic(s Snapshot, ev *Evidence) {
+	// 활성 Blue/Green 전환 중이면 IP host 와 start 의 표준 이름은 bgHostOn 으로 판정한다. IP 는 전환만 게시한다.
+	var bgNames map[string]bool
+	if bg := activeBlueGreen(s.Transition); bg != nil {
+		bgNames = startNames(bg.SourceStart)
+		if bgNames == nil {
+			bgNames = map[string]bool{}
+		}
+	}
 	ev.Traffic = make(map[PgBouncerGroup]bool, len(s.Options.ReaderGroups))
 	for _, rg := range s.Options.ReaderGroups {
 		g := PgBouncerGroup{Role: RoleReader, Name: rg.Name}
 		on := false
 		if p := ev.Published[g]; p != nil && !p.Broken {
 			for _, h := range p.Hosts {
-				if hostReachable(*ev, h) {
-					on = true
+				if bgNames != nil && (bgNames[h] || isIPHost(h)) {
+					on = bgHostOn(*ev, h)
+				} else {
+					on = hostReachable(*ev, h)
+				}
+				if on {
 					break
 				}
 			}
 		}
 		ev.Traffic[g] = on
 	}
+}
+
+func isIPHost(h string) bool {
+	_, err := netip.ParseAddr(h)
+	return err == nil
 }
 
 func refineRDS(s Snapshot, ev *Evidence) {

@@ -533,7 +533,7 @@ func TestProjectPhases(t *testing.T) {
 	}
 
 	// 같은 IP 에 source 이름 둘이 붙으면 settle 좌표를 만들지 않는다.
-	dup := &observation.Discovery{Current: bgGeneration("x", blue, []string{"10.0.1.1", "10.0.1.1"})}
+	dup := &observation.Discovery{Start: source.Start, Current: bgGeneration("x", blue, []string{"10.0.1.1", "10.0.1.1"})}
 	for k := range Project(bgPlan(observation.PhaseSettle), dup, target, t0) {
 		if k.Lane == observation.LaneSource {
 			t.Fatalf("an ip shared by two source names must not yield a settle coordinate: %v", k)
@@ -543,6 +543,55 @@ func TestProjectPhases(t *testing.T) {
 	startOnly := &observation.Discovery{Start: source.Start}
 	if n := len(Project(bgPlan(observation.PhaseSwitch), startOnly, nil, t0)); n != 2 {
 		t.Fatalf("switch from a restored start: %d coordinates, want 2", n)
+	}
+}
+
+// settle 좌표의 후보와 유일성은 source start 의 이름(표준 이름)으로만 센다. 같은 IP 의 green 임시 이름 행이 원래 이름의
+// 유일성을 깨지 않고, 임시 이름에는 좌표를 만들지 않는다(D-130).
+func TestProjectSettleUsesStartNames(t *testing.T) {
+	start := bgGeneration("x", []string{"pg-0", "pg-1"}, []string{"10.0.0.1", "10.0.0.2"})
+	// 이름 교체가 끝난 pg-0 과 아직 남은 임시 이름 행 pg-0-green 이 같은 IP 다. pg-1-green 은 아직 임시 이름이다.
+	current := bgGeneration("x", []string{"pg-0", "pg-0-green", "pg-1-green"}, []string{"10.0.1.1", "10.0.1.1", "10.0.1.2"})
+	target := &observation.Discovery{Current: bgGeneration("x", []string{"pg-0", "pg-1-green"}, []string{"10.0.1.1", "10.0.1.2"})}
+	got := Project(bgPlan(observation.PhaseSettle), &observation.Discovery{Start: start, Current: current}, target, t0)
+	var src []observation.ProbeKey
+	for k, s := range got {
+		if k.Lane == observation.LaneSource {
+			src = append(src, k)
+			if k.Member != "pg-0" || k.Coordinate.Address != "pg-0.x" || s.ExpectedIdentity != "pg-0" {
+				t.Fatalf("only the start name pg-0 may get a settle coordinate: %v expect=%s", k, s.ExpectedIdentity)
+			}
+		}
+	}
+	if len(src) != 1 {
+		t.Fatalf("settle source coordinates = %v, want pg-0.x only", src)
+	}
+}
+
+// target lane 없이 인계할 때(SettleViaSource)는 target current 가 없어도(재시작 뒤 slot 에는 Start 만 있다) source current
+// 의 start 이름 member 마다 이름·IP 좌표를 그 member 신원으로 만든다. start 에 없는 이름에는 만들지 않는다(D-128).
+func TestProjectSettleViaSource(t *testing.T) {
+	start := bgGeneration("x", []string{"pg-0", "pg-1"}, []string{"10.0.0.1", "10.0.0.2"})
+	current := bgGeneration("x", []string{"pg-0", "pg-1", "pg-2-green"}, []string{"10.0.1.1", "10.0.1.2", "10.0.1.3"})
+	plan := bgPlan(observation.PhaseSettle)
+	plan.SettleViaSource = true
+	restarted := &observation.Discovery{Start: bgGeneration("x", []string{"pg-0-green"}, []string{"10.0.1.1"})}
+	got := Project(plan, &observation.Discovery{Start: start, Current: current}, restarted, t0)
+	want := map[observation.ProbeKey]string{}
+	for _, m := range []struct{ id, ip string }{{"pg-0", "10.0.1.1"}, {"pg-1", "10.0.1.2"}} {
+		want[observation.ProbeKey{Lane: observation.LaneSource, Member: m.id,
+			Coordinate: observation.Coordinate{Kind: observation.CoordinateName, Address: m.id + ".x"}}] = m.id
+		want[observation.ProbeKey{Lane: observation.LaneSource, Member: m.id,
+			Coordinate: observation.Coordinate{Kind: observation.CoordinateIP, Address: m.ip}}] = m.id
+	}
+	t.Logf("%v", coords(got))
+	if len(got) != len(want) {
+		t.Fatalf("coordinates = %v, want %d source coordinates", coords(got), len(want))
+	}
+	for k, id := range want {
+		if s, ok := got[k]; !ok || s.ExpectedIdentity != id {
+			t.Fatalf("missing %v expecting %s: %+v", k, id, s)
+		}
 	}
 }
 

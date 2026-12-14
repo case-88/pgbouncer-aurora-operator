@@ -10,7 +10,7 @@ import (
 // observationPlan 은 이 tick 이 Coordinator 에 넘길 관측 계획이다(§5.11 8단계). Credentials 는 runtime 이 채운다.
 // member 별 이름·IP·기대 신원은 Coordinator 가 generation 에서 투영한다 — control 은 lane 의 연결 재료·모드·주기·
 // 시작 기준과 투영 구간(Phase)만 정한다.
-func observationPlan(s Snapshot, c *Cursor, bundle *BlueGreenCollect) observation.ObservationPlan {
+func observationPlan(s Snapshot, ev Evidence, c *Cursor, bundle *BlueGreenCollect) observation.ObservationPlan {
 	o, tm := s.Options, s.Timing
 	bg := activeBlueGreen(c)
 	p := observation.ObservationPlan{
@@ -40,6 +40,11 @@ func observationPlan(s Snapshot, c *Cursor, bundle *BlueGreenCollect) observatio
 			t.StartGeneration = cachedGeneration(bundle.Target.Start)
 		}
 		p.Target = &t
+		// target lane 이 신선하지 않으면(green 임시 cluster endpoint 가 사라졌다) settle 좌표를 source current 로 만든다.
+		// 재시작 뒤에는 target slot 에 Current 가 없어 target 쪽 좌표가 아예 생기지 않는다(D-128). 좌표는 관측일 뿐이고,
+		// 그 좌표로 인계하려면 canonicalHandover 가 전환 완료 근거와 신원을 따로 확인한다.
+		p.SettleViaSource = p.Phase == observation.PhaseSettle && !ev.TargetCurrentFresh &&
+			startNamed(ev.SourceCurrent, startNames(bg.SourceStart))
 	case bundle != nil:
 		p.Source.Mode = observation.ModeBlueGreen
 		p.Source.DeploymentIdentifier = bundle.DeploymentIdentifier

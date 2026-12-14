@@ -83,8 +83,12 @@ type MonitorPolicy struct {
 // ObservationPlan 은 CR 하나의 관측 계획 전체다.
 type ObservationPlan struct {
 	// Phase 는 좌표 투영 규칙이다. normal 이 아니면 Source.Mode 는 bluegreen 이어야 한다.
-	Phase  Phase
-	Source DiscoverySpec
+	Phase Phase
+	// SettleViaSource 는 settle 구간의 인계 좌표를 target lane 대신 source current 로 만들라는 표시다(D-128).
+	// control 이 target lane 이 신선하지 않고 source current 의 member hostname 이 모두 start 의 이름일 때 켠다.
+	// 그러면 source current 의 start 이름 member 마다 이름 좌표와 같은 회차 IP 좌표를 그 member 신원으로 만든다.
+	SettleViaSource bool
+	Source          DiscoverySpec
 	// Target 은 Blue/Green 묶음이 있을 때만 있다.
 	Target *DiscoverySpec
 	// Metadata 는 Blue/Green 기능을 켰을 때 있다.

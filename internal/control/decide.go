@@ -116,7 +116,7 @@ func Decide(s Snapshot) Decision {
 	}
 
 	// 8단계: 관측 계획과 다음 tick.
-	d.Observation = observationPlan(s, cursor, bundle)
+	d.Observation = observationPlan(s, ev, cursor, bundle)
 	d.NextTick = s.Timing.ReconcileInterval
 	if cursor.Active() {
 		d.NextTick = s.Timing.ReconcileFastInterval
@@ -374,7 +374,7 @@ func conditions(s Snapshot, t Tick, groups []PgBouncerGroup, intents map[PgBounc
 		out = append(out, Condition{Type: CondAgentCompatible, Status: true, Reason: ReasonContractMatch})
 	}
 
-	out = append(out, readyCondition(t, groups, intents))
+	out = append(out, readyCondition(t, groups, intents, c))
 
 	if readerFallback(ev) {
 		out = append(out, Condition{Type: CondReaderFallback, Status: true, Reason: ReasonWriterInReaders,
@@ -392,7 +392,7 @@ func conditions(s Snapshot, t Tick, groups []PgBouncerGroup, intents map[PgBounc
 	return out
 }
 
-func readyCondition(t Tick, groups []PgBouncerGroup, intents map[PgBouncerGroup]Publication) Condition {
+func readyCondition(t Tick, groups []PgBouncerGroup, intents map[PgBouncerGroup]Publication, c *Cursor) Condition {
 	ev := t.Evidence
 	if len(ev.SelfResumed) > 0 {
 		return Condition{Type: CondReady, Reason: ReasonSelfResumed, Message: "self-resumed pods: " + strings.Join(ev.SelfResumed, ", ")}
@@ -402,6 +402,9 @@ func readyCondition(t Tick, groups []PgBouncerGroup, intents map[PgBouncerGroup]
 	}
 	if !ev.Discovered || ev.WriterState != WriterPresent || !ev.KubernetesKnown {
 		return Condition{Type: CondReady, Reason: ReasonEvidenceUnknown}
+	}
+	if why := handoverStalled(t, c); why != "" {
+		return Condition{Type: CondReady, Reason: ReasonHandoverStalled, Message: why}
 	}
 	var pending []string
 	for _, g := range groups {

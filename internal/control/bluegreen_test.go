@@ -42,14 +42,32 @@ type bgEnv struct {
 	// greenGone: 이름 교체로 green member 의 신원이 바뀌어 target probe 가 모두 도달 실패다. 그 전에 본 마지막 응답은
 	// 읽기 전용이었다(steady 전).
 	greenGone bool
-	// writerIPUnknown: green writer 의 IP 좌표 probe 결과가 아직 없다.
-	writerIPUnknown bool
-	// staleWriterDNS: 이름 교체 직후 target writer member 의 이름이 아직 옛 blue writer IP 로 풀린다. 그 IP 좌표는
-	// blue 의 -old1 신원으로 답한다(라이브 관측 2026-12-14 03:52:57).
-	staleWriterDNS bool
-	// tempNames: source cluster endpoint 가 이름 교체 전의 green 을 가리킨다. source current 의 member 가 green 임시
-	// 이름이고, 그 이름 좌표는 green member 에 닿는다(라이브 관측 2026-12-14).
+	// ipUnknown 에 든 target member(index)는 IP 좌표 probe 결과가 아직 없다(member id 가 바뀌어 probe 를 새로 만드는 중).
+	ipUnknown map[int]bool
+	// ipIdentity 는 target member(index)의 IP 좌표가 답하는 신원을 바꾼다.
+	ipIdentity map[int]string
+	// srcNameIdentity·srcIPIdentity 는 source current 가 green 일 때(tempNames) source lane 의 그 member(index) 이름·IP
+	// 좌표가 답하는 신원을 바꾼다. 이름 좌표 연결이 옛 blue 에 붙어 재사용되거나, IP 가 옛 회차 결과인 경우다 — target lane
+	// 없이 인계할 때 ⑤·⑥ 이 각각 필요한지 본다.
+	srcNameIdentity, srcIPIdentity map[int]string
+	// renamed 에 든 member(index)는 인스턴스 이름 교체가 끝났다. target member id 가 원래(blue) 이름이 되고
+	// (라이브 2026-12-14: pg-poc-0-green-xxxx → pg-poc-0), 옛 blue IP 는 -old1 신원으로 답한다.
+	renamed map[int]bool
+	// staleDNS 에 든 member(index)는 이름 교체 직후 원래 이름이 아직 옛 blue IP 로 풀린다(몇 초~십수 초). 그 이름과 그
+	// IP 로 닿는 곳은 옛 blue 라 -old1 신원으로 답한다(라이브 2026-12-14 03:52:57).
+	staleDNS map[int]bool
+	// tempNames: source cluster endpoint 가 green 을 가리킨다. source current 의 member 는 green member 다 — 이름 교체 전이면
+	// 임시 이름, 끝났으면 원래 이름이다. 그 이름 좌표는 green member 에 닿는다(라이브 관측 2026-12-14).
 	tempNames bool
+	// targetDead: green 임시 cluster endpoint 가 사라져 target lane 회차가 실패한다. 마지막 성공 회차는 낡은 채 남는다.
+	// targetGone: 재시작 뒤라 target slot 에 Current 가 아예 없다(Start 만 심긴다).
+	targetDead, targetGone bool
+	// noSourceStart: source slot 에 아직 Start 가 없다(준비 모드의 첫 완성 회차 전).
+	noSourceStart bool
+	// startTemp: source slot 의 Start 가 green 임시 이름의 회차다(전환이 시작된 뒤 slot 이 Start 를 잡았다).
+	startTemp bool
+	// plan 은 직전 tick 의 관측 계획이다. SettleViaSource 면 Coordinator 처럼 source current 의 IP 좌표를 만든다.
+	plan observation.ObservationPlan
 }
 
 func targetInstances(ids []string) []observation.Instance {
@@ -61,8 +79,8 @@ func targetInstances(ids []string) []observation.Instance {
 }
 
 func (e *bgEnv) gip(i int) string {
-	if i == 0 && e.staleWriterDNS {
-		return blueIP(0)
+	if e.staleDNS[i] {
+		return blueIP(i)
 	}
 	if i == 0 && e.movedWriterIP != "" {
 		return e.movedWriterIP
@@ -71,6 +89,26 @@ func (e *bgEnv) gip(i int) string {
 		return greenIP(1)
 	}
 	return greenIP(i)
+}
+
+// tid 는 target member i 의 server_id 다. 이름 교체가 끝난 member 는 원래(blue) 이름이다.
+func (e *bgEnv) tid(i int) string {
+	if e.renamed[i] {
+		return e.blue()[i]
+	}
+	return e.green[i]
+}
+
+func (e *bgEnv) blue() []string {
+	return append([]string{e.w.writer}, e.w.readers...)
+}
+
+// answer 는 member i 의 이름이나 IP 로 닿은 인스턴스가 답하는 신원이다. 원래 이름이 아직 옛 blue 로 풀리면 -old1 이다.
+func (e *bgEnv) answer(i int) string {
+	if e.staleDNS[i] {
+		return e.blue()[i] + "-old1"
+	}
+	return e.tid(i)
 }
 
 const greenDomainHost = ".c9x1.rds"
@@ -101,8 +139,7 @@ func (e *bgEnv) snapshot() Snapshot {
 	s.Timing.MetadataInterval, s.Timing.MetadataPrepared, s.Timing.MetadataFast = time.Minute, time.Second, 100*time.Millisecond
 
 	// source: blue 이름과 그 IP. 인계 뒤에는 같은 이름이 green IP 로 resolve 된다.
-	blue := []string{e.w.writer}
-	blue = append(blue, e.w.readers...)
+	blue := e.blue()
 	src := s.Discovery[observation.LaneSource]
 	src.DeploymentIdentifier = "bgd-1"
 	cur := *src.Current
@@ -111,7 +148,7 @@ func (e *bgEnv) snapshot() Snapshot {
 	for i, id := range blue {
 		startIPs[host(id)] = observation.MemberIP{Address: blueIP(i)}
 		ip := blueIP(i)
-		if e.handedOver && i < len(e.green) {
+		if e.handedOver && i < len(e.green) && !e.staleDNS[i] {
 			ip = greenIP(i)
 			if e.dupTargetIP {
 				ip = greenIP(0)
@@ -122,37 +159,57 @@ func (e *bgEnv) snapshot() Snapshot {
 	start := cur
 	start.MemberIPs = startIPs
 	src.Start = &start
-	if e.tempNames {
-		cur.Topology = observation.Topology{Writer: e.green[0], WriterCount: 1, Readers: e.green[1:], Port: 5432,
-			Endpoints: map[string]string{}}
-		cur.MemberIPs = map[string]observation.MemberIP{}
-		for i, id := range e.green {
-			cur.Topology.Endpoints[id] = host(id)
-			cur.MemberIPs[host(id)] = observation.MemberIP{Address: e.gip(i)}
+	greenGen := func() observation.Generation {
+		g := cur
+		g.Topology = observation.Topology{Writer: e.tid(0), WriterCount: 1, Port: 5432, Endpoints: map[string]string{}}
+		g.MemberIPs = map[string]observation.MemberIP{}
+		for i := range e.green {
+			id := e.tid(i)
+			if i > 0 {
+				g.Topology.Readers = append(g.Topology.Readers, id)
+			}
+			g.Topology.Endpoints[id] = host(id)
+			g.MemberIPs[host(id)] = observation.MemberIP{Address: e.gip(i)}
 		}
+		return g
+	}
+	if e.startTemp {
+		g := greenGen()
+		src.Start = &g
+	}
+	if e.noSourceStart {
+		src.Start = nil
+	}
+	if e.tempNames {
+		cur = greenGen()
 	}
 	src.Current = &cur
 	s.Discovery[observation.LaneSource] = src
 
-	// target: green topology 와 IP.
-	gtop := observation.Topology{Writer: e.green[0], WriterCount: 1, Readers: e.green[1:], Port: 5432,
-		Endpoints: map[string]string{}}
-	gips := map[string]observation.MemberIP{}
-	for i, id := range e.green {
-		gtop.Endpoints[id] = host(id)
-		gips[host(id)] = observation.MemberIP{Address: e.gip(i)}
+	// target: green topology 와 IP. 사라진 green 임시 cluster endpoint 로는 회차가 실패하고 마지막 성공만 낡은 채 남는다.
+	tgen := greenGen()
+	tgen.Number, tgen.ObservedAt, tgen.Source = 3, seen, observation.GenerationLive
+	td := observation.Discovery{Lane: observation.LaneTarget, DeploymentIdentifier: "bgd-1", Current: &tgen,
+		LatestAttempt: observation.Attempt{StartedAt: seen, ObservedAt: seen, Checked: true}}
+	if e.targetDead || e.targetGone {
+		tgen.ObservedAt = now.Add(-30 * time.Second)
+		td.LatestAttempt.Checked = false
 	}
-	s.Discovery[observation.LaneTarget] = observation.Discovery{
-		Lane: observation.LaneTarget, DeploymentIdentifier: "bgd-1",
-		Current:       &observation.Generation{Number: 3, Topology: gtop, ObservedAt: seen, MemberIPs: gips, Source: observation.GenerationLive},
-		LatestAttempt: observation.Attempt{StartedAt: seen, ObservedAt: seen, Checked: true},
+	if e.targetGone {
+		td.Current = nil
 	}
+	s.Discovery[observation.LaneTarget] = td
 
 	probe := func(lane observation.Lane, member string, kind observation.CoordinateKind, addr, expect, identity string, ro bool) {
 		k := observation.ProbeKey{Lane: lane, Member: member, Coordinate: observation.Coordinate{Kind: kind, Address: addr}}
-		last := observation.ProbeResult{ObservedAt: seen, Reachable: true, ReadOnly: ro, InRecovery: ro, Identity: identity}
-		p := observation.Probe{Key: k, ExpectedIdentity: expect, ObservedAt: seen, Last: &last,
-			Level: observation.Level{Reachable: true, Count: 100, Since: now.Add(-time.Hour)}}
+		// 실제 monitor 처럼 기대한 신원으로 답했을 때만 도달이다. 신원이 다르면 방금 시작한 실패 구간이다.
+		ok := identity == expect
+		last := observation.ProbeResult{ObservedAt: seen, Reachable: ok, ReadOnly: ro, InRecovery: ro, Identity: identity}
+		lv := observation.Level{Reachable: true, Count: 100, Since: now.Add(-time.Hour)}
+		if !ok {
+			lv = observation.Level{Count: 1, Since: seen}
+		}
+		p := observation.Probe{Key: k, ExpectedIdentity: expect, ObservedAt: seen, Last: &last, Level: lv}
 		if e.steady > 0 && (member == e.w.writer || member == e.green[0]) {
 			prev := last
 			prev.ObservedAt, prev.ReadOnly, prev.InRecovery = now.Add(-e.steady), !ro, !ro
@@ -168,33 +225,56 @@ func (e *bgEnv) snapshot() Snapshot {
 		}
 		s.Probes[k] = p
 	}
-	for i, id := range e.green {
+	for i := range e.green {
+		id := e.tid(i)
 		ro := i > 0 || !e.greenWritable
-		ident := id
-		if i == 0 && e.staleWriterDNS {
-			ident = e.w.writer + "-old1"
+		ident := e.answer(i)
+		if v := e.ipIdentity[i]; v != "" {
+			ident = v
 		}
-		if !(i == 0 && e.writerIPUnknown) {
+		if !e.ipUnknown[i] {
 			probe(observation.LaneTarget, id, observation.CoordinateIP, e.gip(i), id, ident, ro)
 		}
-		probe(observation.LaneTarget, id, observation.CoordinateName, host(id), id, id, ro)
+		probe(observation.LaneTarget, id, observation.CoordinateName, host(id), id, e.answer(i), ro)
 	}
 	if e.tempNames {
-		for i, id := range e.green {
-			probe(observation.LaneSource, id, observation.CoordinateName, host(id), id, id, i > 0 || !e.greenWritable)
+		for i := range e.green {
+			id, ro := e.tid(i), i > 0 || !e.greenWritable
+			nameIdent, ipIdent := e.answer(i), e.answer(i)
+			if v := e.srcNameIdentity[i]; v != "" {
+				nameIdent = v
+			}
+			if v := e.srcIPIdentity[i]; v != "" {
+				ipIdent = v
+			}
+			probe(observation.LaneSource, id, observation.CoordinateName, host(id), id, nameIdent, ro)
+			if e.plan.SettleViaSource {
+				probe(observation.LaneSource, id, observation.CoordinateIP, e.gip(i), id, ipIdent, ro)
+			}
 		}
 	}
 	for i, id := range blue {
+		if e.tempNames && e.renamed[i] {
+			continue // source current 가 이름 교체를 마친 green 이다. 그 member 의 좌표는 위에서 만들었다
+		}
 		ro := i > 0 || e.blueLocked
-		probe(observation.LaneSource, id, observation.CoordinateIP, blueIP(i), id, id, ro)
+		ident := id
+		if e.renamed[i] {
+			ident = id + "-old1" // 이름 교체 뒤 옛 blue 는 -old1 이다
+		}
+		probe(observation.LaneSource, id, observation.CoordinateIP, blueIP(i), id, ident, ro)
 		if e.nameUnknown {
 			continue
 		}
 		if e.handedOver && i < len(e.green) && !e.badName[i] {
 			// settle 투영: 표준 이름이 green member 에 닿는다.
-			probe(observation.LaneSource, id, observation.CoordinateName, host(id), e.green[i], e.green[i], i > 0 || !e.greenWritable)
+			probe(observation.LaneSource, id, observation.CoordinateName, host(id), e.tid(i), e.tid(i), i > 0 || !e.greenWritable)
 		} else {
-			probe(observation.LaneSource, id, observation.CoordinateName, host(id), id, id, ro)
+			nameIdent := id
+			if e.staleDNS[i] {
+				nameIdent = id + "-old1" // 원래 이름이 아직 옛 blue 로 풀린다
+			}
+			probe(observation.LaneSource, id, observation.CoordinateName, host(id), id, nameIdent, ro)
 		}
 	}
 
@@ -234,6 +314,7 @@ func (e *bgEnv) step(t *testing.T, ack bool) Decision {
 	}
 	e.w.commit(d, ack, 100*time.Millisecond)
 	e.collect = d.Status.Collect
+	e.plan = d.Observation
 	return d
 }
 
@@ -453,7 +534,7 @@ func TestObservationPlanKeepsCursorDeployment(t *testing.T) {
 	s := e.snapshot()
 	s.Collect.BlueGreen = &BlueGreenCollect{DeploymentIdentifier: "bgd-2",
 		Target: TargetLaneCollect{WriterEndpoint: "other-green", Port: 5432, Start: &StartGeneration{Number: 99}}}
-	p := observationPlan(s, d.Status.Transition, s.Collect.BlueGreen)
+	p := observationPlan(s, refine(s), d.Status.Transition, s.Collect.BlueGreen)
 	if p.Source.DeploymentIdentifier != "bgd-1" || p.Source.StartGeneration == nil ||
 		p.Source.StartGeneration.Number != cursorStart.Number || p.Source.StartGeneration.Source != observation.GenerationCached {
 		t.Fatalf("source baseline must come from the cursor: %+v", p.Source)
@@ -615,8 +696,9 @@ func TestBlueGreenWriterIPMoveWithResumeSameTick(t *testing.T) {
 	}
 }
 
-// Settle 단계에서 실패로 끝낸 전환은 처리한 배포로 남기지 않는다(5.11b 7.2, D-111).
-func TestBlueGreenSettleFailureNotRecorded(t *testing.T) {
+// 표준 이름을 게시한 뒤(Settle)에는 실패 신호로 blue 로 되돌리지 않는다(1차 설계 "Settle/* — 실패를 이 경로로 처리하지
+// 않음", D-131). 되돌리면 이미 green 을 가리키는 이름이나 인계 증거 없이 고른 reader 를 게시한다. 완료 확인을 기다려 끝낸다.
+func TestBlueGreenSettleIgnoresFailure(t *testing.T) {
 	e := newBG()
 	twoWayToSwitchDone(t, e)
 	e.greenWritable = true
@@ -633,15 +715,51 @@ func TestBlueGreenSettleFailureNotRecorded(t *testing.T) {
 	if phaseOf(d) != "Settle/Started" {
 		t.Fatalf("setup: %s", phaseOf(d))
 	}
+	settled := d.Status.Transition.BlueGreen.Published
 	e.status = observation.SwitchFailed
-	for i := 0; i < 6 && d.Status.Transition.EndedAt.IsZero(); i++ {
+	for i := 0; i < 4; i++ {
 		d = e.step(t, true)
+		c := d.Status.Transition
+		if c.Exit == ExitFailed || phaseOf(d) != "Settle/Started" {
+			t.Fatalf("a failure signal after the canonical names must not roll back: %s exit=%q", phaseOf(d), c.Exit)
+		}
+		for g, r := range c.BlueGreen.Published {
+			if !reflect.DeepEqual(r.Hosts, settled[g].Hosts) {
+				t.Fatalf("group %s republished %v, want the canonical %v", g, r.Hosts, settled[g].Hosts)
+			}
+		}
+		if d.RefreshRDS.IsZero() {
+			t.Fatal("settle must keep pulling RDS for the completion")
+		}
 	}
-	if d.Status.Transition.EndedAt.IsZero() || d.Status.Transition.Exit != ExitFailed {
-		t.Fatalf("settle failure must end with Failed: %+v", d.Status.Transition)
+	e.status = observation.SwitchCompleted
+	d = e.step(t, true)
+	if c := d.Status.Transition; phaseOf(d) != "Settle/Done" || c.Exit != ExitNormal || d.Status.Collect.LastDeployment != "bgd-1" {
+		t.Fatalf("settle ends on completion: %s exit=%q last=%q", phaseOf(d), c.Exit, d.Status.Collect.LastDeployment)
 	}
-	if got := d.Status.Collect.LastDeployment; got != "" {
-		t.Fatalf("a failed settle must not record the deployment: %q", got)
+}
+
+// 함수 없이(Suspect) 연 전환도 Settle 에 들어간 뒤에는 RDS 의 SWITCHOVER_FAILED 로 되돌리지 않는다(D-131).
+func TestBlueGreenSuspectSettleIgnoresRDSFailure(t *testing.T) {
+	e := newBG()
+	suspectToSwitch(t, e)
+	e.step(t, true) // Switch/Done
+	e.greenWritable = true
+	e.step(t, true) // Resume/Started
+	if d := e.step(t, true); phaseOf(d) != "Resume/Done" {
+		t.Fatalf("setup: %s", phaseOf(d))
+	}
+	e.handedOver = true
+	d := e.step(t, true)
+	if phaseOf(d) != "Settle/Started" {
+		t.Fatalf("setup: %s", phaseOf(d))
+	}
+	e.w.now = d.Status.Transition.Since.Add(100 * time.Millisecond)
+	e.rdsRound = bgRound(e, observation.DeploymentSwitchoverFailed, e.w.now)
+	for i := 0; i < 3; i++ {
+		if d = e.step(t, true); d.Status.Transition.Exit == ExitFailed || phaseOf(d) != "Settle/Started" {
+			t.Fatalf("an RDS failure after the canonical names must not roll back: %s exit=%q", phaseOf(d), d.Status.Transition.Exit)
+		}
 	}
 }
 
@@ -1022,7 +1140,7 @@ func TestBlueGreenRefreshRejectsUnverifiedTargetIP(t *testing.T) {
 	e := newBG()
 	twoWayToResumeDone(t, e)
 	before := e.w.transition.BlueGreen.TargetIPPublished[writerGroup]
-	e.staleWriterDNS = true
+	e.renamed, e.staleDNS = map[int]bool{0: true, 1: true}, map[int]bool{0: true}
 	for i := 0; i < 3; i++ {
 		d := e.step(t, true)
 		for g, p := range d.Publish {
@@ -1045,7 +1163,7 @@ func TestBlueGreenFirstJumpWaitsForVerifiedWriterIP(t *testing.T) {
 	e.step(t, true)
 	e.status = observation.SwitchInitiated
 	e.step(t, true)
-	e.status, e.blueLocked, e.writerIPUnknown = observation.SwitchInProgress, true, true
+	e.status, e.blueLocked, e.ipUnknown = observation.SwitchInProgress, true, map[int]bool{0: true}
 	for i := 0; i < 2; i++ {
 		d := e.step(t, true)
 		if c := d.Status.Transition; c == nil || c.Phase == PhaseSwitch || c.Exit != "" {
@@ -1057,7 +1175,7 @@ func TestBlueGreenFirstJumpWaitsForVerifiedWriterIP(t *testing.T) {
 			}
 		}
 	}
-	e.writerIPUnknown = false
+	e.ipUnknown = nil
 	d := e.step(t, true)
 	if phaseOf(d) != "Switch/Started" || !d.Publish[writerGroup].Mode.Pauses() || d.Publish[writerGroup].Hosts[0] != greenIP(0) {
 		t.Fatalf("verified writer IP jumps: %s %+v", phaseOf(d), d.Publish[writerGroup])
@@ -1162,5 +1280,291 @@ func TestSettingsChangeDoesNotInheritKill(t *testing.T) {
 	p := d.Publish[writerGroup]
 	if p.Generation <= w.published[writerGroup].Generation || p.Mode != ModeReload {
 		t.Fatalf("a settings change must publish a new reload generation: cur=%+v want=%+v", w.published[writerGroup], p)
+	}
+}
+
+// 이름 교체로 target member id 가 원래 이름으로 바뀌면 probe 를 새로 만든다. 첫 결과 전이나 원래 이름 DNS 가 잠시 옛
+// blue 를 주는 동안에도 이미 게시한 reader IP 는 목록에 남는다 — 목록이 줄고 늘 때마다 reloadKill 세대가 나가 진행 중인
+// reader client 가 끊긴다(D-129). 그 IP 좌표가 다른 신원으로 답할 때만 뺀다.
+func TestBlueGreenRenameKeepsPublishedReaderIPs(t *testing.T) {
+	e := newBG()
+	e.green = []string{"orders-1-green", "orders-2-green", "orders-3-green"}
+	twoWayToResumeDone(t, e)
+	b := e.w.transition.BlueGreen
+	reader, writer := b.TargetIPPublished[defaultReaderGroup], b.TargetIPPublished[writerGroup]
+	if !reflect.DeepEqual(reader.Hosts, []string{greenIP(1), greenIP(2)}) {
+		t.Fatalf("setup: reader %+v", reader)
+	}
+	all := map[int]bool{0: true, 1: true, 2: true}
+	for i, st := range []struct {
+		name      string
+		ipUnknown map[int]bool
+		staleDNS  map[int]bool
+	}{
+		{"probe being created for the new member id", map[int]bool{1: true}, nil},
+		{"original name still resolves to the old blue", nil, map[int]bool{1: true}},
+		{"dns caught up", nil, nil},
+	} {
+		e.renamed, e.ipUnknown, e.staleDNS = all, st.ipUnknown, st.staleDNS
+		d := e.step(t, true)
+		got := d.Status.Transition.BlueGreen.TargetIPPublished
+		if r := got[defaultReaderGroup]; r.Generation != reader.Generation || !reflect.DeepEqual(r.Hosts, reader.Hosts) {
+			t.Fatalf("step %d (%s): reader receipt moved from %+v to %+v", i, st.name, reader, r)
+		}
+		if w := got[writerGroup]; !reflect.DeepEqual(w.Hosts, writer.Hosts) {
+			t.Fatalf("step %d (%s): writer receipt moved to %+v", i, st.name, w)
+		}
+	}
+	e.ipIdentity = map[int]string{2: "orders-9"}
+	d := e.step(t, true)
+	if r := d.Status.Transition.BlueGreen.TargetIPPublished[defaultReaderGroup]; !reflect.DeepEqual(r.Hosts, []string{greenIP(1)}) {
+		t.Fatalf("a published IP answering as another member must leave: %+v", r)
+	}
+}
+
+// green 임시 cluster endpoint 가 사라져 target lane 이 신선하지 않아도, 이름 교체가 끝나 source current 가 원래 이름만
+// 보이고 전환 완료 근거가 있으면 source current 로 인계한다. ⑤⑥ 은 그 member 신원으로 만든 source 좌표로 본다 — 원래
+// 이름이 아직 옛 blue 로 풀리는 동안은 넘기지 않는다(D-128).
+func TestBlueGreenHandoverWithoutTargetLane(t *testing.T) {
+	e := newBG()
+	twoWayToResumeDone(t, e)
+	e.tempNames, e.targetDead = true, true
+	for i := 0; i < 2; i++ {
+		if d := e.step(t, true); phaseOf(d) != "Resume/Done" || d.Observation.SettleViaSource {
+			t.Fatalf("temporary names must not hand over: %s viaSource=%v", phaseOf(d), d.Observation.SettleViaSource)
+		}
+	}
+	e.renamed, e.staleDNS = map[int]bool{0: true, 1: true}, map[int]bool{0: true}
+	for i := 0; i < 2; i++ {
+		if d := e.step(t, true); phaseOf(d) != "Resume/Done" || !d.Observation.SettleViaSource {
+			t.Fatalf("an original name still on the old blue must not hand over: %s viaSource=%v", phaseOf(d), d.Observation.SettleViaSource)
+		}
+	}
+	e.staleDNS = nil
+	// ⑤·⑥ 은 각각 필요하다. 하나만 다른 신원으로 답해도 넘기지 않는다.
+	for _, st := range []struct {
+		name         string
+		nameID, ipID map[int]string
+	}{
+		{"name coordinate still on the old blue", map[int]string{0: "orders-1-old1"}, nil},
+		{"IP coordinate answers another member", nil, map[int]string{0: "orders-1-old1"}},
+	} {
+		e.srcNameIdentity, e.srcIPIdentity = st.nameID, st.ipID
+		if d := e.step(t, true); phaseOf(d) != "Resume/Done" {
+			t.Fatalf("%s: the source-only handover needs both the name and the IP coordinate: %s", st.name, phaseOf(d))
+		}
+	}
+	e.srcNameIdentity, e.srcIPIdentity = nil, nil
+	d := e.step(t, true)
+	if phaseOf(d) != "Settle/Started" {
+		t.Fatalf("source-only handover: %s", phaseOf(d))
+	}
+	if w, r := d.Publish[writerGroup], d.Publish[defaultReaderGroup]; !reflect.DeepEqual(w.Hosts, []string{host("orders-1")}) ||
+		!reflect.DeepEqual(r.Hosts, []string{host("orders-2")}) || w.ServerTLSMode != "" {
+		t.Fatalf("canonical names: writer %+v reader %+v", w, r)
+	}
+}
+
+// 재시작 뒤에는 target slot 에 Current 가 없어 target 쪽 좌표가 아예 없다. 계획이 source current 로 좌표를 만들게 하고
+// (SettleViaSource), 그 좌표가 member 신원으로 답하고 전환 완료 근거가 있을 때 인계한다. 완료 근거가 없으면 이름이 모두
+// 원래 이름이어도 넘기지 않는다 — 이름 교체 전 blue 도 같은 이름이다(D-128).
+func TestBlueGreenHandoverWithoutTargetLaneAfterRestart(t *testing.T) {
+	e := newBG()
+	twoWayToResumeDone(t, e)
+	e.tempNames, e.targetGone, e.from = true, true, observation.LaneSource
+	e.renamed = map[int]bool{0: true, 1: true}
+	for i := 0; i < 3; i++ {
+		d := e.step(t, true)
+		if phaseOf(d) != "Resume/Done" || !d.Observation.SettleViaSource {
+			t.Fatalf("no completion evidence: %s viaSource=%v", phaseOf(d), d.Observation.SettleViaSource)
+		}
+		if d.RefreshRDS.IsZero() {
+			t.Fatal("must ask RDS for the completion")
+		}
+	}
+	e.status = observation.SwitchCompleted
+	d := e.step(t, true)
+	if phaseOf(d) != "Settle/Started" {
+		t.Fatalf("handover after restart: %s", phaseOf(d))
+	}
+	if w := d.Publish[writerGroup]; !reflect.DeepEqual(w.Hosts, []string{host("orders-1")}) {
+		t.Fatalf("writer canonical name: %+v", w)
+	}
+}
+
+// switchTimeout 이 지나도 표준 이름으로 넘어가지 못하면 Ready=False(HandoverStalled)로 알린다 — 그동안 writer failover
+// 추종·Agent 교체·Pod 회수·새 그룹 생성이 멈춰 있다. runtime 은 Ready=False 를 Warning event 로 남긴다(D-128).
+func TestBlueGreenStalledHandoverIsReported(t *testing.T) {
+	e := newBG()
+	twoWayToResumeDone(t, e)
+	e.tempNames, e.targetDead = true, true // 이름 교체 전에 target lane 을 잃었다
+	d := e.step(t, true)
+	if c := condition(d, CondReady); c.Reason == ReasonHandoverStalled {
+		t.Fatalf("not expired yet: %+v", c)
+	}
+	e.w.now = e.w.now.Add(3 * time.Minute)
+	d = e.step(t, true)
+	c := condition(d, CondReady)
+	if phaseOf(d) != "Resume/Done" || d.Status.Transition.Exit != ExitTimeout || c.Status || c.Reason != ReasonHandoverStalled ||
+		!strings.Contains(c.Message, "target lane") {
+		t.Fatalf("stalled handover: %s exit=%q ready=%+v", phaseOf(d), d.Status.Transition.Exit, c)
+	}
+	e.renamed, e.status, e.from = map[int]bool{0: true, 1: true}, observation.SwitchCompleted, observation.LaneSource
+	for i := 0; i < 3 && phaseOf(d) != "Settle/Started"; i++ {
+		d = e.step(t, true)
+	}
+	if c := condition(d, CondReady); phaseOf(d) != "Settle/Started" || c.Reason == ReasonHandoverStalled {
+		t.Fatalf("after handover: %s ready=%+v", phaseOf(d), c)
+	}
+}
+
+// 되돌릴 이름은 cursor 의 SourceStart 에 있던 표준 이름뿐이다. source cluster endpoint 가 이미 green 을 가리켜 source
+// current 에 green 임시 이름이 나와도 그 이름을 blue 로 게시하지 않는다(D-130).
+func TestBlueGreenRollbackUsesStartNames(t *testing.T) {
+	e := newBG()
+	twoWayToSwitchDone(t, e)
+	e.tempNames, e.status = true, observation.SwitchFailed
+	e.step(t, false) // RESUME 먼저
+	d := e.step(t, false)
+	if w, r := d.Publish[writerGroup], d.Publish[defaultReaderGroup]; !reflect.DeepEqual(w.Hosts, []string{host("orders-1")}) ||
+		!reflect.DeepEqual(r.Hosts, []string{host("orders-2"), host("orders-3")}) {
+		t.Fatalf("rollback must publish the start names: writer %+v reader %+v", w, r)
+	}
+}
+
+// 준비 묶음에 Source.Start 가 없으면 입구를 열지 않는다. 표준 이름이 cursor 의 SourceStart 하나라서, 없는 채로 열면
+// 전환 뒤 green 회차가 그 자리를 채운다(D-130).
+func TestBlueGreenNoCursorWithoutSourceStart(t *testing.T) {
+	e := newBG()
+	e.noSourceStart = true
+	e.step(t, true)
+	e.status = observation.SwitchInitiated
+	if d := e.step(t, true); d.Status.Transition != nil {
+		t.Fatalf("no cursor without a source start: %s", phaseOf(d))
+	}
+	e.noSourceStart = false
+	if d := e.step(t, true); phaseOf(d) != "Confirm/Started" || d.Status.Transition.BlueGreen.SourceStart == nil {
+		t.Fatalf("opens once the start is known: %s", phaseOf(d))
+	}
+}
+
+// 인계의 표준 이름은 cursor 의 SourceStart 다. 관측 slot 의 Start 가 전환 뒤 green 회차(임시 이름)로 잡혀 있어도 그
+// 이름으로 인계하지 않는다(D-130).
+func TestBlueGreenHandoverUsesCursorStart(t *testing.T) {
+	e := newBG()
+	twoWayToResumeDone(t, e)
+	e.startTemp, e.tempNames = true, true
+	for i := 0; i < 3; i++ {
+		if d := e.step(t, true); phaseOf(d) != "Resume/Done" {
+			t.Fatalf("temporary names from the slot start must not hand over: %s publish=%+v", phaseOf(d), d.Publish)
+		}
+	}
+}
+
+// 전환 중 traffic 게이트는 좌표가 없는 host 를 끄지 않는다. 이름 교체로 member id 가 바뀌면 게시 중인 green IP 를 보는
+// 좌표가 잠시 없고, switch 구간에는 blue 이름을 보는 source 이름 좌표가 없다. 그 host 를 겨눈 좌표가 다른 신원·도달 실패로
+// 답할 때만 끈다(D-132).
+func TestBlueGreenTrafficKeepsUnobservedHosts(t *testing.T) {
+	e := newBG()
+	twoWayToResumeDone(t, e)
+	e.renamed = map[int]bool{0: true, 1: true}
+	for _, st := range []struct {
+		name      string
+		ipUnknown map[int]bool
+		staleDNS  map[int]bool
+		identity  map[int]string
+		want      bool
+	}{
+		{"probe being created for the new member id", map[int]bool{1: true}, nil, nil, true},
+		{"original name still resolves to the old blue", nil, map[int]bool{1: true}, nil, true},
+		{"published IP answers as another member", nil, nil, map[int]string{1: "orders-9"}, false},
+	} {
+		e.ipUnknown, e.staleDNS, e.ipIdentity = st.ipUnknown, st.staleDNS, st.identity
+		if got := refine(e.snapshot()).Traffic[defaultReaderGroup]; got != st.want {
+			t.Fatalf("%s: traffic=%v, want %v", st.name, got, st.want)
+		}
+	}
+
+	// 좌표 없는 reader 그룹은 blue 이름에 남는다(D-105). source cluster endpoint 가 green 을 가리켜 source current 에 그
+	// 이름이 없어도 끄지 않는다.
+	e2 := newBG()
+	analytics := PgBouncerGroup{Role: RoleReader, Name: "analytics"}
+	e2.w.groups = append(e2.w.groups, ReaderGroupOptions{Name: "analytics", Include: []string{"orders-9-green"}})
+	e2.w.published[analytics] = &PublishedFacts{Generation: 1, Hosts: []string{host("orders-2"), host("orders-3")}, Port: 5432, Mode: ModeReload, SettingsDigest: "d"}
+	e2.w.acked[analytics] = 1
+	twoWayToSwitchDone(t, e2)
+	if _, ok := e2.w.transition.BlueGreen.TargetIPPublished[analytics]; ok {
+		t.Fatal("setup: analytics must stay on blue names")
+	}
+	e2.tempNames = true
+	if !refine(e2.snapshot()).Traffic[analytics] {
+		t.Fatal("blue names without a coordinate must keep traffic")
+	}
+}
+
+// 완료 확인은 이 전환의 배포만 본다. 같은 cluster 의 다른 배포가 SWITCHOVER_COMPLETED 여도 끝내지 않는다(D-133).
+func TestBlueGreenCompletionNeedsSameDeployment(t *testing.T) {
+	e := newBG()
+	twoWayToResumeDone(t, e)
+	e.handedOver = true
+	d := e.step(t, true)
+	if phaseOf(d) != "Settle/Started" {
+		t.Fatalf("setup: %s", phaseOf(d))
+	}
+	e.w.now = d.Status.Transition.Since.Add(100 * time.Millisecond)
+	other := bgRound(e, observation.DeploymentSwitchoverCompleted, e.w.now)
+	other.BlueGreen.DeploymentIdentifier = "bgd-other"
+	e.rdsRound = other
+	if d = e.step(t, true); phaseOf(d) != "Settle/Started" {
+		t.Fatalf("another deployment's completion must not end this switch: %s", phaseOf(d))
+	}
+	e.rdsRound = bgRound(e, observation.DeploymentSwitchoverCompleted, e.w.now)
+	if d = e.step(t, true); phaseOf(d) != "Settle/Done" {
+		t.Fatalf("this deployment's completion ends it: %s", phaseOf(d))
+	}
+}
+
+// 끝낸 배포의 묶음은 RDS 가 확인하지 못한 회차(이름 교체 틈)에도 지운다. 남기면 TLS require 와 prepare 투영이 다음 RDS
+// 회차까지 이어진다(D-104·D-133).
+func TestBlueGreenFinishedBundleDroppedWithoutRDS(t *testing.T) {
+	e := newBG()
+	twoWayToResumeDone(t, e)
+	e.handedOver = true
+	e.step(t, true)
+	e.status = observation.SwitchCompleted
+	d := e.step(t, true)
+	if phaseOf(d) != "Settle/Done" || d.Status.Collect.LastDeployment != "bgd-1" {
+		t.Fatalf("setup: %s last=%q", phaseOf(d), d.Status.Collect.LastDeployment)
+	}
+	e.rdsRound = &observation.RDSRound{StartedAt: e.w.now, ObservedAt: e.w.now, BlueGreen: observation.BlueGreen{Checked: false}}
+	d = e.step(t, true)
+	if d.Status.Collect.BlueGreen != nil || d.Observation.Phase != observation.PhaseNormal {
+		t.Fatalf("a finished deployment's bundle must go without waiting for RDS: %+v plan=%s", d.Status.Collect.BlueGreen, d.Observation.Phase)
+	}
+	if w := d.Publish[writerGroup]; w.ServerTLSMode != "" {
+		t.Fatalf("TLS must return to the user value: %+v", w)
+	}
+}
+
+// cluster 이름 교체(RDS "없음")가 reader 인스턴스 이름 교체보다 먼저 끝나도 source current 에 green 임시 이름이 남아
+// 있으면 끝내지 않는다. 끝내면 다음 tick 평상시 경로가 곧 사라질 그 이름을 reader 로 게시할 수 있다(D-130).
+func TestBlueGreenSettleWaitsForRenames(t *testing.T) {
+	e := newBG()
+	twoWayToResumeDone(t, e)
+	e.tempNames, e.renamed = true, map[int]bool{0: true} // writer 만 이름 교체가 끝났다
+	d := e.step(t, true)
+	if phaseOf(d) != "Settle/Started" {
+		t.Fatalf("setup: %s publish=%+v", phaseOf(d), d.Publish)
+	}
+	e.w.now = d.Status.Transition.Since.Add(100 * time.Millisecond)
+	e.rdsRound = &observation.RDSRound{StartedAt: e.w.now, ObservedAt: e.w.now, BlueGreen: observation.BlueGreen{Checked: true}}
+	for i := 0; i < 2; i++ {
+		if d = e.step(t, true); phaseOf(d) != "Settle/Started" {
+			t.Fatalf("a remaining temporary name must hold Settle/Done: %s", phaseOf(d))
+		}
+	}
+	e.renamed = map[int]bool{0: true, 1: true}
+	if d = e.step(t, true); phaseOf(d) != "Settle/Done" {
+		t.Fatalf("all renamed: %s", phaseOf(d))
 	}
 }

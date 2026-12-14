@@ -37,7 +37,13 @@ func Project(plan observation.ObservationPlan, source, target *observation.Disco
 		p.ips(observation.LaneSource, srcStart)
 		targetCoords()
 	case observation.PhaseSettle:
-		p.settleNames(source, target)
+		// target lane 이 신선하지 않으면 control 이 SettleViaSource 를 켠다. 그때 target current 는 없거나(재시작 뒤
+		// slot 에는 Start 만 있다) 낡아 이름 교체 전 신원을 기대할 수 있으므로 source current 로 좌표를 만든다(D-128).
+		if plan.SettleViaSource {
+			p.settleViaSource(source)
+		} else {
+			p.settleNames(source, target)
+		}
 		targetCoords()
 	default:
 		p.names(observation.LaneSource, source, plan.Source.EndpointDomain, true)
@@ -105,10 +111,13 @@ func (p *projector) ips(lane observation.Lane, g *observation.Generation) {
 
 // settleNames 는 source 이름 중 target member IP 와 양쪽 모두 유일하게 일치하는 것만 좌표로 만든다.
 // ExpectedIdentity 는 target member 다 — 표준 이름이 green 에 닿았는지를 직접 확인하는 좌표다.
+// 후보와 유일성은 source start 의 이름(표준 이름)으로만 센다. control 의 인계 증거 ④ 와 같은 기준이다(D-126·D-130) —
+// green 임시 이름은 곧 사라지므로 좌표를 만들 이유가 없고, 같은 IP 의 임시 이름 행이 원래 이름의 유일성을 깨지 않는다.
 func (p *projector) settleNames(source, target *observation.Discovery) {
-	if source == nil || source.Current == nil || target == nil || target.Current == nil {
+	if source == nil || source.Current == nil || source.Start == nil || target == nil || target.Current == nil {
 		return
 	}
+	canonical := startHosts(source.Start)
 	targetByIP := map[string][]string{}
 	for member, host := range target.Current.Topology.Endpoints {
 		if ip := target.Current.MemberIPs[host].Address; ip != "" {
@@ -118,17 +127,49 @@ func (p *projector) settleNames(source, target *observation.Discovery) {
 	src := source.Current
 	sourceByIP := map[string]int{}
 	for _, host := range src.Topology.Endpoints {
+		if !canonical[host] {
+			continue
+		}
 		if ip := src.MemberIPs[host].Address; ip != "" {
 			sourceByIP[ip]++
 		}
 	}
 	for member, host := range src.Topology.Endpoints {
 		ip := src.MemberIPs[host].Address
-		if ip == "" || len(targetByIP[ip]) != 1 || sourceByIP[ip] != 1 {
+		if !canonical[host] || ip == "" || len(targetByIP[ip]) != 1 || sourceByIP[ip] != 1 {
 			continue
 		}
 		p.add(observation.LaneSource, member, observation.CoordinateName, host, src.Topology.Port, targetByIP[ip][0])
 	}
+}
+
+// settleViaSource 는 target lane 없이 인계할 때의 source 좌표다(D-128). source current 의 member 중 hostname 이 start 의
+// 이름인 것마다 이름 좌표와 같은 회차 IP 좌표를 그 member 신원으로 만든다. 이름 교체가 끝나면 원래 이름은 green
+// 인스턴스의 이름이므로, 두 좌표가 그 신원으로 답하면 표준 이름과 그 IP 가 같은 green 인스턴스에 닿는다. 이름 교체 전
+// source current(blue)도 같은 이름을 가지므로 이 좌표만으로 인계하지 않는다 — control 이 전환 완료 근거를 따로 본다.
+// target current 가 없어도 만든다.
+func (p *projector) settleViaSource(source *observation.Discovery) {
+	if source == nil || source.Current == nil || source.Start == nil {
+		return
+	}
+	canonical := startHosts(source.Start)
+	cur := source.Current
+	for member, host := range cur.Topology.Endpoints {
+		if !canonical[host] {
+			continue
+		}
+		p.add(observation.LaneSource, member, observation.CoordinateName, host, cur.Topology.Port, member)
+		p.add(observation.LaneSource, member, observation.CoordinateIP, cur.MemberIPs[host].Address, cur.Topology.Port, member)
+	}
+}
+
+// startHosts 는 start generation 의 hostname 집합 — 이 전환의 표준 이름이다.
+func startHosts(start *observation.Generation) map[string]bool {
+	out := make(map[string]bool, len(start.Topology.Endpoints))
+	for _, h := range start.Topology.Endpoints {
+		out[h] = true
+	}
+	return out
 }
 
 // missingExpired 는 사라진 member 의 monitor 를 끌 때인지다. 횟수와 시간을 둘 다 넘겨야 끈다.

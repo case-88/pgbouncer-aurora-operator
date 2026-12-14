@@ -2,6 +2,7 @@ package control
 
 import (
 	"sort"
+	"time"
 
 	"github.com/case-88/pgbouncer-aurora-operator/internal/observation"
 )
@@ -26,6 +27,11 @@ func prepareBundle(t Tick) *BlueGreenCollect {
 	}
 	r := ev.RDSSuccess
 	if r == nil || !r.BlueGreen.Checked {
+		// 끝낸 배포의 묶음은 RDS 회차를 기다리지 않고 지운다(D-104·D-133). 이름 교체 틈에 RDS 가 cluster 를 찾지 못한
+		// 회차가 마지막 성공이면, 그렇지 않을 때 TLS require 와 prepare 투영이 다음 RDS 회차까지 이어진다.
+		if prev != nil && prev.DeploymentIdentifier == t.Collect.LastDeployment {
+			return nil
+		}
 		return copyBundle(prev)
 	}
 	bg := r.BlueGreen
@@ -185,9 +191,11 @@ func targetWriterWritable(ev Evidence) bool {
 
 // bgOpen 은 준비 모드에서 전환 입구를 연다. 열지 않으면 nil.
 // 여는 tick 에 배포 신원·target 좌표·Source.Start 를 cursor 로 복사한다 — 관측이 다음 배포로 바뀌어도 이 전환의 좌표가 남는다.
+// 묶음에 Source.Start 가 없으면 열지 않는다. 표준 이름(인계·되돌림의 기준)은 cursor 의 SourceStart 하나이고, 없는 채로
+// 열면 관측 slot 이 전환 뒤 green 회차를 Start 로 잡아 그 이름을 표준 이름으로 쓰게 된다(D-130).
 func bgOpen(t Tick, bundle *BlueGreenCollect) *Cursor {
 	ev := t.Evidence
-	if bundle == nil || ev.Target == nil || !t.Options.BlueGreenEnabled {
+	if bundle == nil || bundle.Source.Start == nil || ev.Target == nil || !t.Options.BlueGreenEnabled {
 		return nil
 	}
 	var phase Phase
@@ -242,18 +250,15 @@ func readerMode(o Options) Mode {
 
 // ── 좌표 고르기
 
-// targetTick 은 target lane 의 사실을 source 자리에 놓은 Tick 이다. reader 그룹의 멤버 선택(zone·include·exclude)과
-// health gate 를 source 와 같은 규칙으로 target member 에 적용하기 위한 것이다.
-func targetTick(t Tick) (Tick, bool) {
+// targetTick 은 green 쪽 generation 의 사실을 source 자리에 놓은 Tick 이다. reader 그룹의 멤버 선택(zone·include·exclude)과
+// health gate 를 source 와 같은 규칙으로 green member 에 적용하기 위한 것이다. green 은 보통 target current generation 이고
+// health 는 target lane 의 member health 다. target lane 없이 인계할 때는 source current 와 source health 다(D-128).
+func targetTick(t Tick, green *observation.Generation, health map[string]MemberHealth) Tick {
 	ev := t.Evidence
-	if ev.Target == nil || ev.Target.Current == nil {
-		return t, false
-	}
-	cur := ev.Target.Current
-	top := cur.Topology
+	top := green.Topology
 	tv := ev
-	tv.SourceCurrent = cur
-	tv.Endpoints, tv.Port, tv.Health = top.Endpoints, top.Port, ev.TargetHealth
+	tv.SourceCurrent = green
+	tv.Endpoints, tv.Port, tv.Health = top.Endpoints, top.Port, health
 	tv.Writer, tv.WriterState = top.Writer, WriterUnresolved
 	if top.WriterCount == 1 && top.Writer != "" {
 		tv.WriterState = WriterPresent
@@ -270,18 +275,15 @@ func targetTick(t Tick) (Tick, bool) {
 		}
 	}
 	t.Evidence = tv
-	return t, true
+	return t
 }
 
-// targetMembers 는 그룹 하나가 target 에서 게시할 member(server_id) 다. writer 그룹은 target writer 하나,
-// reader 그룹은 그룹 멤버 선택을 지나고 health gate 를 통과한 reader 다(inList 는 이미 게시한 IP 집합).
-// 기본 reader 그룹이 비면 target writer 로 채운다 — green writer 가 전환 전에 읽기 전용인 것은 정상이므로
-// source 의 fallback 과 달리 쓰기 가능 여부를 묻지 않고 도달 여부만 본다.
-func targetMembers(t Tick, g PgBouncerGroup, inList map[string]bool) ([]string, bool) {
-	tv, ok := targetTick(t)
-	if !ok {
-		return nil, false
-	}
+// targetMembers 는 그룹 하나가 green 에서 게시할 후보 member(server_id) 다. writer 그룹은 green writer 하나,
+// reader 그룹은 그룹 멤버 선택을 지나고 방향 있는 health gate 를 통과한 reader 다(inList 는 이미 게시한 IP 집합).
+// ok=false 는 후보를 고를 근거가 없다는 뜻이다(writer 미확정, zone 자료 없음 — D-90). 기본 reader 그룹의 writer
+// fallback 은 targetIPs 가 정한다 — 목록 안 IP 를 남긴 뒤에도 비었을 때만 채워야 하기 때문이다.
+func targetMembers(t Tick, green *observation.Generation, health map[string]MemberHealth, g PgBouncerGroup, inList map[string]bool) ([]string, bool) {
+	tv := targetTick(t, green, health)
 	ev := tv.Evidence
 	if g.Role == RoleWriter {
 		if ev.WriterState != WriterPresent {
@@ -293,7 +295,7 @@ func targetMembers(t Tick, g PgBouncerGroup, inList map[string]bool) ([]string, 
 	if !ok {
 		return nil, false
 	}
-	ips := ev.SourceCurrent.MemberIPs
+	ips := green.MemberIPs
 	out := make([]string, 0, len(ids))
 	for _, id := range ids {
 		ip := ips[ev.Endpoints[id]].Address
@@ -301,30 +303,56 @@ func targetMembers(t Tick, g PgBouncerGroup, inList map[string]bool) ([]string, 
 			out = append(out, id)
 		}
 	}
-	if len(out) == 0 && g == defaultReaderGroup && ev.WriterState == WriterPresent {
-		if mh := ev.Health[ev.Writer]; mh.Known && mh.Reachable {
-			out = append(out, ev.Writer)
-		}
-	}
-	return out, len(out) > 0
+	return out, true
 }
 
-// targetIPs 는 target current generation 에서 그룹 하나가 게시할 IP 와 port 다. 같은 회차의 resolve 결과만 쓴다.
-// member 둘이 같은 IP 로 resolve 되면 그 IP 는 한 번만 싣는다.
+// targetIPs 는 target current generation 에서 그룹 하나가 게시할 IP 와 port 다. 같은 회차의 resolve 결과만 후보다.
+// DNS 가 준 IP 는 후보일 뿐이고, 목록에 넣고 빼는 근거는 그 IP 좌표가 답한 신원이다(1차 설계 "backend 목록에는 어느
+// 좌표로든 기대한 인스턴스에 닿으면 넣을 수 있다", 5.6 "좌표 근거가 없으면 기존 게시를 추측으로 바꾸지 않는다").
+//
+//	목록 밖 새 IP        그 IP 좌표가 그 member 신원으로 Fresh 하게 답했을 때만 넣는다(D-127). 1차 점프는 전부 새 IP 다.
+//	                     이름 교체 직후 원래 이름은 아직 옛 blue IP 로 풀리고 그 IP 는 -oldN 신원으로 답한다 — 여기서 걸린다
+//	목록 안 IP           그 IP 좌표가 다른 신원으로 답했을 때만 뺀다(D-129). unhealthy 확정은 targetMembers 의 health gate
+//	                     가 이미 뺐다. 모름 — member id 가 바뀌어 probe 를 새로 만드는 중이거나 결과가 낡음 — 이면 남긴다
+//	주인 없는 목록 안 IP  reader 그룹에서 이번 회차의 어느 member 도 그 IP 로 풀리지 않으면 남긴다. 이름 교체 직후 DNS 가
+//	                     잠시 옛 blue 를 주는 것은 그 IP 를 뺄 근거가 아니다(음성 증거가 없다)
+//
+// 목록이 줄고 늘 때마다 reloadKill 세대가 나가 진행 중인 reader client 가 끊기므로, 모름으로 목록을 흔들지 않는다.
+// 기본 reader 그룹에 후보도 남길 IP 도 없으면 Fresh 하게 도달하는 green writer 로 채운다 — green writer 가 전환 전에
+// 읽기 전용인 것은 정상이므로 쓰기 가능 여부는 묻지 않는다(D-105). member 둘이 같은 IP 로 resolve 되면 한 번만 싣는다.
 func targetIPs(t Tick, g PgBouncerGroup, inList map[string]bool) (hosts []string, port int32, ok bool) {
-	ids, ok := targetMembers(t, g, inList)
+	ev := t.Evidence
+	if ev.Target == nil || ev.Target.Current == nil {
+		return nil, 0, false
+	}
+	cur := ev.Target.Current
+	ids, ok := targetMembers(t, cur, ev.TargetHealth, g, inList)
 	if !ok {
 		return nil, 0, false
 	}
-	cur := t.Evidence.Target.Current
-	for _, id := range ids {
+	take := func(id string) {
 		ip := cur.MemberIPs[cur.Topology.Endpoints[id]].Address
-		// DNS 가 준 IP 는 후보일 뿐이다. 그 IP 좌표가 이 member 의 신원으로 답했을 때만 게시한다(1차 설계 "backend 목록에는
-		// 어느 좌표로든 기대한 인스턴스에 닿으면 넣을 수 있다", 5.6 "좌표 근거가 없으면 기존 게시를 추측으로 바꾸지
-		// 않는다"). 이름 교체 직후 target member 의 원래 이름은 아직 옛 blue IP 로 풀린다 — 그 IP 는 -oldN 신원으로
-		// 답하므로 여기서 걸러진다(D-127).
-		if ip != "" && targetIPVerified(t.Evidence, id, ip) {
+		switch {
+		case ip == "":
+		case inList[ip]:
+			if !targetIPRefuted(ev, id, ip) {
+				hosts = append(hosts, ip)
+			}
+		case targetIPVerified(ev, id, ip):
 			hosts = append(hosts, ip)
+		}
+	}
+	for _, id := range ids {
+		take(id)
+	}
+	if g.Role == RoleReader {
+		kept := unownedIPs(cur, inList)
+		hosts = append(hosts, kept...)
+		if w := cur.Topology.Writer; len(ids) == 0 && len(kept) == 0 && g == defaultReaderGroup &&
+			cur.Topology.WriterCount == 1 && w != "" {
+			if mh := ev.TargetHealth[w]; mh.Known && mh.Reachable {
+				take(w)
+			}
 		}
 	}
 	if len(hosts) == 0 {
@@ -341,26 +369,103 @@ func targetIPs(t Tick, g PgBouncerGroup, inList map[string]bool) (hosts []string
 
 // targetIPVerified 는 target member id 의 IP 좌표가 ip 에서 그 member 의 신원으로 Fresh 하게 답했는지다.
 func targetIPVerified(ev Evidence, id, ip string) bool {
+	return coordinateIs(ev.TargetHealth[id].IP, ip, id)
+}
+
+// targetIPRefuted 는 이미 게시한 ip 를 뺄 음성 증거다 — target member id 의 IP 좌표가 그 주소에서 다른 신원으로
+// Fresh 하게 답했다(옛 blue 의 -oldN 이 그 예다). 연결 실패 한 번이나 모름은 근거가 아니다.
+func targetIPRefuted(ev Evidence, id, ip string) bool {
 	a := ev.TargetHealth[id].IP
-	return a.Known && a.Reachable && a.Address == ip && a.ExpectedIdentity == id && a.Identity == id
+	return a.Known && a.Address == ip && a.Identity != "" && a.Identity != a.ExpectedIdentity
+}
+
+// unownedIPs 는 inList 중 g 의 어느 member 도 그 회차에 그 IP 로 풀리지 않은 것이다.
+func unownedIPs(g *observation.Generation, inList map[string]bool) []string {
+	if len(inList) == 0 {
+		return nil
+	}
+	owned := make(map[string]bool, len(g.Topology.Endpoints))
+	for _, h := range g.Topology.Endpoints {
+		if ip := g.MemberIPs[h].Address; ip != "" {
+			owned[ip] = true
+		}
+	}
+	var out []string
+	for ip := range inList {
+		if !owned[ip] {
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
+// coordinateIs 는 좌표 결과가 address 에서 member 신원으로 Fresh 하게 답했는지다.
+func coordinateIs(c CoordinateHealth, address, member string) bool {
+	return c.Known && c.Reachable && c.Address == address && c.ExpectedIdentity == member && c.Identity == member
+}
+
+// startNames 는 이 전환 start generation 의 hostname 집합 — 표준 이름이다(D-126). s 가 nil 이면 nil 이다.
+func startNames(s *StartGeneration) map[string]bool {
+	if s == nil {
+		return nil
+	}
+	out := make(map[string]bool, len(s.Endpoints))
+	for _, h := range s.Endpoints {
+		out[h] = true
+	}
+	return out
+}
+
+// startNamed 는 generation 의 member hostname 이 모두 표준 이름인지다 — green 임시 이름도 -oldN 이름도 남지 않았다.
+// member 가 없으면 false 다.
+func startNamed(g *observation.Generation, canonical map[string]bool) bool {
+	if g == nil {
+		return false
+	}
+	top := g.Topology
+	if top.Writer == "" && len(top.Readers) == 0 {
+		return false
+	}
+	if top.Writer != "" && !canonical[top.Endpoints[top.Writer]] {
+		return false
+	}
+	for _, id := range top.Readers {
+		if !canonical[top.Endpoints[id]] {
+			return false
+		}
+	}
+	return true
 }
 
 // canonicalHandover 는 2차 점프의 인계 증거다(5.4 ①~⑥). 그룹별로 게시할 source 표준 이름을 만든다.
 // writer 그룹이 실패하면 전체가 실패다. reader 그룹은 성공한 member 의 이름만 모아 이름순으로 두고,
 // 하나도 없으면 writer 이름 하나를 넣는다.
-func canonicalHandover(t Tick, groups []PgBouncerGroup) (hosts map[PgBouncerGroup][]string, ok bool) {
+//
+// green 쪽 topology 는 target current generation 이고 ⑥ 은 target lane 의 IP 좌표다. target lane 이 신선하지 않으면
+// (green 임시 cluster endpoint 가 사라져 다시 연결하지 못한다) source current 의 member hostname 이 모두 표준 이름이고
+// 전환 완료 근거가 있을 때만 source current 를 그 자리에 쓰고, ⑤⑥ 은 그 member 신원으로 만든 source lane 의 이름·IP
+// 좌표로 본다(D-128). 어느 쪽이든 신원 대조 없이 넘기지 않는다.
+func canonicalHandover(t Tick, groups []PgBouncerGroup, d *Decision) (hosts map[PgBouncerGroup][]string, ok bool) {
 	ev := t.Evidence
-	if !ev.DiscoveryLive || !ev.SourceCurrentFresh || !ev.TargetCurrentFresh || ev.SourceCurrent == nil ||
-		ev.SourceStart == nil || ev.Target == nil || ev.Target.Current == nil {
+	b := t.Cursor.BlueGreen
+	if !ev.DiscoveryLive || !ev.SourceCurrentFresh || ev.SourceCurrent == nil || b.SourceStart == nil {
 		return nil, false
 	}
-	src, tgt := ev.SourceCurrent, ev.Target.Current
-	// 표준 이름은 준비 때 고정한 source start generation 의 hostname 이다. 전환 직후 source cluster endpoint 는
-	// 이름 교체가 끝나기 전의 green 을 가리켜, source current 에 green 임시 이름이 member 로 나온다. 그 이름은
-	// 잠시 뒤 사라지므로 표준 이름으로 게시하지 않는다(5.11b 위험 표 "임시 이름을 최종 backend로 남기면", D-126).
-	canonical := make(map[string]bool, len(ev.SourceStart.Topology.Endpoints))
-	for _, h := range ev.SourceStart.Topology.Endpoints {
-		canonical[h] = true
+	// 표준 이름은 이 전환을 연 tick 에 cursor 가 고정한 source start 의 hostname 이다(D-126·D-130). 전환 직후 source
+	// cluster endpoint 는 이름 교체가 끝나기 전의 green 을 가리켜, source current 에 green 임시 이름이 member 로 나온다.
+	// 그 이름은 잠시 뒤 사라지므로 표준 이름으로 게시하지 않는다. 관측 slot 의 Start 는 쓰지 않는다 — 그 뒤에 잡힌
+	// 회차일 수 있다.
+	canonical := startNames(b.SourceStart)
+	src := ev.SourceCurrent
+	var tgt *observation.Generation
+	var ipHealth map[string]MemberHealth
+	switch {
+	case ev.TargetCurrentFresh && ev.Target != nil && ev.Target.Current != nil:
+		tgt, ipHealth = ev.Target.Current, ev.TargetHealth
+	case startNamed(src, canonical) && switchedOver(t, t.Cursor, d):
+		tgt, ipHealth = src, ev.Health
+	default:
+		return nil, false
 	}
 	// ④ IP 하나에 source 이름 하나, target member 하나일 때만 짝을 짓는다.
 	srcByIP := map[string][]string{}
@@ -384,13 +489,10 @@ func canonicalHandover(t Tick, groups []PgBouncerGroup) (hosts map[PgBouncerGrou
 			return "", false
 		}
 		host := srcByIP[ip][0]
-		srcID := memberByHost(ev, host)
-		n := ev.Health[srcID].Name // ⑤
-		if !n.Known || !n.Reachable || n.Address != host || n.ExpectedIdentity != member || n.Identity != member {
+		if !coordinateIs(ev.Health[memberByHost(ev, host)].Name, host, member) { // ⑤
 			return "", false
 		}
-		a := ev.TargetHealth[member].IP // ⑥
-		if !a.Known || !a.Reachable || a.Address != ip || a.ExpectedIdentity != member || a.Identity != member {
+		if !coordinateIs(ipHealth[member].IP, ip, member) { // ⑥
 			return "", false
 		}
 		return host, true
@@ -413,7 +515,7 @@ func canonicalHandover(t Tick, groups []PgBouncerGroup) (hosts map[PgBouncerGrou
 				inList[h] = true // 이미 게시 중인 target reader 는 목록 안으로 본다(5.11b:342)
 			}
 		}
-		if ids, ok := targetMembers(t, g, inList); ok {
+		if ids, ok := targetMembers(t, tgt, ipHealth, g, inList); ok {
 			for _, id := range ids {
 				if id == tgt.Topology.Writer {
 					continue
@@ -432,21 +534,79 @@ func canonicalHandover(t Tick, groups []PgBouncerGroup) (hosts map[PgBouncerGrou
 	return hosts, true
 }
 
-// blueHosts 는 되돌릴 blue 이름이다(7.2). source current 의 표준 이름을 먼저 쓰고, 없으면 이 cursor 의 SourceStart 다.
+// switchedOver 는 target lane 없이 인계할 때 요구하는 전환 완료 근거다(D-128). 이름 교체 전의 source current(blue)도
+// 표준 이름만 가지므로 이 근거 없이는 source current 를 green 으로 읽지 않는다. 셋 중 하나면 된다.
+//
+//	metadata 함수가 SWITCHOVER_COMPLETED 를 답했다
+//	source current 의 writer 가 target topology(신선하지 않아도 된다)의 member 다 — 이름 교체 뒤에는 원래 이름이 green 이다
+//	지금 단계의 Since 뒤 시작한 RDS 성공 회차가 이 배포의 완료를 알렸다(D-107). 그런 회차가 아직 없으면 한 번 당긴다 —
+//	하한을 밀지 않으므로 정지가 길어도 RDS 를 거듭 당기지 않는다
+func switchedOver(t Tick, c *Cursor, d *Decision) bool {
+	ev := t.Evidence
+	if st, _, ok := metadataStatus(ev); ok && st == observation.SwitchCompleted {
+		return true
+	}
+	if tg := ev.Target; tg != nil && tg.Current != nil && ev.WriterState == WriterPresent && inTopology(tg.Current.Topology, ev.Writer) {
+		return true
+	}
+	r := ev.RDSSuccess
+	if rdsSwitchCompleted(r, c.Since, c.BlueGreen.DeploymentIdentifier) {
+		return true
+	}
+	if r == nil || !r.StartedAt.After(c.Since) {
+		refreshRDS(d, c.Since)
+	}
+	return false
+}
+
+func inTopology(top observation.Topology, id string) bool {
+	if id == top.Writer {
+		return true
+	}
+	for _, r := range top.Readers {
+		if r == id {
+			return true
+		}
+	}
+	return false
+}
+
+// handoverStalled 는 switchTimeout 뒤에도 표준 이름으로 인계하지 못한 전환을 운영자에게 알리는 문장이다(D-128).
+// 그동안 target IP 게시(TLS require)가 남고, 활성 cursor 때문에 writer failover 추종·Agent 교체·Pod 회수·새 그룹
+// 생성이 멈춰 있다. 해당하지 않으면 빈 값이다. Ready=False 의 reason 으로 나가고 runtime 이 Warning event 로 남긴다.
+func handoverStalled(t Tick, c *Cursor) string {
+	b := activeBlueGreen(c)
+	if b == nil || c.Phase == PhaseSettle || c.Exit != ExitTimeout || len(b.TargetIPPublished) == 0 {
+		return ""
+	}
+	cause := "the handover evidence (canonical name and target IP answering as the same green member) is incomplete"
+	if !t.Evidence.TargetCurrentFresh {
+		cause = "target lane discovery through the green cluster endpoint is not fresh, so the handover waits for " +
+			"the source cluster to show only the original names and a completed switchover"
+	}
+	return "blue/green switch passed switchTimeout before handing over to the canonical names: " + cause +
+		"; target IPs stay published with server TLS require, and writer failover, agent replacement, " +
+		"pod reclaim and new reader groups wait until this transition ends"
+}
+
+// blueHosts 는 되돌릴 blue 이름이다(7.2). 후보는 이 cursor 의 SourceStart 에 있던 hostname(표준 이름)뿐이다(D-130).
+// source current 의 writer 가 표준 이름이면 source current 의 역할을 쓴다 — 전환 중 blue 안의 failover 를 따른다.
+// 아니면(source cluster endpoint 가 이미 green 을 가리켜 임시 이름이나 -oldN 이 나온다) SourceStart 의 역할을 쓴다.
 // health 를 묻지 않는다 — blue 가 아직 읽기 전용이어도 실패한 green 을 계속 가리키는 것보다 낫다.
-// reader 그룹은 그룹 멤버 선택만 적용하고, 비면 writer 이름 하나다. writer 이름을 모르면 nil 이다.
+// reader 그룹은 그룹 멤버 선택을 지난 표준 이름만 넣고, 비면 writer 이름 하나다. SourceStart 가 없으면 nil 이다.
 func blueHosts(t Tick, groups []PgBouncerGroup) map[PgBouncerGroup][]string {
+	start := t.Cursor.BlueGreen.SourceStart
+	if start == nil || start.Writer == "" {
+		return nil
+	}
+	canonical := startNames(start)
 	ev := t.Evidence
 	view := t
-	switch {
-	case ev.SourceCurrent != nil && ev.WriterState == WriterPresent:
-	case t.Cursor != nil && t.Cursor.BlueGreen != nil && t.Cursor.BlueGreen.SourceStart != nil && t.Cursor.BlueGreen.SourceStart.Writer != "":
-		start := cachedGeneration(t.Cursor.BlueGreen.SourceStart)
+	if ev.SourceCurrent == nil || ev.WriterState != WriterPresent || !canonical[ev.Endpoints[ev.Writer]] {
+		gen := cachedGeneration(start)
 		v := ev
-		v.SourceCurrent, v.Endpoints, v.Writer, v.WriterState = start, start.Topology.Endpoints, start.Topology.Writer, WriterPresent
+		v.SourceCurrent, v.Endpoints, v.Writer, v.WriterState = gen, gen.Topology.Endpoints, gen.Topology.Writer, WriterPresent
 		view.Evidence = v
-	default:
-		return nil
 	}
 	vev := view.Evidence
 	writer := vev.Endpoints[vev.Writer]
@@ -462,7 +622,7 @@ func blueHosts(t Tick, groups []PgBouncerGroup) map[PgBouncerGroup][]string {
 		var names []string
 		if ids, ok := selectMembers(view, g); ok {
 			for _, id := range ids {
-				if h := vev.Endpoints[id]; h != "" {
+				if h := vev.Endpoints[id]; canonical[h] {
 					names = append(names, h)
 				}
 			}
@@ -547,7 +707,9 @@ func bgScenario(t Tick, groups []PgBouncerGroup, d *Decision) *Cursor {
 	}
 	st, from, ok := metadataStatus(ev)
 	failed := false
-	if ok && from == observation.LaneTarget {
+	// Settle 은 표준 이름을 게시한 뒤다. 그 뒤의 실패 신호로 blue 로 되돌리지 않는다(1차 설계 "Settle/* — 실패를 이
+	// 경로로 처리하지 않음", D-131). 되돌리면 이미 green 을 가리키는 이름이나 ⑤ 없이 고른 reader 를 게시한다.
+	if ok && from == observation.LaneTarget && c.Phase != PhaseSettle {
 		failed = st == observation.SwitchFailed || statusRegressed(b.LastTargetStatus, st)
 		if !failed {
 			b.LastTargetStatus = st
@@ -588,7 +750,7 @@ func bgScenario(t Tick, groups []PgBouncerGroup, d *Decision) *Cursor {
 		}
 		return c
 	}
-	if failed || suspectFailed(t, c, d) {
+	if c.Phase != PhaseSettle && (failed || suspectFailed(t, c, d)) {
 		c.Exit = ExitFailed
 		return bgAbort(t, groups, d, c)
 	}
@@ -661,15 +823,16 @@ func bgScenario(t Tick, groups []PgBouncerGroup, d *Decision) *Cursor {
 	return c
 }
 
-// suspectFailed 는 함수 없이(Suspect) 연 전환이 target IP 를 게시한 뒤 실패했다는 근거다(7.1). 함수 결과가 없으므로
-// metadata 의 SWITCHOVER_FAILED·단계 후퇴로는 알 수 없어 두 근거를 따로 본다. 어느 하나면 7.2 되돌림으로 보낸다.
+// suspectFailed 는 함수 없이(Suspect) 연 전환이 target IP 를 게시한 뒤(Settle 전) 실패했다는 근거다(7.1). 함수 결과가
+// 없으므로 metadata 의 SWITCHOVER_FAILED·단계 후퇴로는 알 수 없어 두 근거를 따로 본다. 어느 하나면 7.2 되돌림으로 보낸다.
+// Settle 에서는 부르지 않는다(D-131).
 //
 //	① 같은 배포이고 지금 단계의 Since 뒤에 시작한 RDS 성공 회차가 SWITCHOVER_FAILED 를 답했다. Since 는 언제나
 //	   Switch/Started 이후다(Switch/Done 은 Since 를 바꾸지 않으므로 그때는 Switch/Started 시각 그대로다).
 //	   그런 회차가 아직 없으면 RDS 를 당긴다.
-//	② Settle 전이고, blue writer 는 쓰기 가능·green writer 는 도달해 읽기 전용·복구 중인 상태(Suspect 취소와 같은
-//	   monitor 조건)가 writerChangeTimeout 동안 이어졌다. 두 쪽 다 기대한 신원으로 Fresh 하게 본 결과여야 한다 —
-//	   모름·도달 실패는 근거가 아니다.
+//	② blue writer 는 쓰기 가능·green writer 는 도달해 읽기 전용·복구 중인 상태(Suspect 취소와 같은 monitor 조건)가
+//	   writerChangeTimeout 동안 이어졌다. 두 쪽 다 기대한 신원으로 Fresh 하게 본 결과여야 한다 — 모름·도달 실패는
+//	   근거가 아니다.
 func suspectFailed(t Tick, c *Cursor, d *Decision) bool {
 	b := c.BlueGreen
 	if b.Basis != basisBlueLocked && b.Basis != basisGreenOpen {
@@ -682,10 +845,10 @@ func suspectFailed(t Tick, c *Cursor, d *Decision) bool {
 			bg.Status == observation.DeploymentSwitchoverFailed {
 			return true
 		}
-	} else if d.RefreshRDS.IsZero() || c.Since.Before(d.RefreshRDS) {
-		d.RefreshRDS = c.Since
+	} else {
+		refreshRDS(d, c.Since)
 	}
-	return c.Phase != PhaseSettle && blueWriterReopened(ev)
+	return blueWriterReopened(ev)
 }
 
 // blueWriterReopened 는 suspectFailed ② 의 monitor 조건이다. green writer 는 기대한 신원으로 도달해 잠김을 직접 본
@@ -772,7 +935,7 @@ func bgTrySettle(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Curso
 			return c
 		}
 	}
-	names, ok := canonicalHandover(t, groups)
+	names, ok := canonicalHandover(t, groups, d)
 	if !ok {
 		return c
 	}
@@ -818,6 +981,11 @@ func bgSettleDone(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Curs
 		c.Step, c.Since, c.EndedAt = StepDone, stamp(t.Now), stamp(t.Now)
 		return c
 	}
+	// 인스턴스 이름 교체가 다 끝나야 끝낸다. 남은 green 임시 이름이 있는데 끝내면 다음 tick 의 평상시 경로가 그 이름을
+	// reader 로 게시할 수 있고, 그 이름은 곧 사라진다(D-130).
+	if !startNamed(t.Evidence.SourceCurrent, startNames(b.SourceStart)) {
+		return c
+	}
 	if !switchCompleted(t, c, d) {
 		return c
 	}
@@ -831,26 +999,39 @@ func bgSettleDone(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Curs
 	return c
 }
 
-// switchCompleted 는 완료 확인이다. 함수가 COMPLETED 를 답했거나, Settle/Started 뒤 시작한 RDS 성공 회차가 완료를 알렸다.
-// 아직이면 RDS 를 당긴다. 하한은 max(Settle/Started 의 Since, 마지막 성공 회차의 StartedAt) 이다.
+// switchCompleted 는 완료 확인이다. 함수가 COMPLETED 를 답했거나, Settle/Started 뒤 시작한 RDS 성공 회차가 이 배포의
+// 완료를 알렸다. 아직이면 RDS 를 당긴다. 하한은 max(Settle/Started 의 Since, 마지막 성공 회차의 StartedAt) 이다.
 func switchCompleted(t Tick, c *Cursor, d *Decision) bool {
 	if st, _, ok := metadataStatus(t.Evidence); ok && st == observation.SwitchCompleted {
 		return true
 	}
 	after := c.Since
-	if r := t.Evidence.RDSSuccess; r != nil {
-		if r.StartedAt.After(after) && r.BlueGreen.Checked &&
-			(!r.BlueGreen.Exists || r.BlueGreen.Status == observation.DeploymentSwitchoverCompleted) {
-			return true
-		}
-		if r.StartedAt.After(after) {
-			after = r.StartedAt
-		}
+	r := t.Evidence.RDSSuccess
+	if rdsSwitchCompleted(r, after, c.BlueGreen.DeploymentIdentifier) {
+		return true
 	}
+	if r != nil && r.StartedAt.After(after) {
+		after = r.StartedAt
+	}
+	refreshRDS(d, after)
+	return false
+}
+
+// rdsSwitchCompleted 는 after 뒤에 시작한 RDS 성공 회차가 이 배포의 완료를 알렸는지다 — 같은 배포의
+// SWITCHOVER_COMPLETED 이거나 배포 없음(D-107). 다른 배포(E)의 완료는 이 전환의 근거가 아니다(D-133).
+func rdsSwitchCompleted(r *observation.RDSRound, after time.Time, deployment string) bool {
+	if r == nil || !r.StartedAt.After(after) || !r.BlueGreen.Checked {
+		return false
+	}
+	bg := r.BlueGreen
+	return !bg.Exists || (bg.DeploymentIdentifier == deployment && bg.Status == observation.DeploymentSwitchoverCompleted)
+}
+
+// refreshRDS 는 RDS 회차 하한을 after 로 당긴다. 이미 더 이른 하한이 있으면 그대로 둔다.
+func refreshRDS(d *Decision, after time.Time) {
 	if d.RefreshRDS.IsZero() || after.Before(d.RefreshRDS) {
 		d.RefreshRDS = after
 	}
-	return false
 }
 
 // bgRefreshTargetIPs 는 target IP 를 게시한 뒤 target current 가 바뀌면 그룹마다 새 Receipt 를 남긴다(5.6).

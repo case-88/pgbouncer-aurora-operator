@@ -283,6 +283,7 @@ const (
 	ReasonEvidenceUnknown  = "EvidenceUnknown"  // 게시를 바꾸는 데 필요한 근거가 없거나 낡았다
 	ReasonContractMismatch = "ContractMismatch" // serving Agent 의 Contract 가 현행과 다르다
 	ReasonSelfResumed      = "SelfResumed"      // Manager 확인 전에 Agent 안전망이 RESUME 했다
+	ReasonHandoverStalled  = "HandoverStalled"  // Blue/Green 전환이 switchTimeout 뒤에도 표준 이름으로 인계하지 못했다(D-128)
 	ReasonAccepted         = "Accepted"         // SpecAccepted=true
 	ReasonSpecRejected     = "SpecRejected"     // 병합 검증 실패. message 에 이유 전체
 	ReasonContractMatch    = "ContractMatch"    // AgentCompatible=true
