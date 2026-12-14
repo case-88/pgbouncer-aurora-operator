@@ -21,6 +21,7 @@ The names your applications use never change. Only the path behind them does —
   - [What happens on a topology change](#what-happens-on-a-topology-change)
 - [Limitations and operating assumptions](#limitations-and-operating-assumptions)
   - [Failover reference measurements](#failover-reference-measurements)
+  - [Blue/Green switchover reference measurement](#bluegreen-switchover-reference-measurement)
 - [Requirements](#requirements)
 - [Installation](#installation)
   - [Install with Helm](#install-with-helm)
@@ -156,6 +157,28 @@ Across all clients, writer recovery averaged 4.1 s (median 4.3 s, worst 5.9 s) a
 - **Readers mostly stay up.** Reader connections fail only on the replica that gets promoted (it restarts); the other replica keeps serving.
 
 > These are reference numbers from one small test cluster and these test clients. Real recovery depends on your pool, timeouts, validation, retry policy and workload. They measure how fast new work succeeds again; existing connections and in-flight transactions are still interrupted.
+
+### Blue/Green switchover reference measurement
+
+Same cluster and clients as above, one `aws rds switchover-blue-green-deployment` (switchover timeout 300 s, `dropBlueConnections` off). Timeline from RDS events and the operator's published generations:
+
+| Time (UTC) | Event |
+|---|---|
+| 06:30:09.4 | RDS: switchover started |
+| 06:30:15 | Operator: `PAUSE`, writer and readers pointed at the green IPs, clients on blue killed |
+| 06:30:17.4 | RDS: sequence sync completed |
+| 06:30:18 | Operator: `RESUME` |
+| 06:30:19.0 | RDS: green accepts reads and writes |
+| 06:30:45–58 | RDS: switchover completed, instances renamed |
+| 06:30:55 | Operator: canonical names (`pg-poc-1`, …) published again once they resolve to green and answer as green |
+
+| | Writer | Reader |
+|---|---:|---:|
+| Connections interrupted | 31 of 33 | 31 of 33 |
+| Recovery, average | 4.7 s | 1.1 s |
+| Recovery, worst | 5.6 s | 1.3 s |
+
+Every connection was interrupted once, between 06:30:14 and 06:30:20; none reached the old blue instance and none failed again after the rename. Per client, writer recovery ranged from 3.8 s (`ruby-pg`) to 5.5 s (`java-pgjdbc`). Writes cannot resume before Aurora opens green for writes, so most of the writer figure is Aurora's own switchover; the rest is the clients' 1-second retry.
 
 ### Recommended application settings
 
@@ -485,7 +508,7 @@ The live harness for a dedicated Aurora cluster lives in [`test/live/`](test/liv
 | Kubernetes writes (status commit, publication, workloads, traffic gate, group deletion, cutover, Pod reclaim) | envtest against a real 1.34.1 API server |
 | Agent apply sequences (`PAUSE`/`RELOAD`/`KILL_CLIENT`/`RESUME`, self-resume, no `CancelRequest`) | Fakes plus a real Unix-socket test |
 | Build, image, CRD generation | `make check`, `make image` |
-| Real cluster install and Aurora rehearsals | minikube against a 3-instance Aurora PostgreSQL 17.9 test cluster: failover (4 runs), reader delete and add, Blue/Green switchover (2 runs; defects found there were fixed) |
+| Real cluster install and Aurora rehearsals | minikube against a 3-instance Aurora PostgreSQL 17.9 test cluster: failover (4 runs), reader delete and add, Blue/Green switchover (3 runs; defects found in the first two were fixed) |
 | **Production use** | **None yet** |
 
 Treat this release as alpha and do not point it at production until it has run on a cluster shaped like yours.
