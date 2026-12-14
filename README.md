@@ -111,7 +111,7 @@ When none of a reader group's hosts is reachable, the operator sets `pgbouncer-a
 | **Reader added** | Joins after `healthyThreshold` successful probes spanning `healthyAfter`. |
 | **Reader removed** | Leaves once SQL discovery no longer reports it. |
 | **Reader failing** | Leaves after `unhealthyThreshold` failed probes spanning `unhealthyAfter`. |
-| **Blue/Green switchover** | Points every group at green's IP addresses, pausing writes (`PAUSE`) until green accepts them, then returns to the original instance names once they resolve to green. If the switchover fails before that, the operator releases any pause (`RESUME`) and points back to blue. If `switchTimeout` passes after the IP switch, it resumes writes and keeps waiting for the original names (`HandoverStalled`). |
+| **Blue/Green switchover** | Points every group at green's IP addresses, then returns to the original instance names once they resolve to green. Whether writes are paused and blue clients disconnected depends on `bluegreen.suspendBlueWriteConnections` and `dropBlueConnections`. If the switchover fails before that, the operator releases any pause (`RESUME`) and points back to blue. If `switchTimeout` passes after the IP switch, it resumes writes and keeps waiting for the original names (`HandoverStalled`). |
 | **Spec change** | Merged and validated. A rejected spec closes the gate and reports `SpecAccepted=False`. |
 | **Agent upgrade** | A new Agent image or wire contract rolls out after an approval: the cron window `spec.agent.upgradeWindow`, or each Manager leader start when it is empty. |
 
@@ -129,7 +129,16 @@ PgBouncer is a lightweight connection pooler, not a high-availability proxy that
 - **Writer change:** on a failover the operator changes the writer PgBouncer's host with `RELOAD`. With `pool_mode = transaction`, a transaction already running finishes on its current server connection, which is then closed, while new transactions go to the new writer. With `dropOldWriterConnections: true`, clients still on the old writer are disconnected (`KILL_CLIENT`).
 - **Multiple PgBouncer Pods:** run at least two replicas per group so there is no window without a Pod to connect to. Deployments use the RollingUpdate strategy, and a PodDisruptionBudget (`spec.pgbouncer.podDisruptionBudget`) keeps Pods available during node maintenance.
 - **Reader fallback is built in:** availability comes first, so when no reader is healthy the default reader group serves from the writer. This cannot be turned off. Applications with a role check should use `targetServerType=preferSecondary` or `any` on read connections. It matters most on a two-instance cluster (one writer, one reader).
-- **Blue/Green switchover:** when a Blue/Green deployment appears, the operator prepares for the switch. As soon as the switchover starts, every PgBouncer is pointed at the green instances, briefly paused with `PAUSE` and resumed (at most `bluegreen.switchResumeTimeout`, default `30s`; the Agent resumes on its own after `spec.agent.selfResumeAfter`, default `1m`). While a switchover is open, writer failovers are not followed, and Agent upgrades, Pod reclaim and new reader groups wait.
+- **Blue/Green switchover:** when a Blue/Green deployment appears, the operator prepares for the switch. As soon as the switchover starts, every PgBouncer is pointed at the green instances. How the writer switches depends on whether green already accepts writes and on two settings (readers are never paused):
+
+  | Green accepts writes? | `suspendBlueWriteConnections` | `dropBlueConnections` | Writer |
+  |---|---|---|---|
+  | Not yet | `true` (default) | `true` (default) | `PAUSE` → move → disconnect blue clients → `RESUME` |
+  | Not yet | `true` | `false` | `PAUSE` → move → `RESUME` |
+  | Not yet, or already | `false`, or ignored | `true` | move → disconnect blue clients |
+  | Not yet, or already | `false`, or ignored | `false` | move |
+
+  A pause lasts at most `bluegreen.switchResumeTimeout` (default `30s`); the Agent resumes on its own after `spec.agent.selfResumeAfter` (default `1m`). While a switchover is open, writer failovers are not followed, and Agent upgrades, Pod reclaim and new reader groups wait.
 
 If you need failover that fully preserves existing connections, consider a layer built for that purpose, such as RDS Proxy, Pgpool-II or PgCat.
 
@@ -258,7 +267,7 @@ AWS suggests listing individual instances in a host-list for the fastest failove
 |---|---|---|
 | Kubernetes | 1.34 | Built with `client-go` v0.34 and `controller-runtime` v0.22; tested against a 1.34.1 API server (envtest). Older versions are untested. |
 | Aurora PostgreSQL | `aurora_replica_status()`, `aurora_db_instance_identifier()` | Discovery reads the topology with the first; probes check each instance's identity with the second. |
-| Aurora PostgreSQL, Blue/Green | 17.5, 16.9, 15.13, 14.18, 13.21 or later for `get_blue_green_fast_switchover_metadata()` | With the function, the operator sees a switchover start from SQL and pauses writes before moving PgBouncer to green. Without it, the switch is detected from RDS and probes, without `PAUSE`. AWS documents shorter switchover downtime from 17.7, 16.11, 15.15, 14.20 and 13.23 ([AWS Advanced Wrapper: Blue/Green](https://aws.github.io/aws-advanced-wrapper-docs/rust/using-plugins/blue-green#known-limitation)). |
+| Aurora PostgreSQL, Blue/Green | 17.5, 16.9, 15.13, 14.18, 13.21 or later for `get_blue_green_fast_switchover_metadata()` | With the function, the operator sees a switchover start from SQL, usually before green accepts writes, so writes can be paused before the move. Without it, the switch is detected later from RDS and probes, often after green already accepts writes, and then no pause is needed. AWS documents shorter switchover downtime from 17.7, 16.11, 15.15, 14.20 and 13.23 ([AWS Advanced Wrapper: Blue/Green](https://aws.github.io/aws-advanced-wrapper-docs/rust/using-plugins/blue-green#known-limitation)). |
 | PgBouncer | 1.25.0 or later (tested with 1.25.2) | The Agent checks `SHOW VERSION` and does not acknowledge on older releases, which can report a successful `RELOAD` after failing to load the file. Pin the image by digest. |
 | AWS IAM | `rds:DescribeDBClusters`, `rds:DescribeDBInstances`, `rds:DescribeBlueGreenDeployments` | See [`deploy/iam-policy.json`](deploy/iam-policy.json); IRSA is recommended on EKS. RDS API failures do not stop SQL discovery. |
 | Network | Manager and PgBouncer Pods reach Aurora | `sslMode` defaults to `require`. The image's AWS RDS CA bundle (`PGSSLROOTCERT`) is used only with `verify-ca` or `verify-full`. |
