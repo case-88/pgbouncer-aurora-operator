@@ -985,7 +985,14 @@ func TestBlueGreenTemporaryNamesDoNotHandOver(t *testing.T) {
 			t.Fatalf("temporary green names must not hand over: %s exit=%q publish=%+v", phaseOf(d), d.Status.Transition.Exit, d.Publish)
 		}
 	}
-	e.tempNames, e.handedOver = false, true
+	// 원래 이름이 member 로 돌아왔지만 DNS 는 아직 blue IP 다(라이브에서 +38초). ④ 가 IP 짝을 찾지 못해 머문다.
+	e.tempNames = false
+	for i := 0; i < 2; i++ {
+		if d := e.step(t, true); phaseOf(d) != "Resume/Done" {
+			t.Fatalf("original names still resolving to blue must not hand over: %s", phaseOf(d))
+		}
+	}
+	e.handedOver = true
 	d := e.step(t, true)
 	if phaseOf(d) != "Settle/Started" {
 		t.Fatalf("original names hand over: %s", phaseOf(d))
