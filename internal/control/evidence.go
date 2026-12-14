@@ -53,6 +53,9 @@ type MemberHealth struct {
 	// failed·recovered 는 health gate 의 두 방향 조건이다. 그룹마다 "게시 목록 안/밖" 이 달라
 	// Healthy 하나로는 그룹별 판정을 못 하므로 healthyIn 이 이 둘로 다시 계산한다.
 	failed, recovered bool
+	// ipFailed 는 IP 좌표 하나만의 unhealthy 확정이다. Blue/Green 이 이미 게시한 target IP 를 뺄 근거는 그 IP 좌표뿐이다 —
+	// 이름 좌표는 DNS 지연 중 옛 blue 에 붙은 연결을 재사용해 실패할 수 있다(D-129).
+	ipFailed bool
 }
 
 // Evidence 는 한 tick 의 판단 근거다. 시나리오·Agent 판단·gate·status 가 모두 이 값만 읽는다.
@@ -400,6 +403,7 @@ func laneHealth(s Snapshot, lane observation.Lane, members []string, endpoints m
 			}
 		}
 		mh.failed, mh.recovered = gateFlags(o, s.Now, name, ip)
+		mh.ipFailed, _ = gateFlags(o, s.Now, ip)
 		mh.BecameReadOnly, mh.BecameWritable = writableEdges(s.Probes, lane, id, s.Now)
 		mh.WritableFor, mh.LockedFor = steadyRuns(s.Now, name, ip)
 		mh.Healthy = healthyIn(mh, inList[host])

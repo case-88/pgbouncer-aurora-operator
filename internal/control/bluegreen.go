@@ -278,23 +278,29 @@ func targetTick(t Tick, green *observation.Generation, health map[string]MemberH
 	return t
 }
 
-// targetMembers 는 그룹 하나가 green 에서 게시할 후보 member(server_id) 다. writer 그룹은 green writer 하나,
-// reader 그룹은 그룹 멤버 선택을 지나고 방향 있는 health gate 를 통과한 reader 다(inList 는 이미 게시한 IP 집합).
-// ok=false 는 후보를 고를 근거가 없다는 뜻이다(writer 미확정, zone 자료 없음 — D-90). 기본 reader 그룹의 writer
-// fallback 은 targetIPs 가 정한다 — 목록 안 IP 를 남긴 뒤에도 비었을 때만 채워야 하기 때문이다.
-func targetMembers(t Tick, green *observation.Generation, health map[string]MemberHealth, g PgBouncerGroup, inList map[string]bool) ([]string, bool) {
+// targetSelected 는 그룹 멤버 선택(zone·include·exclude)만 지난 green member(server_id) 다. writer 그룹은 green writer
+// 하나다. ok=false 는 후보를 고를 근거가 없다는 뜻이다(writer 미확정, zone 자료 없음 — D-90).
+func targetSelected(t Tick, green *observation.Generation, health map[string]MemberHealth, g PgBouncerGroup) (Tick, []string, bool) {
 	tv := targetTick(t, green, health)
-	ev := tv.Evidence
 	if g.Role == RoleWriter {
-		if ev.WriterState != WriterPresent {
-			return nil, false
+		if tv.Evidence.WriterState != WriterPresent {
+			return tv, nil, false
 		}
-		return []string{ev.Writer}, true
+		return tv, []string{tv.Evidence.Writer}, true
 	}
 	ids, ok := selectMembers(tv, g)
-	if !ok {
-		return nil, false
+	return tv, ids, ok
+}
+
+// targetMembers 는 그룹 하나가 green 에서 게시할 후보 member 다. writer 그룹은 green writer 하나, reader 그룹은 그룹
+// 멤버 선택을 지나고 방향 있는 health gate 를 통과한 reader 다(inList 는 이미 게시한 IP 집합). 인계(5.4)가 reader 를
+// 고를 때 쓴다. target IP 게시(targetIPs)는 목록 안 IP 를 member 의 gate 가 아니라 그 IP 좌표로 정한다(D-129).
+func targetMembers(t Tick, green *observation.Generation, health map[string]MemberHealth, g PgBouncerGroup, inList map[string]bool) ([]string, bool) {
+	tv, ids, ok := targetSelected(t, green, health, g)
+	if !ok || g.Role == RoleWriter {
+		return ids, ok
 	}
+	ev := tv.Evidence
 	ips := green.MemberIPs
 	out := make([]string, 0, len(ids))
 	for _, id := range ids {
@@ -312,46 +318,51 @@ func targetMembers(t Tick, green *observation.Generation, health map[string]Memb
 //
 //	목록 밖 새 IP        그 IP 좌표가 그 member 신원으로 Fresh 하게 답했을 때만 넣는다(D-127). 1차 점프는 전부 새 IP 다.
 //	                     이름 교체 직후 원래 이름은 아직 옛 blue IP 로 풀리고 그 IP 는 -oldN 신원으로 답한다 — 여기서 걸린다
-//	목록 안 IP           그 IP 좌표가 다른 신원으로 답했을 때만 뺀다(D-129). unhealthy 확정은 targetMembers 의 health gate
-//	                     가 이미 뺐다. 모름 — member id 가 바뀌어 probe 를 새로 만드는 중이거나 결과가 낡음 — 이면 남긴다
+//	목록 안 IP           그 IP 좌표의 음성 증거로만 뺀다 — 그 주소에서 다른 신원으로 답했거나 unhealthy 가 확정됐다(D-129).
+//	                     member 의 health gate 는 보지 않는다. 모름(probe slot 을 새로 만드는 중·결과 없음·낡음)이거나
+//	                     이름 좌표만 실패하면(DNS 지연 중 옛 blue 에 붙은 연결을 재사용한다) 남긴다
 //	주인 없는 목록 안 IP  reader 그룹에서 이번 회차의 어느 member 도 그 IP 로 풀리지 않으면 남긴다. 이름 교체 직후 DNS 가
 //	                     잠시 옛 blue 를 주는 것은 그 IP 를 뺄 근거가 아니다(음성 증거가 없다)
 //
 // 목록이 줄고 늘 때마다 reloadKill 세대가 나가 진행 중인 reader client 가 끊기므로, 모름으로 목록을 흔들지 않는다.
-// 기본 reader 그룹에 후보도 남길 IP 도 없으면 Fresh 하게 도달하는 green writer 로 채운다 — green writer 가 전환 전에
-// 읽기 전용인 것은 정상이므로 쓰기 가능 여부는 묻지 않는다(D-105). member 둘이 같은 IP 로 resolve 되면 한 번만 싣는다.
+// 기본 reader 그룹에 gate 를 지난 후보도 남길 IP 도 없으면 Fresh 하게 도달하는 green writer 로 채운다 — green writer 가
+// 전환 전에 읽기 전용인 것은 정상이므로 쓰기 가능 여부는 묻지 않는다(D-105). member 둘이 같은 IP 로 resolve 되면 한 번만 싣는다.
 func targetIPs(t Tick, g PgBouncerGroup, inList map[string]bool) (hosts []string, port int32, ok bool) {
 	ev := t.Evidence
 	if ev.Target == nil || ev.Target.Current == nil {
 		return nil, 0, false
 	}
 	cur := ev.Target.Current
-	ids, ok := targetMembers(t, cur, ev.TargetHealth, g, inList)
+	_, ids, ok := targetSelected(t, cur, ev.TargetHealth, g)
 	if !ok {
 		return nil, 0, false
 	}
-	take := func(id string) {
+	gated := false // reader 그룹에서 방향 있는 health gate 를 지난 member 가 있다 — writer fallback 을 막는다
+	take := func(id string, gate bool) {
 		ip := cur.MemberIPs[cur.Topology.Endpoints[id]].Address
+		if ip == "" {
+			return
+		}
+		pass := !gate || healthyIn(ev.TargetHealth[id], inList[ip])
+		gated = gated || (gate && pass)
 		switch {
-		case ip == "":
 		case inList[ip]:
 			if !targetIPRefuted(ev, id, ip) {
 				hosts = append(hosts, ip)
 			}
-		case targetIPVerified(ev, id, ip):
+		case pass && targetIPVerified(ev, id, ip):
 			hosts = append(hosts, ip)
 		}
 	}
 	for _, id := range ids {
-		take(id)
+		take(id, g.Role == RoleReader)
 	}
 	if g.Role == RoleReader {
-		kept := unownedIPs(cur, inList)
-		hosts = append(hosts, kept...)
-		if w := cur.Topology.Writer; len(ids) == 0 && len(kept) == 0 && g == defaultReaderGroup &&
+		hosts = append(hosts, unownedIPs(cur, inList)...)
+		if w := cur.Topology.Writer; !gated && len(hosts) == 0 && g == defaultReaderGroup &&
 			cur.Topology.WriterCount == 1 && w != "" {
 			if mh := ev.TargetHealth[w]; mh.Known && mh.Reachable {
-				take(w)
+				take(w, false)
 			}
 		}
 	}
@@ -372,11 +383,15 @@ func targetIPVerified(ev Evidence, id, ip string) bool {
 	return coordinateIs(ev.TargetHealth[id].IP, ip, id)
 }
 
-// targetIPRefuted 는 이미 게시한 ip 를 뺄 음성 증거다 — target member id 의 IP 좌표가 그 주소에서 다른 신원으로
-// Fresh 하게 답했다(옛 blue 의 -oldN 이 그 예다). 연결 실패 한 번이나 모름은 근거가 아니다.
+// targetIPRefuted 는 이미 게시한 ip 를 뺄 음성 증거다 — target member id 의 IP 좌표가 그 주소에서 Fresh 하게 다른 신원으로
+// 답했거나(옛 blue 의 -oldN), 연속 실패가 unhealthy 조건을 넘었다. 연결 실패 한 번, 모름, 이름 좌표의 실패는 근거가 아니다.
 func targetIPRefuted(ev Evidence, id, ip string) bool {
-	a := ev.TargetHealth[id].IP
-	return a.Known && a.Address == ip && a.Identity != "" && a.Identity != a.ExpectedIdentity
+	mh := ev.TargetHealth[id]
+	a := mh.IP
+	if !a.Known || a.Address != ip {
+		return false
+	}
+	return (a.Identity != "" && a.Identity != a.ExpectedIdentity) || mh.ipFailed
 }
 
 // unownedIPs 는 inList 중 g 의 어느 member 도 그 회차에 그 IP 로 풀리지 않은 것이다.

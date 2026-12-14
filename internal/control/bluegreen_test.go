@@ -46,6 +46,9 @@ type bgEnv struct {
 	ipUnknown map[int]bool
 	// ipIdentity 는 target member(index)의 IP 좌표가 답하는 신원을 바꾼다.
 	ipIdentity map[int]string
+	// nameStuck 에 든 target member(index)의 이름 좌표는 DNS 지연 중 옛 blue 에 붙은 연결을 재사용해 -old1 로 답한 지
+	// 오래다 — 실패가 unhealthy 조건을 넘었다. ipDown 에 든 member 의 IP 좌표는 연결에 실패한 지 오래다.
+	nameStuck, ipDown map[int]bool
 	// srcNameIdentity·srcIPIdentity 는 source current 가 green 일 때(tempNames) source lane 의 그 member(index) 이름·IP
 	// 좌표가 답하는 신원을 바꾼다. 이름 좌표 연결이 옛 blue 에 붙어 재사용되거나, IP 가 옛 회차 결과인 경우다 — target lane
 	// 없이 인계할 때 ⑤·⑥ 이 각각 필요한지 본다.
@@ -225,6 +228,13 @@ func (e *bgEnv) snapshot() Snapshot {
 		}
 		s.Probes[k] = p
 	}
+	// failLong 은 그 좌표의 실패가 unhealthy 조건을 넘은 지 오래라고 둔다.
+	failLong := func(lane observation.Lane, member string, kind observation.CoordinateKind, addr string) {
+		k := observation.ProbeKey{Lane: lane, Member: member, Coordinate: observation.Coordinate{Kind: kind, Address: addr}}
+		p := s.Probes[k]
+		p.Level = observation.Level{Count: 100, Since: now.Add(-time.Minute)}
+		s.Probes[k] = p
+	}
 	for i := range e.green {
 		id := e.tid(i)
 		ro := i > 0 || !e.greenWritable
@@ -232,10 +242,23 @@ func (e *bgEnv) snapshot() Snapshot {
 		if v := e.ipIdentity[i]; v != "" {
 			ident = v
 		}
+		if e.ipDown[i] {
+			ident = "" // 연결 실패는 신원이 없다
+		}
 		if !e.ipUnknown[i] {
 			probe(observation.LaneTarget, id, observation.CoordinateIP, e.gip(i), id, ident, ro)
+			if e.ipDown[i] {
+				failLong(observation.LaneTarget, id, observation.CoordinateIP, e.gip(i))
+			}
 		}
-		probe(observation.LaneTarget, id, observation.CoordinateName, host(id), id, e.answer(i), ro)
+		nameIdent := e.answer(i)
+		if e.nameStuck[i] {
+			nameIdent = e.blue()[i] + "-old1"
+		}
+		probe(observation.LaneTarget, id, observation.CoordinateName, host(id), id, nameIdent, ro)
+		if e.nameStuck[i] {
+			failLong(observation.LaneTarget, id, observation.CoordinateName, host(id))
+		}
 	}
 	if e.tempNames {
 		for i := range e.green {
@@ -1319,6 +1342,28 @@ func TestBlueGreenRenameKeepsPublishedReaderIPs(t *testing.T) {
 	d := e.step(t, true)
 	if r := d.Status.Transition.BlueGreen.TargetIPPublished[defaultReaderGroup]; !reflect.DeepEqual(r.Hosts, []string{greenIP(1)}) {
 		t.Fatalf("a published IP answering as another member must leave: %+v", r)
+	}
+}
+
+// 이름 교체 직후 target 이름 좌표는 DNS 지연 중 옛 blue 에 붙은 연결을 재사용해 오래 -old1 을 답할 수 있다 — member 는
+// health gate 에서 실패로 확정된다. DNS 가 green 으로 돌아온 tick 에는 Coordinator 가 옛 IP monitor 를 멈춘 뒤에야 새 IP
+// 좌표 slot 을 만들므로 그 IP 좌표가 아예 없을 수 있다. 이미 게시한 그 IP 는 그 IP 좌표의 음성 증거가 없으므로 남는다 —
+// member 의 gate 로 빼면 축소·재확장 reloadKill 이 두 번 나간다. 그 IP 좌표가 연속 실패로 확정되면 뺀다(D-129).
+func TestBlueGreenPublishedIPFollowsItsOwnCoordinate(t *testing.T) {
+	e := newBG()
+	e.green = []string{"orders-1-green", "orders-2-green", "orders-3-green"}
+	twoWayToResumeDone(t, e)
+	reader := e.w.transition.BlueGreen.TargetIPPublished[defaultReaderGroup]
+	e.renamed = map[int]bool{0: true, 1: true, 2: true}
+	e.nameStuck, e.ipUnknown = map[int]bool{1: true}, map[int]bool{1: true}
+	d := e.step(t, true)
+	if r := d.Status.Transition.BlueGreen.TargetIPPublished[defaultReaderGroup]; r.Generation != reader.Generation || !reflect.DeepEqual(r.Hosts, reader.Hosts) {
+		t.Fatalf("a failing name coordinate is not evidence against the published IP: %+v -> %+v", reader, r)
+	}
+	e.nameStuck, e.ipUnknown, e.ipDown = nil, nil, map[int]bool{2: true}
+	d = e.step(t, true)
+	if r := d.Status.Transition.BlueGreen.TargetIPPublished[defaultReaderGroup]; !reflect.DeepEqual(r.Hosts, []string{greenIP(1)}) {
+		t.Fatalf("a published IP whose own coordinate failed past the threshold must leave: %+v", r)
 	}
 }
 
