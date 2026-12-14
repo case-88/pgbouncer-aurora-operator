@@ -1,0 +1,15 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "PgBouncerAuroraOperatorReadOnly",
+      "Effect": "Allow",
+      "Action": [
+        "rds:DescribeDBClusters",
+        "rds:DescribeDBInstances",
+        "rds:DescribeBlueGreenDeployments"
+      ],
+      "Resource": "*"
+    }
+  ]
+}

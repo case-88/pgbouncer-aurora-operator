@@ -1,13 +1,16 @@
 {
   "$schema": "https://json-schema.org/draft-07/schema#",
   "type": "object",
+  "additionalProperties": false,
   "properties": {
+    "global": { "type": "object" },
     "resourcePolicy": {
       "type": "object",
+      "additionalProperties": false,
       "properties": {
         "keep": {
           "type": "boolean",
-          "description": "Add helm.sh/resource-policy=keep to the PgBouncerAurora CRD."
+          "description": "Add helm.sh/resource-policy: keep to the CRD so helm uninstall leaves it in place."
         }
       }
     }

@@ -1,204 +1,127 @@
 {
   "$schema": "https://json-schema.org/draft-07/schema#",
   "type": "object",
-  "properties": {
-    "skipCRDCheck": { "type": "boolean" },
-    "global": {
+  "additionalProperties": false,
+  "definitions": {
+    "secretName": {
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$"
+    },
+    "remoteRef": {
       "type": "object",
+      "additionalProperties": false,
       "properties": {
-        "pgbouncerAurora": {
-          "type": "object",
-          "properties": {
-            "name": { "type": "string" }
-          }
-        }
+        "key": { "type": "string" },
+        "property": { "type": "string" }
       }
     },
-    "cr": {
+    "stringMap": {
       "type": "object",
-      "properties": {
-        "create": { "type": "boolean" },
-        "labels": { "type": "object" },
-        "annotations": { "type": "object" }
-      }
-    },
-    "operator": { "type": "object" },
-    "operatorAuth": {
-      "type": "object",
-      "properties": {
-        "create": { "type": "boolean" },
-        "existingSecretName": { "type": "string" },
-        "name": { "type": "string" },
-        "values": {
-          "type": "object",
-          "properties": {
-            "username": { "type": "string" },
-            "password": { "type": "string" }
-          }
-        },
-        "externalSecret": { "$ref": "#/definitions/operatorAuthExternalSecret" }
-      }
-    },
-    "userlist": {
-      "type": "object",
-      "properties": {
-        "create": { "type": "boolean" },
-        "existingSecretName": { "type": "string" },
-        "name": { "type": "string" },
-        "value": { "type": "string" },
-        "externalSecret": { "$ref": "#/definitions/userlistExternalSecret" }
-      }
-    },
-    "discovery": {
-      "type": "object",
-      "properties": {
-        "clusterName": { "type": "string" },
-        "domainName": { "type": "string" },
-        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-        "clusterEndpoints": { "type": "object" },
-        "database": { "type": "string" },
-        "sslMode": { "type": "string", "enum": ["disable", "allow", "prefer", "require", "verify-ca", "verify-full"] },
-        "interval": { "type": "string" },
-        "timeout": { "type": "string" },
-        "failureThreshold": { "type": "integer", "minimum": 1 }
-      }
-    },
-    "monitor": {
-      "type": "object",
-      "properties": {
-        "interval": { "type": "string" },
-        "timeout": { "type": "string" },
-        "failureThreshold": { "type": "integer", "minimum": 1 },
-        "recoveryThreshold": { "type": "integer", "minimum": 1 }
-      }
-    },
-    "pgbouncer": {
-      "type": "object",
-      "properties": {
-        "image": { "type": "string" },
-        "replicas": { "type": "integer", "minimum": 1 },
-        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 0 },
-        "config": { "type": "object" },
-        "instanceOverrides": { "type": "array" },
-        "labels": { "type": "object" },
-        "annotations": { "type": "object" },
-        "resources": { "type": "object" },
-        "serviceAccountName": { "type": "string" },
-        "nodeSelector": { "type": "object" },
-        "affinity": { "type": "object" },
-        "tolerations": { "type": "array" },
-        "priorityClassName": { "type": "string" },
-        "runtimeClassName": { "type": "string" },
-        "podSecurityContext": { "type": "object" },
-        "containerSecurityContext": { "type": "object" },
-        "livenessProbe": { "type": "object" },
-        "readinessProbe": { "type": "object" },
-        "sidecars": { "type": "array" },
-        "volumes": { "type": "array" },
-        "volumeMounts": { "type": "array" },
-        "imagePullSecrets": { "type": "array" },
-        "topologySpreadConstraints": { "type": "array" }
-      }
-    },
-    "services": {
-      "type": "object",
-      "properties": {
-        "writer": { "$ref": "#/definitions/service" },
-        "reader": { "$ref": "#/definitions/service" },
-        "perInstances": {
-          "type": "object",
-          "properties": {
-            "type": { "type": "string", "enum": ["ClusterIP", "NodePort", "LoadBalancer"] },
-            "annotations": { "type": "object" }
-          }
-        }
-      }
-    },
-    "topologyPolicy": {
-      "type": "object",
-      "properties": {
-        "removeAfterMissingCount": { "type": "integer", "minimum": 1 },
-        "removeAfterMissingSeconds": { "type": "integer", "minimum": 1 },
-        "removedInstanceRetention": { "type": "string" }
-      }
+      "additionalProperties": { "type": "string" }
     }
   },
-  "definitions": {
-    "service": {
-      "type": "object",
-      "properties": {
-        "name": { "type": "string" },
-        "type": { "type": "string", "enum": ["ClusterIP", "NodePort", "LoadBalancer"] },
-        "annotations": { "type": "object" }
-      }
+  "properties": {
+    "global": { "type": "object" },
+    "name": {
+      "type": "string",
+      "maxLength": 63,
+      "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$",
+      "description": "PgBouncerAurora name. Empty means the release name."
     },
-    "operatorAuthExternalSecret": {
+    "labels": { "$ref": "#/definitions/stringMap" },
+    "annotations": { "$ref": "#/definitions/stringMap" },
+    "secrets": {
       "type": "object",
+      "additionalProperties": false,
       "properties": {
-        "enabled": { "type": "boolean" },
-        "apiVersion": { "type": "string" },
-        "refreshInterval": { "type": "string" },
-        "secretStoreRef": {
-          "type": "object",
-          "properties": {
-            "name": { "type": "string" },
-            "kind": { "type": "string" }
-          }
-        },
-        "remoteRefs": { "type": "object" }
-      }
-    },
-    "userlistExternalSecret": {
-      "type": "object",
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "enabled": { "enum": [true] }
-            }
-          },
-          "then": {
-            "properties": {
-              "remoteRefs": {
-                "required": ["userlist"],
-                "properties": {
-                  "userlist": {
-                    "required": ["key"],
-                    "properties": {
-                      "key": { "minLength": 1 }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      ],
-      "properties": {
-        "enabled": { "type": "boolean" },
-        "apiVersion": { "type": "string" },
-        "refreshInterval": { "type": "string" },
-        "secretStoreRef": {
-          "type": "object",
-          "properties": {
-            "name": { "type": "string" },
-            "kind": { "type": "string" }
-          }
-        },
-        "remoteRefs": {
+        "manager": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "userlist": {
+            "name": { "$ref": "#/definitions/secretName" },
+            "source": { "type": "string", "enum": ["existing", "create", "externalSecret"] },
+            "data": {
               "type": "object",
               "additionalProperties": false,
-              "required": ["key"],
               "properties": {
-                "key": { "type": "string" }
+                "admin_username": { "type": "string" },
+                "admin_password": { "type": "string" },
+                "stats_username": { "type": "string" },
+                "stats_password": { "type": "string" }
+              }
+            },
+            "remoteRefs": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "admin_username": { "$ref": "#/definitions/remoteRef" },
+                "admin_password": { "$ref": "#/definitions/remoteRef" },
+                "stats_username": { "$ref": "#/definitions/remoteRef" },
+                "stats_password": { "$ref": "#/definitions/remoteRef" }
               }
             }
           }
+        },
+        "user": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": { "$ref": "#/definitions/secretName" },
+            "source": { "type": "string", "enum": ["none", "existing", "create", "externalSecret"] },
+            "userlist": { "type": "string" },
+            "remoteRef": { "$ref": "#/definitions/remoteRef" }
+          }
         }
+      }
+    },
+    "externalSecret": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "apiVersion": { "type": "string", "minLength": 1 },
+        "refreshInterval": { "type": "string" },
+        "secretStoreRef": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": { "type": "string" },
+            "kind": { "type": "string", "enum": ["SecretStore", "ClusterSecretStore"] }
+          }
+        }
+      }
+    },
+    "agentRBAC": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "create": { "type": "boolean" }
+      }
+    },
+    "spec": {
+      "type": "object",
+      "description": "PgBouncerAurora spec without secrets. The API server validates the fields against the CRD.",
+      "additionalProperties": false,
+      "required": ["discovery", "pgbouncer"],
+      "properties": {
+        "discovery": {
+          "type": "object",
+          "required": ["clusterName", "endpointDomain"],
+          "properties": {
+            "clusterName": { "type": "string", "minLength": 1 },
+            "endpointDomain": { "type": "string", "minLength": 1 }
+          }
+        },
+        "pgbouncer": {
+          "type": "object",
+          "required": ["image"],
+          "properties": {
+            "image": { "type": "string", "minLength": 1 }
+          }
+        },
+        "services": { "type": "object" },
+        "topologyPolicy": { "type": "object" },
+        "agent": { "type": "object" }
       }
     }
   }

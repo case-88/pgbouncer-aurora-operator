@@ -1,0 +1,16 @@
+{{- /*
+files/crd.yaml is a byte copy of deploy/crd.yaml (make generate / make helm-crds; make check-generated
+fails when they differ). It lives under templates/ rather than crds/ so helm upgrade updates the schema.
+Only metadata labels and the resource policy are added here.
+*/ -}}
+{{- $crd := .Files.Get "files/crd.yaml" | fromYaml }}
+{{- $_ := set $crd.metadata "labels" (dict
+  "app.kubernetes.io/name" .Chart.Name
+  "app.kubernetes.io/instance" .Release.Name
+  "app.kubernetes.io/version" .Chart.AppVersion
+  "app.kubernetes.io/managed-by" .Release.Service
+  "helm.sh/chart" (printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_")) }}
+{{- if .Values.resourcePolicy.keep }}
+{{- $_ := set $crd.metadata.annotations "helm.sh/resource-policy" "keep" }}
+{{- end }}
+{{ toYaml $crd }}

@@ -1,20 +1,13 @@
-PgBouncerAurora instance chart has been rendered.
+PgBouncerAurora {{ include "pgbouncer-aurora.name" . }} in namespace {{ .Release.Namespace }}.
+{{- if eq .Values.secrets.manager.source "existing" }}
 
-CR name: {{ include "pgbouncer-aurora.name" . }}
-CR rendered: {{ .Values.cr.create }}
-Dedicated operator enabled: {{ .Values.operator.enabled }}
+Secret {{ include "pgbouncer-aurora.managerSecretName" . }} must exist with admin_username, admin_password, stats_username and stats_password.
+{{- end }}
+{{- if eq .Values.secrets.user.source "existing" }}
+Secret {{ include "pgbouncer-aurora.userSecretName" . }} should hold userlist.txt; without it only the manager accounts can log in.
+{{- end }}
 
-If this is a real install, make sure the PgBouncerAurora CRD exists first:
+Applications connect to {{ include "pgbouncer-aurora.name" . }}-writer and {{ include "pgbouncer-aurora.name" . }}-reader in this namespace.
+Conditions:
 
-  helm install pgbouncer-aurora-crds charts/pgbouncer-aurora-crds
-
-For helm template, Argo CD, Flux, or CI flows where Helm cannot see CRDs
-installed by another sync wave, set:
-
-  skipCRDCheck=true
-
-Secret modes are mutually exclusive for both operatorAuth and userlist:
-
-  create=true, existingSecretName, externalSecret.enabled
-
-Use only one mode per Secret.
+  kubectl -n {{ .Release.Namespace }} get pgbounceraurora {{ include "pgbouncer-aurora.name" . }} -o jsonpath='{.status.conditions}'

@@ -1,0 +1,44 @@
+{{- if .Values.agentRBAC.create }}
+# Same objects as deploy/agent-rbac.yaml; make helm-check fails when the rules differ.
+# The operator fixes the PgBouncer Pods' ServiceAccount to pgbouncer-aurora-agent and never creates it.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pgbouncer-aurora-agent
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pgbouncer-aurora.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pgbouncer-aurora-agent
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pgbouncer-aurora.labels" . | nindent 4 }}
+rules:
+  # Its group's ConfigMap only. ConfigMap names follow the CR name, so resourceNames cannot narrow this.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "watch"]
+  # Its own Pod's annotations. agentAdmissionPolicy in the operator chart narrows patch to exactly that.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pgbouncer-aurora-agent
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pgbouncer-aurora.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pgbouncer-aurora-agent
+subjects:
+  - kind: ServiceAccount
+    name: pgbouncer-aurora-agent
+    namespace: {{ .Release.Namespace }}
+{{- end }}

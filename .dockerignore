@@ -1,9 +1,9 @@
 .git
-.DS_Store
+.blueprint
+.docs
+hack/diagrams.py
+hack/diagrams.sh
+test
+*.md
 charts
-example
-bin
-dist
-tmp
-*.test
-coverage.out
+.github

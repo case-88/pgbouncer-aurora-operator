@@ -1,0 +1,43 @@
+# With release name "orders" in namespace "db" this renders deploy/example-cr.yaml; make helm-check
+# compares the two. Secret names come from the defaults: orders-manager and orders-user.
+spec:
+  discovery:
+    clusterName: orders-aurora
+    endpointDomain: abc.ap-northeast-2.rds.amazonaws.com
+    port: 5432
+    database: postgres
+  agent:
+    logFormat: plain
+    upgradePolicy: rollout
+    upgradeWindow: "0 3 * * *"
+    selfResumeAfter: 1m
+    podReclaimTimeout: 5m
+  pgbouncer:
+    config:
+      users: {}
+    writer:
+      replicas: 2
+    reader:
+      replicas: 4
+  services:
+    writer:
+      type: ClusterIP
+      port: 6432
+    reader:
+      type: ClusterIP
+      port: 6432
+  topologyPolicy:
+    unhealthyThreshold: 3
+    unhealthyAfter: 5s
+    healthyThreshold: 2
+    healthyAfter: 5s
+    missingThreshold: 3
+    missingAfter: 30s
+    writerIsAlsoReader: false
+    dropOldWriterConnections: false
+    bluegreen:
+      enabled: true
+      switchTimeout: 2m
+      switchResumeTimeout: 30s
+      dropBlueConnections: true
+      suspendBlueWriteConnections: true

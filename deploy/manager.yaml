@@ -1,0 +1,161 @@
+# §5.15 · Manager 배포. 1차 설계의 operator 신원 권한 표를 그대로 옮겼다(operations.md "Operator 권한").
+# --watch-namespace 없이 cluster 범위로 돈다. namespace 를 제한하려면 ClusterRole/ClusterRoleBinding 을 그 namespace 의 Role/RoleBinding 으로 좁힌다.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pgbouncer-aurora-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pgbouncer-aurora-operator
+  namespace: pgbouncer-aurora-system
+  # EKS 라면 IRSA 로 deploy/iam-policy.json 을 붙인 IAM 역할을 연결한다.
+  # annotations:
+  #   eks.amazonaws.com/role-arn: arn:aws:iam::<account>:role/<pgbouncer-aurora-operator-role>
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: pgbouncer-aurora-operator
+rules:
+  - apiGroups: ["pgbouncer-aurora.io"]
+    resources: ["pgbouncerauroras"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["pgbouncer-aurora.io"]
+    resources: ["pgbouncerauroras/status"]
+    verbs: ["update"] # Status().Update 만 쓴다
+  - apiGroups: ["pgbouncer-aurora.io"]
+    resources: ["pgbouncerauroras/finalizers"]
+    verbs: ["update"]
+  # Deployment·Service·PDB·ConfigMap 은 Create·Update·Delete 로만 쓴다. patch 는 없다.
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    # delete 는 spec 에서 사라진 그룹의 자원을 회수할 때만 쓴다(D-91)
+    verbs: ["get", "list", "watch", "create", "update", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get", "list", "watch"] # revision·옛 revision desired 관측(D-53)
+  - apiGroups: [""]
+    resources: ["services"]
+    # delete 는 사라진 그룹의 Service 와 편입 그룹이 없어진 대표 Service 에 쓴다(D-91·D-98)
+    verbs: ["get", "list", "watch", "create", "update", "delete"]
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
+    # delete 는 사용자가 spec 에서 podDisruptionBudget 을 지웠을 때만 쓴다(D-57)
+    verbs: ["get", "list", "watch", "create", "update", "delete"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    # delete 는 사라진 그룹의 ConfigMap 에만 쓴다(D-91)
+    verbs: ["get", "list", "watch", "create", "update", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    # patch 는 traffic 게이트가 살아 있는 Pod 의 label 을 뒤집는 데 쓴다(D-92).
+    # delete 는 Pod 회수다. template 을 바꾸지 않으므로 롤아웃은 일어나지 않는다.
+    verbs: ["get", "list", "watch", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"] # client-go record 가 같은 event 를 patch 로 합친다
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"] # client-go LeaseLock 이 쓰는 셋
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: pgbouncer-aurora-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: pgbouncer-aurora-operator
+subjects:
+  - kind: ServiceAccount
+    name: pgbouncer-aurora-operator
+    namespace: pgbouncer-aurora-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pgbouncer-aurora-operator
+  namespace: pgbouncer-aurora-system
+  labels:
+    app.kubernetes.io/name: pgbouncer-aurora-operator
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pgbouncer-aurora-operator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pgbouncer-aurora-operator
+    spec:
+      serviceAccountName: pgbouncer-aurora-operator
+      terminationGracePeriodSeconds: 120 # 합류에 timeout 이 없다. kubelet 의 종료 유예만 넉넉히 둔다
+      # Pod Security Standards "restricted" 를 채운다.
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      # 두 복제본을 다른 노드에 둔다. 한 노드 장애·drain 이 leader 와 대기 복제본을 함께 없애지 않게 한다.
+      # 노드가 하나뿐인 클러스터에서도 뜨도록 preferred 로 둔다.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: pgbouncer-aurora-operator
+      containers:
+        - name: manager
+          image: IMAGE # make image 가 만든 태그로 바꾼다. 같은 image 가 Agent 이미지다(D-50)
+          command: ["/manager"]
+          args:
+            - --leader-elect=true
+            - --log-format=json
+            # - --watch-namespace=db
+            # - --rds-api-region=ap-northeast-2
+          env:
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: POD_NAMESPACE
+              valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
+            # sslMode 를 verify-ca·verify-full 로 올렸을 때만 쓰는 루트 CA. require 이하 연결은 Dialer 가 이 값을 끈다(D-125). 이미지가 AWS RDS global 번들을 이 경로에 넣는다(D-31).
+            - name: PGSSLROOTCERT
+              value: /etc/ssl/rds/global-bundle.pem
+          ports:
+            - name: metrics
+              containerPort: 8080
+            - name: health
+              containerPort: 8081
+          livenessProbe:
+            httpGet: { path: /healthz, port: health }
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: { path: /readyz, port: health }
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { memory: 512Mi }
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+            seccompProfile: { type: RuntimeDefault }
+---
+# drain 이 두 복제본을 한꺼번에 내리지 않게 한다. leader 가 내려가도 대기 복제본이 lease 를 이어받는다.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: pgbouncer-aurora-operator
+  namespace: pgbouncer-aurora-system
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pgbouncer-aurora-operator

@@ -1,155 +1,99 @@
-# Number of operator replicas. Leader election is enabled by default so more
-# than one replica can be used for HA.
+# Manager replicas. Leader election lets one replica change the cluster; the others wait and serve /status.
 replicaCount: 2
 
-# Operator container image settings.
 image:
-  # Operator image repository.
+  # The Manager image also holds /agent. A PgBouncerAurora whose spec.agent.image is empty runs the
+  # Agent from the image the leading Manager runs.
   repository: quay.io/case-88/pgbouncer-aurora-operator
-  # Operator image tag. Empty means Chart.yaml appVersion.
+  # Empty means the chart appVersion.
   tag: ""
-  # Kubernetes imagePullPolicy for the operator container.
-  pullPolicy: IfNotPresent
+  # Empty leaves the Kubernetes default.
+  pullPolicy: ""
 
-# Optional imagePullSecrets for private registries.
 imagePullSecrets: []
 
-# Override the short chart name used in generated resource names.
 nameOverride: ""
-
-# Override the full generated resource name.
 fullnameOverride: ""
 
-# Override the leader election Lease name. Empty defaults to the chart fullname,
-# which isolates multiple operator releases in the same namespace.
-leaderElectionId: ""
-
-# Override the operator identity used for per-CR ownership claims. Empty lets
-# the operator detect its Kubernetes Deployment through POD_NAME/POD_NAMESPACE.
-# Same-Deployment replicas must share one operator ID.
-operatorId: ""
-
-# ServiceAccount settings for the operator Deployment.
 serviceAccount:
-  # Create a ServiceAccount as part of this chart.
   create: true
-  # Existing ServiceAccount name to use when create=false, or explicit name when create=true.
+  # Empty means the release fullname. Required when create is false.
   name: ""
-  # Extra ServiceAccount annotations, for example IRSA annotations.
+  # On EKS, bind an IAM role that carries deploy/iam-policy.json through IRSA:
+  #   eks.amazonaws.com/role-arn: arn:aws:iam::<account>:role/<role>
   annotations: {}
 
-# RBAC settings. This chart intentionally uses a namespaced Role/RoleBinding.
 rbac:
-  # Create the namespaced Role and RoleBinding.
+  # ClusterRole and ClusterRoleBinding for the Manager ServiceAccount. Set false to bind your own
+  # permissions instead, for example Roles narrowed to the namespace in args.watch-namespace.
   create: true
 
-# Watch scope for PgBouncerAurora CRs.
-watch:
-  # Namespace to watch. Empty defaults to the Helm release namespace.
-  namespace: ""
-  # PgBouncerAurora names to watch. Use "*" for every CR in the namespace, or a
-  # comma-separated include list such as "pg-a,pg-b".
-  names: "*"
+# Manager flags, rendered as --<name>=<value> in name order. Set a default to null to drop it.
+# `/manager --help` lists every flag; README "Manager flags" shows the main ones. health-probe-bind-address is not
+# accepted here because the chart's liveness and readiness probes use port 8081.
+args:
+  leader-elect: true
+  log-format: json
+  # workers: 4
+  # watch-namespace: db
+  # watch-names: orders,payments
+  # rds-api-region: ap-northeast-2
 
-# AWS settings for optional RDS metadata enrichment.
-aws:
-  # AWS region used by the shared RDS metadata worker.
-  region: ap-northeast-2
-  # Defensive AWS API limiter QPS.
-  apiQPS: 1
-  # Defensive AWS API limiter burst.
-  apiBurst: 1
+# Plain environment variables for the manager container, rendered in name order. POD_NAME and
+# POD_NAMESPACE always come from the downward API. Set a default to null to drop it.
+env:
+  # Root CA bundle used only when spec.discovery.sslMode is verify-ca or verify-full. The image ships
+  # the AWS RDS global bundle at this path.
+  PGSSLROOTCERT: /etc/ssl/rds/global-bundle.pem
 
-# Controller runtime and scheduler settings.
-controller:
-  # Enable controller-runtime leader election.
-  leaderElect: true
-  # Maximum concurrent reconciles across PgBouncerAurora CRs.
-  maxConcurrentReconciles: 64
-  # Minimum interval between heavy reconciles for one CR.
-  reconcileMinInterval: 1s
-  # Shared RDS metadata refresh interval.
-  rdsMetadataRefreshInterval: 1m
-  # Maximum concurrent backend monitor probes per CR.
-  workersPerCR: 10
-  # Timeout for short-lived Kubernetes API requests.
-  k8sApiTimeout: 10s
-  # Lease duration for per-CR ownership claims.
-  operatorClaimTTL: 60s
-  # Renew interval for per-CR ownership claims. Keep this well below the TTL.
-  operatorClaimRenewInterval: 10s
-
-# /status dashboard settings.
-status:
-  # Minimum interval for refreshing the cached status snapshot.
-  refreshMinInterval: 5s
-  # Local browser highlight window for recently changed status items.
-  recentWindow: 1m
-
-# Logging settings.
-logging:
-  # Log encoder. "pretty" prints a human-readable single line per event;
-  # "json" prints structured JSON for log pipelines (CloudWatch/Datadog).
-  format: pretty
-  # Development-mode logging. When true, lowers the level so V(1) trace lines
-  # are shown. Leave false in production.
-  devel: false
-
-# Metrics and status HTTP Service settings.
-metrics:
-  service:
-    # Create a ClusterIP Service for metrics and /status.
-    enabled: true
-    # Service port for metrics and /status.
-    port: 8080
-
-# NetworkPolicy limiting direct access to the metrics/status port.
-networkPolicy:
-  # Create a namespace-local ingress NetworkPolicy for the operator Pod.
-  enabled: true
-
-# Extra command-line args appended to the manager container.
-extraArgs: []
-
-# Extra environment variables appended to the manager container.
+# Additional environment variables as full EnvVar entries (valueFrom and so on).
 extraEnv: []
 
-# Extra volume mounts appended to the manager container.
-extraVolumeMounts: []
+# The Manager waits for in-flight work on shutdown without its own timeout; this bounds it.
+terminationGracePeriodSeconds: 120
 
-# Extra volumes appended to the operator Pod.
-extraVolumes: []
-
-# Extra annotations for the operator Pod template.
 podAnnotations: {}
-
-# Extra labels for the operator Pod template.
 podLabels: {}
 
-# Pod security context for the operator Pod.
+# Pod Security Standards "restricted".
 podSecurityContext:
   runAsNonRoot: true
-  runAsUser: 65532
-  runAsGroup: 65532
   seccompProfile:
     type: RuntimeDefault
 
-# Container security context for the manager container.
 securityContext:
+  runAsNonRoot: true
   allowPrivilegeEscalation: false
   readOnlyRootFilesystem: true
   capabilities:
-    drop:
-      - ALL
+    drop: ["ALL"]
+  seccompProfile:
+    type: RuntimeDefault
 
-# Resource requests and limits for the manager container.
-resources: {}
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
 
-# Node selector for the operator Pod.
 nodeSelector: {}
-
-# Tolerations for the operator Pod.
 tolerations: []
-
-# Affinity for the operator Pod.
+# Empty spreads the replicas across nodes with a preferred pod anti-affinity, so one node failure or
+# drain does not take the leader and the standby together. A non-empty value replaces it.
 affinity: {}
+
+podDisruptionBudget:
+  # Keeps one replica up during voluntary disruptions. Disable it with replicaCount 1, or drains block.
+  enabled: true
+  minAvailable: 1
+
+agentAdmissionPolicy:
+  # ValidatingAdmissionPolicy (Kubernetes 1.30+) that lets the Agent ServiceAccount change only
+  # pgbouncer-aurora.io/ annotations on the Pod its token is bound to (deploy/agent-admission-policy.yaml).
+  # Before enabling it, make sure Agent requests carry the user info extra
+  # authentication.kubernetes.io/pod-name. The API server adds it for Pod-bound tokens such as the
+  # automatically mounted projected token; a legacy Secret token or a manually issued token has none,
+  # and then every Agent patch is denied and no Agent can record its Ack. After enabling, check that
+  # each Agent Pod's pgbouncer-aurora.io/ack annotation keeps updating.
+  enabled: false

@@ -1,0 +1,57 @@
+{{- if .Values.agentAdmissionPolicy.enabled }}
+# Same policy as deploy/agent-admission-policy.yaml; make helm-check fails when they differ.
+# Read the agentAdmissionPolicy comment in values.yaml before enabling it.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: pgbouncer-aurora-agent-pod-patch
+  labels:
+    {{- include "pgbouncer-aurora-operator.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"] # a patch reaches admission as UPDATE
+        resources: ["pods"]
+  matchConditions:
+    - name: agent-service-account
+      expression: >-
+        request.userInfo.username.startsWith('system:serviceaccount:') &&
+        request.userInfo.username.endsWith(':pgbouncer-aurora-agent')
+  variables:
+    - name: oldAnnotations
+      expression: "has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
+    - name: newAnnotations
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+  validations:
+    - expression: >-
+        request.userInfo.username == 'system:serviceaccount:' + request.namespace + ':pgbouncer-aurora-agent' &&
+        has(request.userInfo.extra) && 'authentication.kubernetes.io/pod-name' in request.userInfo.extra &&
+        request.userInfo.extra['authentication.kubernetes.io/pod-name'].exists(n, n == object.metadata.name)
+      message: pgbouncer-aurora-agent may patch only the Pod its token is bound to
+      reason: Forbidden
+    - expression: >-
+        object.spec == oldObject.spec &&
+        (has(object.metadata.labels) ? object.metadata.labels : {}) == (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&
+        (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) == (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : []) &&
+        (has(object.metadata.finalizers) ? object.metadata.finalizers : []) == (has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : [])
+      message: pgbouncer-aurora-agent may change only pgbouncer-aurora.io/ annotations
+      reason: Forbidden
+    - expression: >-
+        variables.newAnnotations.all(k, k.startsWith('pgbouncer-aurora.io/') || (k in variables.oldAnnotations && variables.oldAnnotations[k] == variables.newAnnotations[k])) &&
+        variables.oldAnnotations.all(k, k.startsWith('pgbouncer-aurora.io/') || k in variables.newAnnotations)
+      message: pgbouncer-aurora-agent may change only pgbouncer-aurora.io/ annotations
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: pgbouncer-aurora-agent-pod-patch
+  labels:
+    {{- include "pgbouncer-aurora-operator.labels" . | nindent 4 }}
+spec:
+  policyName: pgbouncer-aurora-agent-pod-patch
+  validationActions: ["Deny"]
+{{- end }}

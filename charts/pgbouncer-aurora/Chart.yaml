@@ -1,9 +1,9 @@
 apiVersion: v2
 name: pgbouncer-aurora
-description: PgBouncerAurora custom resource and optional dedicated operator
+description: One PgBouncerAurora resource with its Secrets and the Agent ServiceAccount of its namespace
 type: application
-version: 0.2.0
-appVersion: "v0.2.0"
+version: 0.3.0
+appVersion: "v0.3.0"
 home: https://github.com/case-88/pgbouncer-aurora-operator
 sources:
   - https://github.com/case-88/pgbouncer-aurora-operator
@@ -11,11 +11,5 @@ keywords:
   - aurora
   - postgresql
   - pgbouncer
-dependencies:
-  - name: pgbouncer-aurora-operator
-    alias: operator
-    version: 0.2.0
-    repository: file://../pgbouncer-aurora-operator
-    condition: operator.enabled
 maintainers:
   - name: case-88
