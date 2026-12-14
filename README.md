@@ -150,7 +150,7 @@ The operator updates Kubernetes Services and PgBouncer configuration when the to
 - The operator published the new writer, and every writer Pod acknowledged it, within about 2 s of Aurora's `Completed failover` event. Aurora restarted both the promoted replica and the old writer (RDS events `DB instance restarted`, `Restarting database as a reader`).
 - Each affected writer connection failed once. Reader connections failed only on the promoted replica; 13 of them failed twice, about 5–10 s apart. Clients retrying every second reconnected two to four times per failover.
 
-**Blue/Green switchover.** One `aws rds switchover-blue-green-deployment` (`--switchover-timeout 300`) with the default `bluegreen` settings (`suspendBlueWriteConnections` and `dropBlueConnections` on). Times from RDS events and the operator's published generations:
+**Blue/Green switchover.** One `aws rds switchover-blue-green-deployment` (`--switchover-timeout 300`) with the default `bluegreen` settings (`suspendBlueWriteConnections` and `dropBlueConnections` on). The engine provides the fast-switchover metadata function `get_blue_green_fast_switchover_metadata()`, so the operator saw the switchover start from SQL and paused writes before moving to green. Times from RDS events and the operator's published generations:
 
 | Time (UTC) | Event |
 |---|---|
@@ -160,7 +160,7 @@ The operator updates Kubernetes Services and PgBouncer configuration when the to
 | 06:30:18 | Operator: `RESUME` |
 | 06:30:19.0 | RDS: green accepts reads and writes |
 | 06:30:45–58 | RDS: switchover completed, instances renamed |
-| 06:30:55 | Operator: original names (`pg-poc-1`, …) published again once they resolve to green and answer as green |
+| 06:30:55 | Operator: original instance names published again once they resolve to green and answer as green |
 
 - Each interrupted connection failed once, between 06:30:14 and 06:30:20; none reached the old blue instance, and none failed again after the rename.
 - Writes cannot resume before Aurora opens green for writes, so most of the writer recovery is Aurora's own switchover; the rest is the clients' 1-second retry.
@@ -255,6 +255,7 @@ AWS suggests listing individual instances in a host-list for the fastest failove
 |---|---|---|
 | Kubernetes | 1.34 | Built with `client-go` v0.34 and `controller-runtime` v0.22; tested against a 1.34.1 API server (envtest). Older versions are untested. |
 | Aurora PostgreSQL | `aurora_replica_status()`, `aurora_db_instance_identifier()` | Discovery reads the topology with the first; probes check each instance's identity with the second. |
+| Aurora PostgreSQL, Blue/Green | 17.5, 16.9, 15.13, 14.18, 13.21 or later for `get_blue_green_fast_switchover_metadata()` | With the function, the operator sees a switchover start from SQL and pauses writes before moving PgBouncer to green. Without it, the switch is detected from RDS and probes, without `PAUSE`. AWS documents shorter switchover downtime from 17.7, 16.11, 15.15, 14.20 and 13.23 ([AWS Advanced Wrapper: Blue/Green](https://aws.github.io/aws-advanced-wrapper-docs/rust/using-plugins/blue-green#known-limitation)). |
 | PgBouncer | 1.25.0 or later (tested with 1.25.2) | The Agent checks `SHOW VERSION` and does not acknowledge on older releases, which can report a successful `RELOAD` after failing to load the file. Pin the image by digest. |
 | AWS IAM | `rds:DescribeDBClusters`, `rds:DescribeDBInstances`, `rds:DescribeBlueGreenDeployments` | See [`deploy/iam-policy.json`](deploy/iam-policy.json); IRSA is recommended on EKS. RDS API failures do not stop SQL discovery. |
 | Network | Manager and PgBouncer Pods reach Aurora | `sslMode` defaults to `require`. The image's AWS RDS CA bundle (`PGSSLROOTCERT`) is used only with `verify-ca` or `verify-full`. |
