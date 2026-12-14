@@ -318,7 +318,12 @@ func targetIPs(t Tick, g PgBouncerGroup, inList map[string]bool) (hosts []string
 	}
 	cur := t.Evidence.Target.Current
 	for _, id := range ids {
-		if ip := cur.MemberIPs[cur.Topology.Endpoints[id]].Address; ip != "" {
+		ip := cur.MemberIPs[cur.Topology.Endpoints[id]].Address
+		// DNS 가 준 IP 는 후보일 뿐이다. 그 IP 좌표가 이 member 의 신원으로 답했을 때만 게시한다(1차 설계 "backend 목록에는
+		// 어느 좌표로든 기대한 인스턴스에 닿으면 넣을 수 있다", 5.6 "좌표 근거가 없으면 기존 게시를 추측으로 바꾸지
+		// 않는다"). 이름 교체 직후 target member 의 원래 이름은 아직 옛 blue IP 로 풀린다 — 그 IP 는 -oldN 신원으로
+		// 답하므로 여기서 걸러진다(D-127).
+		if ip != "" && targetIPVerified(t.Evidence, id, ip) {
 			hosts = append(hosts, ip)
 		}
 	}
@@ -332,6 +337,12 @@ func targetIPs(t Tick, g PgBouncerGroup, inList map[string]bool) (hosts []string
 		port = t.Cursor.BlueGreen.TargetPort
 	}
 	return hosts, port, port > 0
+}
+
+// targetIPVerified 는 target member id 의 IP 좌표가 ip 에서 그 member 의 신원으로 Fresh 하게 답했는지다.
+func targetIPVerified(ev Evidence, id, ip string) bool {
+	a := ev.TargetHealth[id].IP
+	return a.Known && a.Reachable && a.Address == ip && a.ExpectedIdentity == id && a.Identity == id
 }
 
 // canonicalHandover 는 2차 점프의 인계 증거다(5.4 ①~⑥). 그룹별로 게시할 source 표준 이름을 만든다.

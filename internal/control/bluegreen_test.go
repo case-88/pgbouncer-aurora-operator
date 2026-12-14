@@ -42,6 +42,9 @@ type bgEnv struct {
 	// greenGone: 이름 교체로 green member 의 신원이 바뀌어 target probe 가 모두 도달 실패다. 그 전에 본 마지막 응답은
 	// 읽기 전용이었다(steady 전).
 	greenGone bool
+	// staleWriterDNS: 이름 교체 직후 target writer member 의 이름이 아직 옛 blue writer IP 로 풀린다. 그 IP 좌표는
+	// blue 의 -old1 신원으로 답한다(라이브 관측 2026-12-14 03:52:57).
+	staleWriterDNS bool
 	// tempNames: source cluster endpoint 가 이름 교체 전의 green 을 가리킨다. source current 의 member 가 green 임시
 	// 이름이고, 그 이름 좌표는 green member 에 닿는다(라이브 관측 2026-12-14).
 	tempNames bool
@@ -56,6 +59,9 @@ func targetInstances(ids []string) []observation.Instance {
 }
 
 func (e *bgEnv) gip(i int) string {
+	if i == 0 && e.staleWriterDNS {
+		return blueIP(0)
+	}
 	if i == 0 && e.movedWriterIP != "" {
 		return e.movedWriterIP
 	}
@@ -162,7 +168,11 @@ func (e *bgEnv) snapshot() Snapshot {
 	}
 	for i, id := range e.green {
 		ro := i > 0 || !e.greenWritable
-		probe(observation.LaneTarget, id, observation.CoordinateIP, e.gip(i), id, id, ro)
+		ident := id
+		if i == 0 && e.staleWriterDNS {
+			ident = e.w.writer + "-old1"
+		}
+		probe(observation.LaneTarget, id, observation.CoordinateIP, e.gip(i), id, ident, ro)
 		probe(observation.LaneTarget, id, observation.CoordinateName, host(id), id, id, ro)
 	}
 	if e.tempNames {
@@ -999,6 +1009,28 @@ func TestBlueGreenTemporaryNamesDoNotHandOver(t *testing.T) {
 	}
 	if p := d.Publish[writerGroup]; len(p.Hosts) != 1 || p.Hosts[0] != host(e.w.writer) {
 		t.Fatalf("writer must get its original name: %+v", p)
+	}
+}
+
+// 이름 교체 직후 target writer 의 이름이 아직 옛 blue IP 로 풀려도, 그 IP 가 blue 신원으로 답하면 target IP 갱신이
+// 그 IP 를 게시하지 않는다. 게시하면 writer 가 AWS 가 떼어 낸 blue 로 간다(라이브 2026-12-14, D-127).
+func TestBlueGreenRefreshRejectsUnverifiedTargetIP(t *testing.T) {
+	e := newBG()
+	twoWayToResumeDone(t, e)
+	before := e.w.transition.BlueGreen.TargetIPPublished[writerGroup]
+	e.staleWriterDNS = true
+	for i := 0; i < 3; i++ {
+		d := e.step(t, true)
+		for g, p := range d.Publish {
+			for _, h := range p.Hosts {
+				if h == blueIP(0) {
+					t.Fatalf("group %s must not be pointed at the old blue writer IP: %+v (%s)", g, p, phaseOf(d))
+				}
+			}
+		}
+	}
+	if got := e.w.transition.BlueGreen.TargetIPPublished[writerGroup]; len(got.Hosts) != 1 || got.Hosts[0] != before.Hosts[0] {
+		t.Fatalf("writer target IP must stay %v: %+v", before.Hosts, got)
 	}
 }
 
