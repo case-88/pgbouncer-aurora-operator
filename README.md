@@ -145,46 +145,32 @@ The operator updates Kubernetes Services and PgBouncer configuration when the to
 |---|---|
 | Aurora | PostgreSQL 17.9, 1 writer + 2 readers, `db.t4g.medium`, 2 AZs |
 | PgBouncer | 1.25.2, `server_login_retry = 1`, 2 writer + 4 reader Pods |
-| Clients | 11 drivers × 3 connections per Service; connect timeout 3 s, retry after 1 s |
-| Recovery | From a failed query or transaction to the connection's next successful query, including the client's 1 s retry |
+| Clients | 11 drivers × 3 connections per Service; each connection probes every second and holds a 10-second transaction in turn |
+| Unavailable | Time no new query could succeed: from the first failed query to the first success after the last failure |
 
 > One small test cluster. Your numbers depend on your pool, timeouts and workload.
 
-**Writer failover** (3 runs, `aws rds failover-db-cluster`)
+Time no new query could succeed:
 
-- New writer published within about 2 s of Aurora's `Completed failover`.
-- Each affected writer connection failed once.
-- Reader failures were in-flight transactions: cut by the promoted replica's restart (57), or cancelled on the other replica by recovery conflicts (16). A new reader query failed once in three runs.
+| Driver | Failover writer | Failover reader | Blue/Green writer | Blue/Green reader |
+|---|---:|---:|---:|---:|
+| C libpq 15.20 | 3.1 s | 0 s | 4.4 s | 0 s |
+| Go `lib/pq` 1.12.3 | 3.3 s | 0 s | 3.8 s | 0 s |
+| Go `pgx/v5` 5.5.5 | 3.3 s | 0 s | 4.4 s | 0 s |
+| Java pgjdbc 42.7.7 | 3.4 s | 0 s | 3.8 s | 0 s |
+| Node.js `pg` 8.23.1 | 3.3 s | 0 s | 4.1 s | 0 s |
+| Node.js `pg-native` 3.9.1 | 2.4 s | 0 s | 4.6 s | 0 s |
+| PHP `pgsql` 8.2.36 | 2.7 s | 0 s | 3.9 s | 0 s |
+| Python asyncpg 0.32.0 | 2.9 s | 0 s | 4.0 s | 0 s |
+| Python psycopg 3.3.10 | 3.0 s | 0 s | 3.9 s | 0 s |
+| Ruby `pg` 1.7.1 | 3.0 s | 0 s | 3.8 s | 0 s |
+| Rust tokio-postgres 0.7.18 | 3.8 s | 0 s | 3.8 s | 0 s |
+| **All drivers** | **3.3 s** (2.3–4.1) | **0 s** | **about 4 s** | **0 s** |
 
-**Blue/Green switchover** (1 run, default settings, engine with `get_blue_green_fast_switchover_metadata()`)
-
-| Time (UTC) | Event |
-|---|---|
-| 06:30:09.4 | Aurora: switchover started |
-| 06:30:15 | Operator: `PAUSE`, PgBouncer moved to green IPs |
-| 06:30:18 | Operator: `RESUME` |
-| 06:30:19.0 | Aurora: green accepts writes |
-| 06:30:55 | Operator: original instance names restored |
-
-- Each affected connection failed once; none reached the old blue instance.
-- Most of the writer recovery is Aurora's own switchover.
-
-**Results per client** — average recovery of failed connections (affected / total).
-
-| Client | Driver | Failover writer | Failover reader | Blue/Green writer | Blue/Green reader |
-|---|---|---:|---:|---:|---:|
-| `c-libpq` | libpq 15.20 | 4.2 s (6/9) | 2.5 s (4/9) | 5.1 s (3/3) | 1.1 s (3/3) |
-| `go-libpq` | `lib/pq` 1.12.3 | 4.1 s (8/9) | 1.3 s (4/9) | 4.2 s (3/3) | 1.2 s (3/3) |
-| `go-pgx` | `pgx/v5` 5.5.5 | 4.8 s (7/9) | 3.3 s (6/9) | 5.3 s (3/3) | 1.1 s (1/3) |
-| `java-pgjdbc` | pgjdbc 42.7.7 | 4.6 s (7/9) | 2.3 s (7/9) | 5.5 s (2/3) | 1.2 s (3/3) |
-| `node-pg` | `pg` 8.23.1 | 4.4 s (9/9) | 2.1 s (7/9) | 4.6 s (3/3) | 1.1 s (3/3) |
-| `node-pg-native` | `pg-native` 3.9.1 | 3.7 s (8/9) | 1.3 s (5/9) | 5.2 s (3/3) | 1.1 s (3/3) |
-| `php-pgsql` | PHP 8.2.36 `pgsql` | 3.9 s (8/9) | 1.5 s (5/9) | 4.8 s (3/3) | 1.1 s (3/3) |
-| `python-asyncpg` | asyncpg 0.32.0 | 3.8 s (9/9) | 1.5 s (3/9) | 4.4 s (3/3) | 1.1 s (3/3) |
-| `python-psycopg3` | psycopg 3.3.10 | 3.8 s (9/9) | 1.9 s (6/9) | 4.2 s (3/3) | 1.1 s (3/3) |
-| `ruby-pg` | `pg` 1.7.1 | 3.6 s (8/9) | 1.3 s (5/9) | 3.8 s (3/3) | 1.1 s (3/3) |
-| `rust-tokio-postgres` | tokio-postgres 0.7.18 | 4.6 s (9/9) | 2.2 s (8/9) | 4.8 s (2/3) | 1.1 s (3/3) |
-| **All clients** | | **4.1 s** (median 4.3, worst 5.9) | **2.0 s** (median 1.4, worst 6.1) | **4.7 s** (worst 5.6; 31/33) | **1.1 s** (worst 1.3; 31/33) |
+- **Failover** (3 runs): average per driver. The new writer was published within about 2 s of Aurora's `Completed failover`. One reader query failed in three runs.
+- **Blue/Green** (1 run, default settings, engine with `get_blue_green_fast_switchover_metadata()`): writes are held, not failed, while paused, so the writer time runs from `PAUSE` (06:30:15) to the first success. Aurora opened green for writes at 06:30:19.0; no connection reached the old blue instance.
+- **Transactions in flight still fail** when the instance changes: failover cut 75 writer and 73 reader transactions over three runs (reader: 57 by the promoted replica's restart, 16 by recovery conflicts on the other replica); Blue/Green cut 31 and 31.
+- Waiting before the first failure (connect timeout) is not included in the failover times.
 
 ## Recommended settings
 
