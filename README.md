@@ -140,6 +140,14 @@ The **representative reader Service** `<cr>-reader` selects the default reader g
 | Pool size | `application instances × pool size` comfortably below PgBouncer's `max_client_conn`. |
 | Login timeout | 2–3 seconds, so a brief database pause fails fast. |
 
+### Recommended PgBouncer settings
+
+| Setting | Recommendation | Why |
+|---|---|---|
+| `server_login_retry` | `"1"` | After a failed server login PgBouncer waits this long before trying again, and a `RELOAD` that changes the host does not reset the wait. With the default `15`, writes stayed blocked about 16 s after an Aurora failover in a live test although the new writer was published within 4 s. |
+
+Set it under `spec.pgbouncer.config.pgbouncer` (see [`deploy/example-cr.yaml`](deploy/example-cr.yaml)). The operator does not change PgBouncer defaults on its own.
+
 Point write traffic at `<cr>-writer` and read traffic at `<cr>-reader` (port `spec.services.*.port`, default `6432`):
 
 ```text
@@ -155,9 +163,9 @@ postgresql://orders-reader.db.svc.cluster.local:6432/app
 |---|---|---|
 | Kubernetes | 1.34 API | The code targets `client-go v0.34` / `controller-runtime v0.22` and is tested against an envtest 1.34.1 API server. Older clusters are not yet verified. |
 | Aurora PostgreSQL | `aurora_replica_status()` available | Discovery and the instance identity check depend on it. |
-| PgBouncer | **1.25.2** baseline, 1.24.0 minimum | The rendered `[databases]` entries always carry `load_balance_hosts`, which older releases reject. Pin the image by digest after checking `pgbouncer --version`. |
+| PgBouncer | **1.25.2** baseline, 1.25.0 minimum | The Agent checks `SHOW VERSION` and does not acknowledge a generation on older releases (1.24.x can report a successful `RELOAD` after failing to load the file). Pin the image by digest after checking `pgbouncer --version`. |
 | AWS IAM | `rds:DescribeDBClusters`, `rds:DescribeDBInstances`, `rds:DescribeBlueGreenDeployments` | See [`deploy/iam-policy.json`](deploy/iam-policy.json). IRSA is recommended on EKS. RDS failures never block SQL discovery. |
-| Network | Manager and PgBouncer Pods reach Aurora | TLS uses the AWS RDS global CA bundle baked into the image (`PGSSLROOTCERT`). |
+| Network | Manager and PgBouncer Pods reach Aurora | `sslMode` defaults to `require`. The AWS RDS global CA bundle in the image (`PGSSLROOTCERT`) is used only when you choose `verify-ca`/`verify-full`. |
 
 ### Build and test
 
