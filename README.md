@@ -21,6 +21,8 @@
 - [Limitations](#limitations)
 - [Reference measurements](#reference-measurements)
 - [Recommended settings](#recommended-settings)
+  - [Application settings](#application-settings)
+  - [Connecting applications](#connecting-applications)
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Configuration](#configuration)
@@ -168,12 +170,61 @@ PgBouncer is a connection pooler, not a high-availability proxy. The operator ch
 
 ## Recommended settings
 
-**Applications** (starting points; tune them for your workload):
+### Application settings
 
-- **Pool:** validate or keep connections alive so closed ones are discarded before use, cap their lifetime (around 15 minutes), keep idle timeouts shorter than any server-side idle cleanup, and keep `application instances × pool size` well below PgBouncer's `max_client_conn`.
-- **Timeouts and retries:** a 2–3 second login timeout so a brief database pause fails fast, a short backoff when acquiring a connection, and transaction retries only when the transaction is idempotent.
+> Conservative starting points. The right values depend on your driver, pool, workload and timeout policies; tune them from what you observe.
 
-**PgBouncer:** set `server_login_retry: "1"` under `spec.pgbouncer.config.pgbouncer`, as in [`deploy/example-cr.yaml`](deploy/example-cr.yaml). After a failed server login, PgBouncer waits this many seconds before retrying, and a `RELOAD` that changes the host does not reset the wait. With the default `15`, writes stayed blocked for about 16 s after a failover in testing, although the new writer was published within 4 s. The operator does not change PgBouncer defaults on its own.
+| Item | Recommendation |
+|---|---|
+| Connection validation / keepalive | Use your driver's or pool's validation, keepalive or ping. If you split writer and reader connections, consider a role check such as `targetServerType`. |
+| Idle connection check | Validate idle pooled connections periodically, so connections closed by the server or network are discarded before the application gets them. |
+| Maximum connection lifetime | Keep it finite (for example, about 15 minutes) and reopen connections after they return to the pool. |
+| Idle timeout | Shorter than any server-side idle cleanup such as `idle_session_timeout` (for example, 10–15 minutes). |
+| Reconnect / retry | Short backoff retries on connection-acquisition failures. Retry transactions automatically only when they are idempotent. |
+| Pool size | Fixed and finite. `application instances × pool size` should stay well below PgBouncer's `max_client_conn`. |
+| DNS cache TTL | No infinite DNS caching; keep the TTL short (about 30 seconds or less). |
+| Connection / login timeout | Short (for example, 2–3 seconds), so a brief database pause fails fast and the application recovers quickly. |
+
+### Connecting applications
+
+The operator creates two fixed Services per resource, `<cr>-writer` and `<cr>-reader`, on port `6432` (`spec.services.*.port`). Their names never change; the operator moves what is behind them.
+
+**Option 1 — separate writer and reader datasources (simplest)**
+
+```text
+# read-write datasource
+postgresql://orders-writer.db.svc.cluster.local:6432/app
+# read-only datasource
+postgresql://orders-reader.db.svc.cluster.local:6432/app
+```
+
+- Natural fit when the application already splits read and write datasources. No driver host-list or `targetServerType` support is needed.
+- After a failover the writer Service leads to the new writer, so the address stays the same.
+
+**Option 2 — both Services as a host-list with a role check**
+
+```text
+postgresql://orders-writer.db.svc.cluster.local:6432,orders-reader.db.svc.cluster.local:6432/app?targetServerType=primary
+```
+
+- The driver picks the Service whose role matches when it opens a connection. Use `primary` for writes, and `preferSecondary` or `any` for reads, so the reader fallback to the writer stays usable while no reader is healthy.
+
+> Connect to PgBouncer's port (`6432` by default), not Aurora's.
+
+### PgBouncer settings
+
+Set `server_login_retry: "1"` under `spec.pgbouncer.config.pgbouncer`, as in [`deploy/example-cr.yaml`](deploy/example-cr.yaml). After a failed server login, PgBouncer waits this many seconds before retrying, and a `RELOAD` that changes the host does not reset the wait. With the default `15`, writes stayed blocked for about 16 s after a failover in testing, although the new writer was published within 4 s. The operator does not change PgBouncer defaults on its own.
+
+### Reference: AWS fast failover best practices
+
+The application settings above follow [Best practices with Amazon Aurora PostgreSQL fast failover](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/AuroraPostgreSQL.BestPractices.FastFailover.html). Its main recommendations:
+
+- Aggressive timeouts: `loginTimeout=2`, `connectTimeout=2`, `cancelSignalTimeout=1`, and a low `socketTimeout` for short queries.
+- `tcpKeepAlive=true`, and `loadBalanceHosts=true` with a host-list.
+- DNS TTL under 30 seconds (JVM: `networkaddress.cache.ttl=1`, `networkaddress.cache.negative.ttl=3`).
+- The target role through `targetServerType` (`primary`, `secondary`, `preferSecondary`, `any`).
+
+AWS suggests listing individual instances in a host-list for the fastest failover, at the cost of updating the list by hand on every topology change. The writer and reader Services make that update automatic.
 
 ## Requirements
 
@@ -223,66 +274,142 @@ kubectl -n db get pgbounceraurora orders -o jsonpath='{.status.conditions}' | jq
 
 ### Install with Helm
 
-A cluster runs one release each of the CRD and operator charts, and one instance release per Aurora cluster ([`charts/`](charts/)).
+Three charts are published to `oci://quay.io/case-88/charts`. A cluster runs one CRD release and one operator release, plus one instance release per Aurora cluster.
 
 | Chart | Installs |
 |---|---|
-| `pgbouncer-aurora-crds` | The CRD, as a regular template so that `helm upgrade` updates the schema. Kept on `helm uninstall` (`resourcePolicy.keep: true`). |
-| `pgbouncer-aurora-operator` | The Manager: ServiceAccount, ClusterRole and binding, Deployment (2 replicas, leader election), PodDisruptionBudget. `agentAdmissionPolicy.enabled=true` adds the optional Agent admission policy, which needs Pod-bound Agent tokens. |
-| `pgbouncer-aurora` | One `PgBouncerAurora`, its Secrets, and the Agent ServiceAccount and Role of its namespace. |
+| `pgbouncer-aurora-crds` | The `PgBouncerAurora` CRD. Kept on `helm uninstall` (`resourcePolicy.keep: true`). |
+| `pgbouncer-aurora-operator` | The Manager: ServiceAccount, ClusterRole and binding, Deployment (2 replicas, leader election), PodDisruptionBudget. |
+| `pgbouncer-aurora` | One `PgBouncerAurora`, optionally its Secrets, and the Agent ServiceAccount and Role of its namespace. |
 
 ```bash
-CHARTS=charts            # once published: oci://quay.io/case-88/charts with --version <chart version>
+HELM_CHART_REPO=oci://quay.io/case-88/charts
+HELM_CHART_VERSION=0.3.0
 OPERATOR_NS=pgbouncer-aurora-system
-
-# 1. CRD
-helm upgrade --install pgbouncer-aurora-crds ${CHARTS}/pgbouncer-aurora-crds
-
-# 2. Operator; the IAM role needs the three rds:Describe* permissions in deploy/iam-policy.json
-helm upgrade --install pgbouncer-aurora-operator ${CHARTS}/pgbouncer-aurora-operator \
-  --namespace ${OPERATOR_NS} --create-namespace \
-  --set image.tag=<tag> \
-  --set-string serviceAccount.annotations.eks\.amazonaws\.com/role-arn=arn:aws:iam::<account>:role/<role>
-
-# 3. One release per Aurora cluster
-helm upgrade --install orders ${CHARTS}/pgbouncer-aurora --namespace db --create-namespace -f orders-values.yaml
+NAMESPACE=db
 ```
 
-Manager flags go under the operator chart's `args` as `name: value` (for example `--set args.workers=8`); the chart rejects unknown flags. In the instance chart, `spec` takes the resource's `spec` fields, described under Configuration, and the chart fills in `spec.secrets`:
+**1. CRD**
+
+```bash
+helm upgrade --install pgbouncer-aurora-crds ${HELM_CHART_REPO}/pgbouncer-aurora-crds \
+  --version ${HELM_CHART_VERSION}
+```
+
+**2. Operator** — the image defaults to `quay.io/case-88/pgbouncer-aurora-operator:v0.3.0`. The IAM role needs the three `rds:Describe*` permissions in [`deploy/iam-policy.json`](deploy/iam-policy.json).
+
+```bash
+helm upgrade --install pgbouncer-aurora-operator ${HELM_CHART_REPO}/pgbouncer-aurora-operator \
+  --version ${HELM_CHART_VERSION} --namespace ${OPERATOR_NS} --create-namespace \
+  --set-string serviceAccount.annotations.eks\.amazonaws\.com/role-arn=arn:aws:iam::<account>:role/<role>
+```
+
+Manager flags go under `args` as `name: value`, for example `--set args.workers=8`; the chart rejects unknown flags.
+
+**3. Secrets** — by default the instance chart uses existing Secrets named `<release>-manager` and `<release>-user`:
+
+```bash
+kubectl create namespace ${NAMESPACE}
+kubectl -n ${NAMESPACE} create secret generic orders-manager \
+  --from-literal=admin_username=<db user> --from-literal=admin_password=<db password> \
+  --from-literal=stats_username=<stats user> --from-literal=stats_password=<stats password>
+kubectl -n ${NAMESPACE} create secret generic orders-user --from-file=userlist.txt
+```
+
+**4. One release per Aurora cluster**
+
+```bash
+helm upgrade --install orders ${HELM_CHART_REPO}/pgbouncer-aurora \
+  --version ${HELM_CHART_VERSION} --namespace ${NAMESPACE} \
+  --set spec.discovery.clusterName=orders-aurora \
+  --set spec.discovery.endpointDomain=abc123.ap-northeast-2.rds.amazonaws.com \
+  --set spec.pgbouncer.image=ghcr.io/cloudnative-pg/pgbouncer:1.25.2
+```
+
+For anything beyond a few fields, use a values file. `spec` takes the resource's `spec` exactly as described under [Configuration](#configuration); the chart fills in `spec.secrets`:
 
 ```yaml
 # orders-values.yaml
-secrets:
-  manager:
-    source: existing          # Secret orders-manager, created beforehand
-  user:
-    source: existing          # Secret orders-user, holding userlist.txt
 spec:
   discovery:
     clusterName: orders-aurora
     endpointDomain: abc123.ap-northeast-2.rds.amazonaws.com
   pgbouncer:
     image: ghcr.io/cloudnative-pg/pgbouncer:1.25.2
+    replicas: 2
     config:
       pgbouncer:
         pool_mode: transaction
+        max_client_conn: "2000"
         server_login_retry: "1"
-      databases:
-        "*": {}
+  services:
+    writer:
+      type: ClusterIP
+    reader:
+      type: ClusterIP
 ```
 
-Each Secret (`secrets.manager`, `secrets.user`) takes a `source`:
+```bash
+helm upgrade --install orders ${HELM_CHART_REPO}/pgbouncer-aurora \
+  --version ${HELM_CHART_VERSION} --namespace ${NAMESPACE} -f orders-values.yaml
+```
 
-- **`existing`** (default, recommended for production): managed outside the chart and named `<cr>-manager` / `<cr>-user` unless `secrets.<secret>.name` is set; `<cr>` defaults to the release name.
-- **`create`**: created from `data` (manager: `admin_username`, `admin_password`, `stats_username`, `stats_password`) or `userlist`. The values are stored in your values files and the release history, so use it for development only.
-- **`externalSecret`**: rendered as an external-secrets.io `ExternalSecret` from `remoteRefs` / `remoteRef` and `externalSecret.secretStoreRef`.
+To source the Secrets from external-secrets.io instead of creating them by hand:
+
+```yaml
+secrets:
+  manager:
+    source: externalSecret
+    remoteRefs:
+      admin_username: { key: db/pgbouncer/orders, property: admin_username }
+      admin_password: { key: db/pgbouncer/orders, property: admin_password }
+      stats_username: { key: db/pgbouncer/orders, property: stats_username }
+      stats_password: { key: db/pgbouncer/orders, property: stats_password }
+  user:
+    source: externalSecret
+    remoteRef: { key: db/pgbouncer/orders-userlist }
+externalSecret:
+  secretStoreRef:
+    name: aws-secrets-manager
+    kind: ClusterSecretStore
+```
+
+Each Secret's `source` is one of:
+
+- **`existing`** (default, recommended for production): created outside the chart. Override the name with `secrets.<manager|user>.name`.
+- **`create`**: created from `secrets.manager.data` or `secrets.user.userlist`. The values end up in your values files and the release history, so use it for development only.
+- **`externalSecret`**: rendered as an `ExternalSecret`, as above.
 - **`none`** (user Secret only): no userlist; only the manager accounts can log in.
 
-Examples for `existing`, `create` and `externalSecret` are in [`charts/pgbouncer-aurora/ci/`](charts/pgbouncer-aurora/ci/). Releases in one namespace share the Agent ServiceAccount: set `agentRBAC.create=true` in exactly one of them and keep it installed while the others exist.
+More examples are in [`charts/pgbouncer-aurora/ci/`](charts/pgbouncer-aurora/ci/). Releases in one namespace share the Agent ServiceAccount: keep `agentRBAC.create=true` in exactly one of them (`--set agentRBAC.create=false` on the others).
 
-- **Upgrade** in installation order: the CRD chart, the operator (`--reuse-values`), then each instance.
-- **Uninstall** in reverse order. The CRD stays unless `resourcePolicy.keep=false` is set first; deleting it deletes every `PgBouncerAurora` and the objects created for them.
-- **Moving from the manifests:** Helm refuses objects applied from `deploy/`. Adopt them with `--take-ownership` (Helm 3.17+) on the first install of each chart, or delete them first.
+**5. Verify**
+
+```bash
+kubectl -n ${NAMESPACE} get pgbouncerauroras
+kubectl -n ${NAMESPACE} get pods,svc -l app.kubernetes.io/managed-by=pgbouncer-aurora-operator
+```
+
+The `Ready` column turns `True` once every PgBouncer Pod has applied the published configuration. Point applications at `orders-writer` and `orders-reader` on port `6432`.
+
+**Upgrade** in the same order:
+
+```bash
+helm upgrade pgbouncer-aurora-crds ${HELM_CHART_REPO}/pgbouncer-aurora-crds --version <new version>
+helm upgrade pgbouncer-aurora-operator ${HELM_CHART_REPO}/pgbouncer-aurora-operator \
+  --version <new version> --namespace ${OPERATOR_NS} --reuse-values
+helm upgrade orders ${HELM_CHART_REPO}/pgbouncer-aurora --version <new version> --namespace ${NAMESPACE} --reuse-values
+```
+
+**Uninstall** in reverse order. The CRD stays unless `resourcePolicy.keep=false` is set first; deleting it deletes every `PgBouncerAurora` and the objects created for them.
+
+```bash
+helm uninstall orders --namespace ${NAMESPACE}
+helm uninstall pgbouncer-aurora-operator --namespace ${OPERATOR_NS}
+helm uninstall pgbouncer-aurora-crds
+```
+
+**Moving from the manifests:** Helm refuses objects applied from `deploy/`. Adopt them with `--take-ownership` (Helm 3.17+) on the first install of each chart, or delete them first. The optional Agent admission policy is `agentAdmissionPolicy.enabled=true` on the operator chart; it needs Pod-bound Agent tokens.
 
 ## Configuration
 
