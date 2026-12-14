@@ -111,7 +111,7 @@ When none of a reader group's hosts is reachable, the operator sets `pgbouncer-a
 | **Reader added** | Joins after `healthyThreshold` successful probes spanning `healthyAfter`. |
 | **Reader removed** | Leaves once SQL discovery no longer reports it. |
 | **Reader failing** | Leaves after `unhealthyThreshold` failed probes spanning `unhealthyAfter`. |
-| **Blue/Green switchover** | Points every group at green's IP addresses, pausing writes (`PAUSE`) until green accepts them, then returns to the original instance names once they resolve to green. If the switchover fails before that, the operator releases any pause (`RESUME`) and points back to blue. If `switchTimeout` passes after the IP switch, it resumes writes and keeps waiting for the original names (`HandoverStalled`). |
+| **Blue/Green switchover** | Points every group at green's IP addresses, then returns to the original instance names once they resolve to green. Whether writes are paused and blue clients disconnected depends on `bluegreen.suspendBlueWriteConnections` and `dropBlueConnections`. If the switchover fails before that, the operator releases any pause (`RESUME`) and points back to blue. If `switchTimeout` passes after the IP switch, it resumes writes and keeps waiting for the original names (`HandoverStalled`). |
 | **Spec change** | Merged and validated. A rejected spec closes the gate and reports `SpecAccepted=False`. |
 | **Agent upgrade** | A new Agent image or wire contract rolls out after an approval: the cron window `spec.agent.upgradeWindow`, or each Manager leader start when it is empty. |
 
@@ -129,7 +129,7 @@ PgBouncer is a lightweight connection pooler, not a high-availability proxy that
 - **Writer change:** on a failover the operator changes the writer PgBouncer's host with `RELOAD`. With `pool_mode = transaction`, a transaction already running finishes on its current server connection, which is then closed, while new transactions go to the new writer. With `dropOldWriterConnections: true`, clients still on the old writer are disconnected (`KILL_CLIENT`).
 - **Multiple PgBouncer Pods:** run at least two replicas per group so there is no window without a Pod to connect to. Deployments use the RollingUpdate strategy, and a PodDisruptionBudget (`spec.pgbouncer.podDisruptionBudget`) keeps Pods available during node maintenance.
 - **Reader fallback is built in:** availability comes first, so when no reader is healthy the default reader group serves from the writer. This cannot be turned off. Applications with a role check should use `targetServerType=preferSecondary` or `any` on read connections. It matters most on a two-instance cluster (one writer, one reader).
-- **Blue/Green switchover:** when a Blue/Green deployment appears, the operator prepares for the switch. As soon as the switchover starts, every PgBouncer is pointed at the green instances, briefly paused with `PAUSE` and resumed (at most `bluegreen.switchResumeTimeout`, default `30s`; the Agent resumes on its own after `spec.agent.selfResumeAfter`, default `1m`). While a switchover is open, writer failovers are not followed, and Agent upgrades, Pod reclaim and new reader groups wait.
+- **Blue/Green switchover:** when a Blue/Green deployment appears, the operator prepares for the switch. As soon as the switchover starts, every PgBouncer is pointed at the green instances; whether writes are paused and blue clients disconnected is set by `spec.topologyPolicy.bluegreen` (see Configuration). While a switchover is open, writer failovers are not followed, and Agent upgrades, Pod reclaim and new reader groups wait.
 
 If you need failover that fully preserves existing connections, consider a layer built for that purpose, such as RDS Proxy, Pgpool-II or PgCat.
 
@@ -141,31 +141,34 @@ The operator updates Kubernetes Services and PgBouncer configuration when the to
 
 ## Reference measurements
 
-**Setup.** Aurora PostgreSQL 17.9 with 3 instances (1 writer, 2 readers, `db.t4g.medium`, two AZs), PgBouncer 1.25.2 with `server_login_retry = 1`, 2 writer and 4 reader PgBouncer Pods, and the operator on minikube. Eleven driver clients each held three connections to each Service; each connection probes its role every second and holds a 10-second transaction in turn. Connect timeout is 3 s, statement timeout 30 s, and any error discards the connection and retries after 1 s. **Recovery** is the time a connection spent failing (from each failure to the next successful query, summed); a writer query counts only when it reached the writer.
+| Setup | |
+|---|---|
+| Aurora | PostgreSQL 17.9, 1 writer + 2 readers, `db.t4g.medium`, 2 AZs |
+| PgBouncer | 1.25.2, `server_login_retry = 1`, 2 writer + 4 reader Pods |
+| Clients | 11 drivers × 3 connections per Service; connect timeout 3 s, retry after 1 s |
+| Recovery | Time a connection spent failing until its next successful query |
 
-> These numbers come from one small test cluster and these clients. Your recovery depends on your pool, timeouts, validation, retry policy and workload.
+> One small test cluster. Your numbers depend on your pool, timeouts and workload.
 
-**Writer failover.** Three forced failovers (`aws rds failover-db-cluster`; two cross-AZ, one same-AZ).
+**Writer failover** (3 runs, `aws rds failover-db-cluster`)
 
-- The operator published the new writer, and every writer Pod acknowledged it, within about 2 s of Aurora's `Completed failover` event. Aurora restarted both the promoted replica and the old writer (RDS events `DB instance restarted`, `Restarting database as a reader`).
-- Each affected writer connection failed once. Reader connections failed only on the promoted replica; 13 of them failed twice, about 5–10 s apart. Clients retrying every second reconnected two to four times per failover.
+- New writer published within about 2 s of Aurora's `Completed failover`.
+- Each affected writer connection failed once.
 
-**Blue/Green switchover.** One `aws rds switchover-blue-green-deployment` (`--switchover-timeout 300`) with the default `bluegreen` settings (`suspendBlueWriteConnections` and `dropBlueConnections` on). Times from RDS events and the operator's published generations:
+**Blue/Green switchover** (1 run, default settings, engine with `get_blue_green_fast_switchover_metadata()`)
 
 | Time (UTC) | Event |
 |---|---|
-| 06:30:09.4 | RDS: switchover started |
-| 06:30:15 | Operator: writer paused (`PAUSE`), writer and readers pointed at the green IPs, clients on blue disconnected (`KILL_CLIENT`) |
-| 06:30:17.4 | RDS: sequence sync completed |
+| 06:30:09.4 | Aurora: switchover started |
+| 06:30:15 | Operator: `PAUSE`, PgBouncer moved to green IPs |
 | 06:30:18 | Operator: `RESUME` |
-| 06:30:19.0 | RDS: green accepts reads and writes |
-| 06:30:45–58 | RDS: switchover completed, instances renamed |
-| 06:30:55 | Operator: original names (`pg-poc-1`, …) published again once they resolve to green and answer as green |
+| 06:30:19.0 | Aurora: green accepts writes |
+| 06:30:55 | Operator: original instance names restored |
 
-- Each interrupted connection failed once, between 06:30:14 and 06:30:20; none reached the old blue instance, and none failed again after the rename.
-- Writes cannot resume before Aurora opens green for writes, so most of the writer recovery is Aurora's own switchover; the rest is the clients' 1-second retry.
+- Each affected connection failed once; none reached the old blue instance.
+- Most of the writer recovery is Aurora's own switchover.
 
-**Results per client.** Average recovery of the connections that failed, with *affected* connections in parentheses: of 9 per client for failover (3 runs × 3), of 3 for Blue/Green.
+**Results per client** — average recovery of failed connections (affected / total).
 
 | Client | Driver | Failover writer | Failover reader | Blue/Green writer | Blue/Green reader |
 |---|---|---:|---:|---:|---:|
@@ -255,6 +258,7 @@ AWS suggests listing individual instances in a host-list for the fastest failove
 |---|---|---|
 | Kubernetes | 1.34 | Built with `client-go` v0.34 and `controller-runtime` v0.22; tested against a 1.34.1 API server (envtest). Older versions are untested. |
 | Aurora PostgreSQL | `aurora_replica_status()`, `aurora_db_instance_identifier()` | Discovery reads the topology with the first; probes check each instance's identity with the second. |
+| Aurora PostgreSQL, Blue/Green | 17.5, 16.9, 15.13, 14.18, 13.21 or later for `get_blue_green_fast_switchover_metadata()` | With the function, the operator sees a switchover start from SQL, usually before green accepts writes, so writes can be paused before the move. Without it, the switch is detected later from RDS and probes, often after green already accepts writes, and then no pause is needed. AWS documents shorter switchover downtime from 17.7, 16.11, 15.15, 14.20 and 13.23 ([AWS Advanced Wrapper: Blue/Green](https://aws.github.io/aws-advanced-wrapper-docs/rust/using-plugins/blue-green#known-limitation)). |
 | PgBouncer | 1.25.0 or later (tested with 1.25.2) | The Agent checks `SHOW VERSION` and does not acknowledge on older releases, which can report a successful `RELOAD` after failing to load the file. Pin the image by digest. |
 | AWS IAM | `rds:DescribeDBClusters`, `rds:DescribeDBInstances`, `rds:DescribeBlueGreenDeployments` | See [`deploy/iam-policy.json`](deploy/iam-policy.json); IRSA is recommended on EKS. RDS API failures do not stop SQL discovery. |
 | Network | Manager and PgBouncer Pods reach Aurora | `sslMode` defaults to `require`. The image's AWS RDS CA bundle (`PGSSLROOTCERT`) is used only with `verify-ca` or `verify-full`. |
@@ -476,8 +480,21 @@ A complete example is in [`deploy/example-cr.yaml`](deploy/example-cr.yaml). Def
 | `bluegreen.enabled` | `true` | Track Blue/Green deployments of this cluster. |
 | `bluegreen.switchTimeout` | `2m` | Time allowed for a switchover. Before the IP switch, expiry keeps blue; after it, writes resume and `HandoverStalled` is reported until the original names return. |
 | `bluegreen.switchResumeTimeout` | `30s` | Longest time writes stay paused before `RESUME`. |
-| `bluegreen.suspendBlueWriteConnections` | `true` | Pause writes (`PAUSE`) while green does not accept writes yet. |
-| `bluegreen.dropBlueConnections` | `true` | Disconnect clients still on blue after the hosts change (`KILL_CLIENT`). |
+| `bluegreen.suspendBlueWriteConnections` | `true` | If green does not accept writes yet when the switchover is detected, pause the writer (`PAUSE`) until it does. Readers are never paused. |
+| `bluegreen.dropBlueConnections` | `true` | After moving to green, disconnect clients still using blue (`KILL_CLIENT`), writer and readers. |
+
+How the writer group switches, decided once when the switchover is detected:
+
+| Green accepts writes? | `suspendBlueWriteConnections` | `dropBlueConnections` | Writer | Readers |
+|---|---|---|---|---|
+| Not yet | `true` (default) | `true` (default) | `PAUSE` → move → disconnect blue clients → `RESUME` | move → disconnect |
+| Not yet | `true` | `false` | `PAUSE` → move → `RESUME` | move |
+| Not yet | `false` | `true` | move → disconnect blue clients | move → disconnect |
+| Not yet | `false` | `false` | move | move |
+| Already | either | `true` | move → disconnect blue clients | move → disconnect |
+| Already | either | `false` | move | move |
+
+The writer stays paused for at most `switchResumeTimeout`; if the Manager cannot send `RESUME`, the Agent resumes on its own after `spec.agent.selfResumeAfter`. With the fast-switchover function the switchover is usually detected before green accepts writes; without it, usually after.
 
 ### `spec.agent`
 
