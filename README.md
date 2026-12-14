@@ -129,16 +129,7 @@ PgBouncer is a lightweight connection pooler, not a high-availability proxy that
 - **Writer change:** on a failover the operator changes the writer PgBouncer's host with `RELOAD`. With `pool_mode = transaction`, a transaction already running finishes on its current server connection, which is then closed, while new transactions go to the new writer. With `dropOldWriterConnections: true`, clients still on the old writer are disconnected (`KILL_CLIENT`).
 - **Multiple PgBouncer Pods:** run at least two replicas per group so there is no window without a Pod to connect to. Deployments use the RollingUpdate strategy, and a PodDisruptionBudget (`spec.pgbouncer.podDisruptionBudget`) keeps Pods available during node maintenance.
 - **Reader fallback is built in:** availability comes first, so when no reader is healthy the default reader group serves from the writer. This cannot be turned off. Applications with a role check should use `targetServerType=preferSecondary` or `any` on read connections. It matters most on a two-instance cluster (one writer, one reader).
-- **Blue/Green switchover:** when a Blue/Green deployment appears, the operator prepares for the switch. As soon as the switchover starts, every PgBouncer is pointed at the green instances. How the writer switches depends on whether green already accepts writes and on two settings (readers are never paused):
-
-  | Green accepts writes? | `suspendBlueWriteConnections` | `dropBlueConnections` | Writer |
-  |---|---|---|---|
-  | Not yet | `true` (default) | `true` (default) | `PAUSE` → move → disconnect blue clients → `RESUME` |
-  | Not yet | `true` | `false` | `PAUSE` → move → `RESUME` |
-  | Not yet, or already | `false`, or ignored | `true` | move → disconnect blue clients |
-  | Not yet, or already | `false`, or ignored | `false` | move |
-
-  A pause lasts at most `bluegreen.switchResumeTimeout` (default `30s`); the Agent resumes on its own after `spec.agent.selfResumeAfter` (default `1m`). While a switchover is open, writer failovers are not followed, and Agent upgrades, Pod reclaim and new reader groups wait.
+- **Blue/Green switchover:** when a Blue/Green deployment appears, the operator prepares for the switch. As soon as the switchover starts, every PgBouncer is pointed at the green instances; whether writes are paused and blue clients disconnected is set by `spec.topologyPolicy.bluegreen` (see Configuration). While a switchover is open, writer failovers are not followed, and Agent upgrades, Pod reclaim and new reader groups wait.
 
 If you need failover that fully preserves existing connections, consider a layer built for that purpose, such as RDS Proxy, Pgpool-II or PgCat.
 
@@ -489,8 +480,21 @@ A complete example is in [`deploy/example-cr.yaml`](deploy/example-cr.yaml). Def
 | `bluegreen.enabled` | `true` | Track Blue/Green deployments of this cluster. |
 | `bluegreen.switchTimeout` | `2m` | Time allowed for a switchover. Before the IP switch, expiry keeps blue; after it, writes resume and `HandoverStalled` is reported until the original names return. |
 | `bluegreen.switchResumeTimeout` | `30s` | Longest time writes stay paused before `RESUME`. |
-| `bluegreen.suspendBlueWriteConnections` | `true` | Pause writes (`PAUSE`) while green does not accept writes yet. |
-| `bluegreen.dropBlueConnections` | `true` | Disconnect clients still on blue after the hosts change (`KILL_CLIENT`). |
+| `bluegreen.suspendBlueWriteConnections` | `true` | If green does not accept writes yet when the switchover is detected, pause the writer (`PAUSE`) until it does. Readers are never paused. |
+| `bluegreen.dropBlueConnections` | `true` | After moving to green, disconnect clients still using blue (`KILL_CLIENT`), writer and readers. |
+
+How the writer group switches, decided once when the switchover is detected:
+
+| Green accepts writes? | `suspendBlueWriteConnections` | `dropBlueConnections` | Writer | Readers |
+|---|---|---|---|---|
+| Not yet | `true` (default) | `true` (default) | `PAUSE` → move → disconnect blue clients → `RESUME` | move → disconnect |
+| Not yet | `true` | `false` | `PAUSE` → move → `RESUME` | move |
+| Not yet | `false` | `true` | move → disconnect blue clients | move → disconnect |
+| Not yet | `false` | `false` | move | move |
+| Already | either | `true` | move → disconnect blue clients | move → disconnect |
+| Already | either | `false` | move | move |
+
+The writer stays paused for at most `switchResumeTimeout`; if the Manager cannot send `RESUME`, the Agent resumes on its own after `spec.agent.selfResumeAfter`. With the fast-switchover function the switchover is usually detected before green accepts writes; without it, usually after.
 
 ### `spec.agent`
 
