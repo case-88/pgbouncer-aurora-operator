@@ -54,7 +54,7 @@ func TestCRDDefaults(t *testing.T) {
 	}{
 		{[]string{"spec", "discovery", "port"}, int64(5432)},
 		{[]string{"spec", "discovery", "database"}, "postgres"},
-		{[]string{"spec", "discovery", "sslMode"}, "verify-full"},
+		{[]string{"spec", "discovery", "sslMode"}, "require"},
 		{[]string{"spec", "agent", "logFormat"}, "plain"},
 		{[]string{"spec", "agent", "upgradePolicy"}, "rollout"},
 		{[]string{"spec", "agent", "selfResumeAfter"}, "1m"},

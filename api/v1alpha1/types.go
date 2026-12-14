@@ -143,7 +143,7 @@ type DiscoverySpec struct {
 	Database string `json:"database,omitempty"`
 	// SSLMode 는 source PostgreSQL 연결의 libpq sslmode 다.
 	// +kubebuilder:validation:Enum=disable;allow;prefer;require;verify-ca;verify-full
-	// +kubebuilder:default=verify-full
+	// +kubebuilder:default=require
 	SSLMode string `json:"sslMode,omitempty"`
 }
 

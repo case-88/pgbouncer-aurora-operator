@@ -166,6 +166,7 @@ type dialer struct {
 	mu    sync.Mutex
 	conns []*conn
 	dials map[DialKey]int
+	modes map[string]string // host → 마지막 연결의 sslmode
 }
 
 type DialKey struct{ host, db string }
@@ -177,6 +178,10 @@ func (d *dialer) Dial(_ context.Context, t pg.DialTarget) (pg.Conn, error) {
 		d.dials = map[DialKey]int{}
 	}
 	d.dials[DialKey{t.Host, t.Database}]++
+	if d.modes == nil {
+		d.modes = map[string]string{}
+	}
+	d.modes[t.Host] = t.SSLMode
 	c := &conn{host: t.Host}
 	d.conns = append(d.conns, c)
 	return c, nil
@@ -396,6 +401,27 @@ func TestDeploymentAttachKeepsSourceSlot(t *testing.T) {
 	}
 }
 
+// 배포 ID 가 붙은 discovery lane 은 verify-* 를 require 로 내려 연결하고, 평상시로 돌아오면 사용자 값으로 다시 연다(D-125).
+func TestBlueGreenLanesUseRequire(t *testing.T) {
+	f := start(t)
+	defer f.c.Stop()
+	mode := func(host string) string { f.d.mu.Lock(); defer f.d.mu.Unlock(); return f.d.modes[host] }
+	normal := normalPlan()
+	normal.SSLMode = "verify-full"
+	f.c.Sync(normal)
+	eventually(t, "normal dial", func() bool { return mode("cluster.x") == "verify-full" })
+
+	prepare := bgPlan(observation.PhasePrepare)
+	prepare.SSLMode = "verify-full"
+	prepare.Source.Mode, prepare.Source.DeploymentIdentifier = observation.ModeBlueGreen, "bgd-1"
+	prepare.Target.Mode, prepare.Target.DeploymentIdentifier = observation.ModeBlueGreen, "bgd-1"
+	f.c.Sync(prepare)
+	eventually(t, "blue/green dials use require", func() bool { return mode("cluster.x") == "require" && mode("green.x") == "require" })
+
+	f.c.Sync(normal)
+	eventually(t, "normal dial again", func() bool { return mode("cluster.x") == "verify-full" })
+}
+
 // 실제 배포 ID 끼리 바뀌면 다른 배포의 기준이므로 slot 을 새로 만든다.
 func TestDeploymentChangeResetsSourceSlot(t *testing.T) {
 	f := start(t)
@@ -569,32 +595,37 @@ func TestCoordinatorTargetRemoval(t *testing.T) {
 	}
 }
 
-// RDS 인증서에는 IP SAN 이 없으므로 verify-full 은 IP 좌표에서 verify-ca 로 낮춘다. 이름 좌표는 그대로 둔다.
-func TestProjectIPCoordinatesAvoidHostnameCheck(t *testing.T) {
+// Blue/Green 구간(준비·전환·정리)의 monitor 는 verify-ca·verify-full 을 require 로 내린다. 평상시는 사용자 값 그대로,
+// require 보다 낮은 값은 올리지 않는다(D-125).
+func TestProjectBlueGreenUsesRequire(t *testing.T) {
 	blue := []string{"pg-0", "pg-1"}
 	source := &observation.Discovery{
 		Start:   bgGeneration("x", blue, []string{"10.0.0.1", "10.0.0.2"}),
 		Current: bgGeneration("x", blue, []string{"10.0.0.1", "10.0.0.2"}),
 	}
-	plan := bgPlan(observation.PhasePrepare)
-	plan.SSLMode = "verify-full"
-	subs := Project(plan, source, nil, t0)
-	var ips, names int
-	for k, s := range subs {
-		switch k.Coordinate.Kind {
-		case observation.CoordinateIP:
-			ips++
-			if s.Target.SSLMode != "verify-ca" {
-				t.Fatalf("ip coordinate %v uses %q", k, s.Target.SSLMode)
-			}
-		case observation.CoordinateName:
-			names++
-			if s.Target.SSLMode != "verify-full" {
-				t.Fatalf("name coordinate %v uses %q", k, s.Target.SSLMode)
+	for _, tc := range []struct {
+		phase      observation.Phase
+		mode, want string
+	}{
+		{observation.PhasePrepare, "verify-full", "require"},
+		{observation.PhaseSwitch, "verify-ca", "require"},
+		{observation.PhaseSettle, "verify-full", "require"},
+		{observation.PhasePrepare, "prefer", "prefer"},
+		{observation.PhaseNormal, "verify-full", "verify-full"},
+	} {
+		plan := bgPlan(tc.phase)
+		if tc.phase == observation.PhaseNormal {
+			plan = normalPlan()
+		}
+		plan.SSLMode = tc.mode
+		subs := Project(plan, source, source, t0)
+		if len(subs) == 0 {
+			t.Fatalf("%s: fixture yields no coordinate", tc.phase)
+		}
+		for k, s := range subs {
+			if s.Target.SSLMode != tc.want {
+				t.Fatalf("%s/%s: %v uses %q, want %q", tc.phase, tc.mode, k, s.Target.SSLMode, tc.want)
 			}
 		}
-	}
-	if ips == 0 || names == 0 {
-		t.Fatalf("fixture must yield both kinds: ip=%d name=%d", ips, names)
 	}
 }

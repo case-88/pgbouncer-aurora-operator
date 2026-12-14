@@ -11,7 +11,11 @@ import (
 // generation 이 최신인지는 보지 않는다 — 그 판단은 control 이 시간 창으로 한다(D-37).
 // source·target 이나 그 안의 generation 이 nil 이면 그 분기의 좌표만 생략한다.
 func Project(plan observation.ObservationPlan, source, target *observation.Discovery, now time.Time) map[observation.ProbeKey]pg.Subscription {
-	p := projector{plan: plan, now: now, out: map[observation.ProbeKey]pg.Subscription{}}
+	p := projector{plan: plan, now: now, out: map[observation.ProbeKey]pg.Subscription{}, tls: plan.SSLMode}
+	switch plan.Phase {
+	case observation.PhasePrepare, observation.PhaseSwitch, observation.PhaseSettle:
+		p.tls = BlueGreenSSLMode(plan.SSLMode)
+	}
 	var srcStart, tgtCurrent *observation.Generation
 	if source != nil {
 		srcStart = source.Start
@@ -45,6 +49,7 @@ type projector struct {
 	plan observation.ObservationPlan
 	now  time.Time
 	out  map[observation.ProbeKey]pg.Subscription
+	tls  string // 이 plan 의 monitor TLS mode. Blue/Green 구간이면 BlueGreenSSLMode 로 내린 값
 }
 
 func (p *projector) targetDomain() string {
@@ -62,7 +67,7 @@ func (p *projector) add(lane observation.Lane, member string, kind observation.C
 	p.out[key] = pg.Subscription{
 		Key:              key,
 		ExpectedIdentity: identity,
-		Target: pg.DialTarget{Host: address, Port: port, Database: p.plan.Database, SSLMode: coordinateSSLMode(kind, p.plan.SSLMode),
+		Target: pg.DialTarget{Host: address, Port: port, Database: p.plan.Database, SSLMode: p.tls,
 			Username: p.plan.Credentials.Username, Password: p.plan.Credentials.Password},
 		Every: p.plan.Monitor.Every,
 	}
@@ -145,13 +150,14 @@ func endpointFor(d *observation.Discovery, domain, id string) string {
 	return id + "." + domain
 }
 
-// coordinateSSLMode 는 IP 좌표의 TLS mode 다. RDS 인증서에는 IP SAN 이 없어 verify-full 은 IP 직결에서 언제나
-// 실패한다(5.11b·5.5 가 PgBouncer 쪽에서 같은 이유로 낮춘다). 그래서 IP 좌표만 verify-ca 로 낮춘다 — 인증서 체인은
-// PGSSLROOTCERT(이미지의 RDS global bundle)로 계속 검증하고 hostname 대조만 뺀다. 신원은 TLS 가 아니라 질의한
-// aurora_db_instance_identifier 와 ExpectedIdentity 의 대조가 확인한다. 이름 좌표는 사용자 값을 그대로 쓴다.
-func coordinateSSLMode(kind observation.CoordinateKind, mode string) string {
-	if kind == observation.CoordinateIP && mode == "verify-full" {
-		return "verify-ca"
+// BlueGreenSSLMode 는 Blue/Green 관측(준비·전환·정리 구간의 monitor, 배포 ID 가 붙은 discovery lane, target 이 있는
+// metadata)이 쓰는 TLS mode 다. verify-ca·verify-full 은 require 로 내린다. 그 구간에는 IP 직결(인증서에 IP SAN 이
+// 없다)과 이름이 옮겨 가는 endpoint 가 섞여 인증서 대조가 전환 순간에 실패할 수 있다 — PgBouncer 쪽도 같은 구간에
+// server_tls_sslmode 를 require 로 내린다(control.TLSRequire). 신원은 TLS 가 아니라 질의한
+// aurora_db_instance_identifier 와 ExpectedIdentity 의 대조가 확인한다. require 보다 낮은 값은 올리지 않는다(D-125).
+func BlueGreenSSLMode(mode string) string {
+	if mode == "verify-ca" || mode == "verify-full" {
+		return "require"
 	}
 	return mode
 }

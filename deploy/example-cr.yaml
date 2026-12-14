@@ -14,7 +14,7 @@ spec:
     endpointDomain: abc.ap-northeast-2.rds.amazonaws.com
     port: 5432
     database: postgres
-    sslMode: verify-full
+    sslMode: require
   agent:
     image: ghcr.io/imweb/pgbouncer-agent:v0.3.0
     logFormat: plain

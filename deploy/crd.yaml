@@ -190,7 +190,7 @@ spec:
                       minimum: 1
                       type: integer
                     sslMode:
-                      default: verify-full
+                      default: require
                       description: SSLMode 는 source PostgreSQL 연결의 libpq sslmode 다.
                       enum:
                         - disable

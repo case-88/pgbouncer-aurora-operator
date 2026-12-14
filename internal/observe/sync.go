@@ -83,7 +83,13 @@ func (c *Coordinator) syncMetadata(ctx context.Context) {
 		m.runner.Stop()
 	}
 	want.slot = c.cache.EnsureMetadata(c.cr)
-	w := pg.NewMetadataWorker(want.spec, want.db, want.tl, want.cred, c.deps, want.slot)
+	// target 이 있으면 Blue/Green 관측이다(평상시 metadata 는 source writer 만 본다). Target 유무가 바뀌면 sameMeta 가
+	// 재시작시키므로 mode 도 함께 바뀐다.
+	tl := want.tl
+	if want.spec.Target != nil {
+		tl = BlueGreenSSLMode(tl)
+	}
+	w := pg.NewMetadataWorker(want.spec, want.db, tl, want.cred, c.deps, want.slot)
 	want.runner = pg.Start(ctx, w.Run)
 	c.metadata = &want
 }
@@ -105,7 +111,13 @@ func cloneMeta(m observation.MetadataSpec) observation.MetadataSpec {
 }
 
 func (c *Coordinator) startDiscovery(ctx context.Context, l *laneWorker) *pg.Runner {
-	w := pg.NewDiscoveryWorker(l.spec, l.db, l.tl, l.cred, c.deps, wakingSink{slot: l.slot, c: c})
+	// l.tl 은 plan 값 그대로 둔다(sameLaneTarget 비교). 배포 ID 가 붙은 lane 은 Blue/Green 관측이라 내린 값으로 연결한다.
+	// ""↔ID 전환은 rebase 경로가 worker 를 다시 띄우므로 mode 도 함께 바뀐다.
+	tl := l.tl
+	if l.spec.DeploymentIdentifier != "" {
+		tl = BlueGreenSSLMode(tl)
+	}
+	w := pg.NewDiscoveryWorker(l.spec, l.db, tl, l.cred, c.deps, wakingSink{slot: l.slot, c: c})
 	return pg.Start(ctx, w.Run)
 }
 

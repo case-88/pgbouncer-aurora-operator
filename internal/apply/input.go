@@ -50,7 +50,7 @@ type RenderInput struct {
 const (
 	defaultDiscoveryPort       = 5432
 	defaultDatabase            = "postgres"
-	defaultSSLMode             = "verify-full"
+	defaultSSLMode             = "require"
 	defaultUnhealthyThreshold  = 3
 	defaultUnhealthyAfter      = 5 * time.Second
 	defaultHealthyThreshold    = 2

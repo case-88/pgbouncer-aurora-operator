@@ -236,7 +236,7 @@ A complete example is in [`deploy/example-cr.yaml`](deploy/example-cr.yaml). Def
 | `endpointDomain` | — | e.g. `abc123.ap-northeast-2.rds.amazonaws.com`. |
 | `port` | `5432` | Aurora port. |
 | `database` | `postgres` | Database used for discovery and probes. |
-| `sslMode` | `verify-full` | TLS mode for the Manager's own connections. |
+| `sslMode` | `require` | TLS mode for the Manager's own connections. `verify-ca`/`verify-full` are lowered to `require` while a Blue/Green deployment is observed. |
 
 </details>
 
