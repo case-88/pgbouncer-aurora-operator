@@ -388,13 +388,14 @@ func (a *actor) updateFirstSeen(disc map[observation.Lane]observation.Discovery)
 	a.firstSeenGen = src.Number
 }
 
-// credentials 는 manager Secret 의 admin_username·admin_password 를 informer cache 에서 읽는다.
+// credentials 는 Aurora 관측 계정만 읽는다. PgBouncer 콘솔 계정으로 대체하지 않는다.
 func (a *actor) credentials(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (observation.Credentials, error) {
 	var s corev1.Secret
 	if err := a.m.deps.Client.Get(ctx, client.ObjectKey{Namespace: cr.Namespace, Name: cr.Spec.Secrets.Manager}, &s); err != nil {
 		return observation.Credentials{}, err
 	}
-	u, p := string(s.Data["admin_username"]), string(s.Data["admin_password"])
+	u := string(s.Data[contract.SecretKeyDiscoveryUsername])
+	p := string(s.Data[contract.SecretKeyDiscoveryPassword])
 	if u == "" || p == "" {
 		return observation.Credentials{}, errNoCredentials
 	}

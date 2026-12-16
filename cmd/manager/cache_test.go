@@ -38,7 +38,7 @@ func TestCacheOptionsKeepOnlyOurObjects(t *testing.T) {
 	defer cancel()
 	ours := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "ours", Namespace: "default", Labels: map[string]string{apply.LabelName: apply.AppName}}}
 	theirs := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "theirs", Namespace: "default"}}
-	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "creds", Namespace: "default"}, StringData: map[string]string{"admin_username": "u"}}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "creds", Namespace: "default"}, StringData: map[string]string{"discovery_username": "u"}}
 	for _, o := range []client.Object{ours, theirs, secret} {
 		if err := direct.Create(ctx, o); err != nil {
 			t.Fatal(err)

@@ -480,7 +480,7 @@ func cloneStringSlices(m map[string][]string) map[string][]string {
 	return out
 }
 
-var errNoCredentials = errors.New("manager secret has no admin_username/admin_password")
+var errNoCredentials = errors.New("manager secret requires non-empty discovery_username and discovery_password")
 
 // reportHeartbeat 는 표시 내용이 그대로일 때 lastObserved 만 새로 쓰는 간격이다.
 const reportHeartbeat = time.Minute

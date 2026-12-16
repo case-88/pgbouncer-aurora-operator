@@ -217,6 +217,42 @@ func (noResolver) LookupHost(ctx context.Context, _ string) ([]string, error) {
 	return nil, ctx.Err()
 }
 
+func TestDiscoveryCredentials(t *testing.T) {
+	ctx := t.Context()
+	cr := exampleCR(t)
+	cr.Namespace = newNamespace(t, ctx, "runtime-credentials")
+	a := &actor{m: &Manager{deps: Deps{Client: k8s}}}
+	s := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: cr.Namespace, Name: cr.Spec.Secrets.Manager},
+		Data: map[string][]byte{
+			"admin_username": []byte("console"), "admin_password": []byte("console-password"),
+			"stats_username": []byte("stats"), "stats_password": []byte("stats-password"),
+		},
+	}
+	if err := k8s.Create(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want observation.Credentials, wantErr error) {
+		t.Helper()
+		got, err := a.credentials(ctx, cr)
+		if !errors.Is(err, wantErr) || got != want {
+			t.Fatalf("unexpected Aurora credentials or error: %v (want error %v)", err, wantErr)
+		}
+	}
+	check(observation.Credentials{}, errNoCredentials)
+	for _, pair := range [][2]string{{"observer", ""}, {"", "db-password"}, {"observer", "db-password"}, {"observer", "rotated"}} {
+		s.Data["discovery_username"], s.Data["discovery_password"] = []byte(pair[0]), []byte(pair[1])
+		if err := k8s.Update(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+		if pair[0] == "" || pair[1] == "" {
+			check(observation.Credentials{}, errNoCredentials)
+		} else {
+			check(observation.Credentials{Username: pair[0], Password: pair[1]}, nil)
+		}
+	}
+}
+
 func TestManagerTick(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -228,7 +264,7 @@ func TestManagerTick(t *testing.T) {
 	cr := exampleCR(t)
 	cr.Namespace = ns
 	if err := k8s.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: cr.Spec.Secrets.Manager},
-		Data: map[string][]byte{"admin_username": []byte("u"), "admin_password": []byte("p")}}); err != nil {
+		Data: map[string][]byte{"discovery_username": []byte("u"), "discovery_password": []byte("p")}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := k8s.Create(ctx, cr); err != nil {

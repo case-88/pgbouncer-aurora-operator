@@ -159,29 +159,33 @@ head2 "DB Secret"
 if "${KCTL[@]}" get secret "$MANAGER_SECRET" -n "$NAMESPACE" >/dev/null 2>&1; then
   ok "$MANAGER_SECRET 이미 있다"
 else
-  info "$MANAGER_SECRET 이 없다. 값은 화면에 찍히지 않는다"
-  # key 넷은 contract/pod.go 의 SecretKey* 와 같다. admin_* 는 manager 의 Aurora 관측 계정이자
-  # PgBouncer admin console 계정이고, stats_* 는 PgBouncer stats 계정이다.
-  printf '       DB admin username: '; read -r DBU
-  printf '       DB admin password: '; read -rs DBP; echo
+  info "$MANAGER_SECRET 이 없다. Aurora 관측 계정과 PgBouncer 콘솔 계정을 따로 입력한다"
+  printf '       Aurora discovery username: '; read -r DBU
+  printf '       Aurora discovery password: '; read -rs DBP; echo
+  printf '       PgBouncer admin username: '; read -r ADU
+  printf '       PgBouncer admin password: '; read -rs ADP; echo
   printf '       PgBouncer stats username: '; read -r STU
   printf '       PgBouncer stats password: '; read -rs STP; echo
-  "${KCTL[@]}" create secret generic "$MANAGER_SECRET" -n "$NAMESPACE" \
-      --from-literal=admin_username="$DBU" --from-literal=admin_password="$DBP" \
-      --from-literal=stats_username="$STU" --from-literal=stats_password="$STP" >/dev/null
-  unset DBP STP
+  for v in DBU DBP ADU ADP STU STP; do
+    [ -n "${!v}" ] || die "계정 이름과 비밀번호를 모두 입력해야 한다"
+  done
+  printf 'discovery_username=%s\ndiscovery_password=%s\nadmin_username=%s\nadmin_password=%s\nstats_username=%s\nstats_password=%s\n' \
+      "$DBU" "$DBP" "$ADU" "$ADP" "$STU" "$STP" |
+    "${KCTL[@]}" create secret generic "$MANAGER_SECRET" -n "$NAMESPACE" \
+      --from-env-file=/dev/stdin >/dev/null || die "$MANAGER_SECRET 생성 실패"
+  unset DBP ADP STP
   ok "$MANAGER_SECRET 생성"
 fi
-# 이미 있던 Secret 이 옛 key(username/password)로 만들어졌으면 Agent 가 기동하지 못한다. key 만 확인한다.
-KEYS=$("${KCTL[@]}" get secret "$MANAGER_SECRET" -n "$NAMESPACE" -o go-template='{{range $k, $v := .data}}{{$k}} {{end}}' 2>/dev/null)
-for k in admin_username admin_password stats_username stats_password; do
-  case " $KEYS " in *" $k "*) ;; *) die "$MANAGER_SECRET 에 $k 가 없다" "kubectl --context $MK_PROFILE -n $NAMESPACE delete secret $MANAGER_SECRET 후 다시 setup" ;; esac
+# 값이 있는 키의 이름만 출력한다.
+KEYS=$("${KCTL[@]}" get secret "$MANAGER_SECRET" -n "$NAMESPACE" -o go-template='{{range $k, $v := .data}}{{if $v}}{{$k}} {{end}}{{end}}') || die "$MANAGER_SECRET 조회 실패"
+for k in discovery_username discovery_password admin_username admin_password stats_username stats_password; do
+  case " $KEYS " in *" $k "*) ;; *) die "$MANAGER_SECRET 에 $k 가 없거나 비어 있다" ;; esac
 done
-ok "$MANAGER_SECRET key 넷 확인"
+ok "$MANAGER_SECRET 필수 키 6개 확인"
 if "${KCTL[@]}" get secret "$USERLIST_SECRET" -n "$NAMESPACE" >/dev/null 2>&1; then
   ok "$USERLIST_SECRET 이미 있다"
 else
-  info "$USERLIST_SECRET 이 없다. 없으면 userlist 에 manager 계정만 실린다(선택)"
+  info "$USERLIST_SECRET 이 없다. userlist에는 PgBouncer admin·stats 계정만 실린다"
   info "앱 사용자를 넣으려면:"
   info "kubectl --context $MK_PROFILE create secret generic $USERLIST_SECRET -n $NAMESPACE \\"
   info "  --from-file=userlist.txt=<경로>"

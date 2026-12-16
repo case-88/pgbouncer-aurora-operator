@@ -220,7 +220,7 @@ cp config.example.yaml config.yaml   # 값을 채운다 (gitignore 된다)
 | 5 | pod에서 Aurora 도달 | 랩탑이 닿는 것과 별개다 |
 | 6 | namespace | CR용과 manager용 둘 |
 | 7 | AWS 자격증명 Secret | `export-credentials` → Secret. `AWS_REGION`까지 넣는다 |
-| 8 | DB Secret | 없으면 값을 **화면에 찍지 않고** 받는다 |
+| 8 | DB Secret | Aurora 관측용 `discovery_*`와 PgBouncer 콘솔용 `admin_*`, `stats_*`를 따로 받는다. 각 계정에 `username`과 `password`가 필요하다. |
 | 9 | 이미지 | `make image` → `minikube image load` |
 | 10 | CRD와 manager | **`envFrom: aws-creds`를 넣어** 적용하고 `rollout restart` |
 | 11 | CR | `example-cr.yaml`을 config 값으로 렌더 |

@@ -246,7 +246,7 @@ func TestShutdownJoinBounded(t *testing.T) {
 	cr := exampleCR(t)
 	cr.Namespace = ns
 	if err := k8s.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: cr.Spec.Secrets.Manager},
-		Data: map[string][]byte{"admin_username": []byte("u"), "admin_password": []byte("p")}}); err != nil {
+		Data: map[string][]byte{"discovery_username": []byte("u"), "discovery_password": []byte("p")}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := k8s.Create(ctx, cr); err != nil {

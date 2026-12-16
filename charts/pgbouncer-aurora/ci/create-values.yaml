@@ -3,6 +3,8 @@ secrets:
   manager:
     source: create
     data:
+      discovery_username: aurora_monitor
+      discovery_password: discovery-secret
       admin_username: pgbouncer_admin
       admin_password: admin-secret
       stats_username: pgbouncer_stats

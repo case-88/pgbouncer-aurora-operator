@@ -103,14 +103,9 @@ aurora:
   # 중간에 Secrets Manager 를 끼울 이유가 없다. 만드는 방법은 README 의
   # "DB 자격증명" 절이고, 여기에는 **이름만** 적는다.
   #
-  #   manager    discovery·monitor 의 DB 로그인 + PgBouncer admin/stats
-  #   userlist   PgBouncer userlist.txt 파일 전체.
-  #              **첫 줄이 admin 계정이다** ("<user> <password>")
-  #
-  # 둘의 모양이 다르고 userlist 는 두 곳에 쓰인다 — 파일 전체가 CR 의
-  # secrets.user 이고, 첫 줄에서 뽑은 admin 계정이 secrets.manager 의
-  # PgBouncer admin/stats 쪽으로 들어간다. manager 는 그래서 두 출처의
-  # 합집합이다: DB 로그인은 위쪽, PgBouncer admin 은 아래쪽 첫 줄.
+  #   manager    Aurora 관측용 discovery_*와 PgBouncer 콘솔용 admin_*, stats_*.
+  #              계정마다 username과 password가 필요하다.
+  #   userlist   앱 계정용 userlist.txt. Agent가 admin과 stats 계정을 추가한다.
   #
   # manager DB 계정에 필요한 것: aurora_replica_status() 실행,
   # pg_is_in_recovery(), inet_server_addr(). .docs/observation-control-execution.md

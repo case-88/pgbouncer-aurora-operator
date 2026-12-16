@@ -46,7 +46,13 @@ const (
 	FileMarker   = ConfigDir + "/render-marker.json"
 )
 
-// manager Secret 의 key 넷.
+// Manager만 Aurora 관측에 쓴다. Agent에 마운트하지 않는다.
+const (
+	SecretKeyDiscoveryUsername = "discovery_username"
+	SecretKeyDiscoveryPassword = "discovery_password"
+)
+
+// manager Secret 중 Agent가 PgBouncer 콘솔에 쓰는 네 키.
 const (
 	SecretKeyAdminUsername = "admin_username"
 	SecretKeyAdminPassword = "admin_password"

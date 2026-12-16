@@ -84,6 +84,39 @@ func TestDeploymentRender(t *testing.T) {
 	}
 }
 
+func TestDeploymentExcludesDiscoveryCredentials(t *testing.T) {
+	cr := exampleCR(t)
+	// 두 참조가 같은 Secret이어도 user volume이 관측 계정을 노출하면 안 된다.
+	cr.Spec.Secrets.User = cr.Spec.Secrets.Manager
+	in, rejects := Merge(cr)
+	if len(rejects) != 0 {
+		t.Fatal(rejects)
+	}
+	want := map[string]map[string]string{
+		contract.VolumeManagerSecret: {
+			"admin_username": "admin_username", "admin_password": "admin_password",
+			"stats_username": "stats_username", "stats_password": "stats_password",
+		},
+		contract.VolumeUserSecret: {"userlist.txt": "userlist.txt"},
+	}
+	for _, v := range Deployment(in, readerG, "agent:v1").Spec.Template.Spec.Volumes {
+		if v.Secret == nil || v.Secret.SecretName != cr.Spec.Secrets.Manager {
+			continue
+		}
+		got := map[string]string{}
+		for _, item := range v.Secret.Items {
+			got[item.Key] = item.Path
+		}
+		if want[v.Name] == nil || !maps.Equal(got, want[v.Name]) {
+			t.Fatalf("unexpected Secret projection for %s: %v", v.Name, got)
+		}
+		delete(want, v.Name)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing Secret projections: %v", want)
+	}
+}
+
 // ServiceAccount token 은 Agent 두 container 에만 들어가고(A6), Agent 는 operator 가 정한 securityContext 를,
 // PgBouncer container 와 Pod 는 CR 의 securityContext 를 받는다(A7).
 func TestDeploymentRenderSecurity(t *testing.T) {

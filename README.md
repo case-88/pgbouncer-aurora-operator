@@ -3,7 +3,7 @@
 [![License](https://img.shields.io/github/license/case-88/pgbouncer-aurora-operator)](LICENSE)
 [![Go](https://img.shields.io/badge/go-1.27-00ADD8?logo=go&logoColor=white)](go.mod)
 [![Kubernetes](https://img.shields.io/badge/kubernetes-1.34%20API-326CE5?logo=kubernetes&logoColor=white)](#requirements)
-[![Status](https://img.shields.io/badge/version-v0.3.0-blue)](#project-status)
+[![Status](https://img.shields.io/badge/version-v0.3.1-blue)](#project-status)
 
 `pgbouncer-aurora-operator` runs PgBouncer in front of **Aurora PostgreSQL** and keeps PgBouncer's backend hosts in step with the cluster's actual topology.
 
@@ -12,7 +12,7 @@
 - **Confirmed changes.** A change counts as done only when every PgBouncer Pod reports that it has loaded it.
 
 > [!NOTE]
-> **v0.3.0.** Covered by unit and envtest suites and exercised on one Aurora test cluster, but not yet used in production. Please validate it on a cluster shaped like yours before relying on it.
+> **v0.3.1 requires separate Aurora and PgBouncer credentials.** See [Secrets](#secrets) before upgrading. The measurements below are from v0.3.0 on one Aurora test cluster, not production.
 
 ## Table of contents
 
@@ -253,7 +253,7 @@ AWS suggests listing individual instances in a host-list for the fastest failove
 
 ## Installation
 
-One image contains both binaries, `/manager` and `/agent`. Release tags publish the image to `quay.io/case-88/pgbouncer-aurora-operator` and the charts to `oci://quay.io/case-88/charts`; v0.3.0 is not published yet, so build the image and install from a checkout.
+One image contains both binaries, `/manager` and `/agent`. Release tags publish the image to `quay.io/case-88/pgbouncer-aurora-operator` and the charts to `oci://quay.io/case-88/charts`.
 
 ### Install with manifests
 
@@ -271,6 +271,7 @@ kubectl -n db apply -f deploy/agent-rbac.yaml
 
 # 4. Create the Secrets
 kubectl -n db create secret generic orders-manager \
+  --from-literal=discovery_username=aurora_monitor --from-literal=discovery_password='…' \
   --from-literal=admin_username=pgbouncer_admin --from-literal=admin_password='…' \
   --from-literal=stats_username=pgbouncer_stats --from-literal=stats_password='…'
 kubectl -n db create secret generic orders-user --from-file=userlist.txt
@@ -298,7 +299,7 @@ Three charts are published to `oci://quay.io/case-88/charts`. A cluster runs one
 
 ```bash
 HELM_CHART_REPO=oci://quay.io/case-88/charts
-HELM_CHART_VERSION=0.3.0
+HELM_CHART_VERSION=0.3.1
 OPERATOR_NS=pgbouncer-aurora-system
 NAMESPACE=db
 ```
@@ -310,7 +311,7 @@ helm upgrade --install pgbouncer-aurora-crds ${HELM_CHART_REPO}/pgbouncer-aurora
   --version ${HELM_CHART_VERSION}
 ```
 
-**2. Operator** — the image defaults to `quay.io/case-88/pgbouncer-aurora-operator:v0.3.0`. The IAM role needs the three `rds:Describe*` permissions in [`deploy/iam-policy.json`](deploy/iam-policy.json).
+**2. Operator** — the image defaults to `quay.io/case-88/pgbouncer-aurora-operator:v0.3.1`. The IAM role needs the three `rds:Describe*` permissions in [`deploy/iam-policy.json`](deploy/iam-policy.json).
 
 ```bash
 helm upgrade --install pgbouncer-aurora-operator ${HELM_CHART_REPO}/pgbouncer-aurora-operator \
@@ -325,8 +326,9 @@ Manager flags go under `args` as `name: value`, for example `--set args.workers=
 ```bash
 kubectl create namespace ${NAMESPACE}
 kubectl -n ${NAMESPACE} create secret generic orders-manager \
-  --from-literal=admin_username=<db user> --from-literal=admin_password=<db password> \
-  --from-literal=stats_username=<stats user> --from-literal=stats_password=<stats password>
+  --from-literal=discovery_username=aurora_monitor --from-literal=discovery_password='…' \
+  --from-literal=admin_username=pgbouncer_admin --from-literal=admin_password='…' \
+  --from-literal=stats_username=pgbouncer_stats --from-literal=stats_password='…'
 kubectl -n ${NAMESPACE} create secret generic orders-user --from-file=userlist.txt
 ```
 
@@ -375,6 +377,8 @@ secrets:
   manager:
     source: externalSecret
     remoteRefs:
+      discovery_username: { key: db/pgbouncer/orders, property: discovery_username }
+      discovery_password: { key: db/pgbouncer/orders, property: discovery_password }
       admin_username: { key: db/pgbouncer/orders, property: admin_username }
       admin_password: { key: db/pgbouncer/orders, property: admin_password }
       stats_username: { key: db/pgbouncer/orders, property: stats_username }
@@ -393,7 +397,7 @@ Each Secret's `source` is one of:
 - **`existing`** (default, recommended for production): created outside the chart. Override the name with `secrets.<manager|user>.name`.
 - **`create`**: created from `secrets.manager.data` or `secrets.user.userlist`. The values end up in your values files and the release history, so use it for development only.
 - **`externalSecret`**: rendered as an `ExternalSecret`, as above.
-- **`none`** (user Secret only): no userlist; only the manager accounts can log in.
+- **`none`** (user Secret only): the userlist contains only the PgBouncer admin and stats accounts.
 
 More examples are in [`charts/pgbouncer-aurora/ci/`](charts/pgbouncer-aurora/ci/). Releases in one namespace share the Agent ServiceAccount: keep `agentRBAC.create=true` in exactly one of them (`--set agentRBAC.create=false` on the others).
 
@@ -406,7 +410,7 @@ kubectl -n ${NAMESPACE} get pods,svc -l app.kubernetes.io/managed-by=pgbouncer-a
 
 The `Ready` column turns `True` once every PgBouncer Pod has applied the published configuration. Point applications at `orders-writer` and `orders-reader` on port `6432`.
 
-**Upgrade** in the same order:
+**Upgrade** — if coming from v0.3.0, prepare the [manager Secret](#secrets) first. For chart-managed Secrets, include the new values in the instance upgrade instead of relying on `--reuse-values` alone.
 
 ```bash
 helm upgrade pgbouncer-aurora-crds ${HELM_CHART_REPO}/pgbouncer-aurora-crds --version <new version>
@@ -499,8 +503,13 @@ The writer stays paused for at most `switchResumeTimeout`; if the Manager cannot
 
 | Secret | Keys | Used by |
 |---|---|---|
-| `spec.secrets.manager` | `admin_username`, `admin_password`, `stats_username`, `stats_password` | The Manager logs in to Aurora with `admin_*` for discovery and probes. The Agent mounts the Secret to reach PgBouncer's Admin console. |
-| `spec.secrets.user` (optional) | `userlist.txt` | Rendered into PgBouncer's `auth_file`. Without it, only the manager accounts can log in. |
+| `spec.secrets.manager` | `discovery_username`, `discovery_password` | The Manager queries Aurora for topology, health and Blue/Green metadata. The Agent does not mount these keys. |
+| `spec.secrets.manager` | `admin_username`, `admin_password`, `stats_username`, `stats_password` | The Agent uses these accounts for the PgBouncer console and adds them to the userlist. |
+| `spec.secrets.user` (optional) | `userlist.txt` | Application accounts for PgBouncer. Do not include the Aurora monitoring account. |
+
+**Upgrading from v0.3.0:** Use a dedicated Aurora monitoring account for `discovery_*`. The Manager no longer falls back to `admin_*`. If either discovery key is missing or empty, a new Manager cannot start SQL observation.
+
+Old Pods mount the entire manager Secret. To keep the new credentials off those Pods, prepare a new Secret with all six keys, upgrade the Manager, then point `spec.secrets.manager` at the new Secret. Once the old Pods are gone, rotate any credentials previously shared between Aurora and PgBouncer.
 
 ### Manager flags
 
