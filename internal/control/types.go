@@ -848,7 +848,7 @@ type GroupReport struct {
 	// Hosts 는 이 그룹의 게시 목록을 순서 그대로 옮긴 것이다. 게시가 없으면 빈 목록이다.
 	Hosts []string
 	// Traffic 은 이 그룹에 지금 적용된 traffic 게이트 값이고, TrafficReason 은 그 값의 사유다.
-	// 사유에는 "게시 목록에 도달 가능한 host 가 없다"나 "모든 reader 그룹이 false 라서 켜 둔다"(D-93)가 들어간다.
+	// 도달성 문제와 추가 reader 그룹에 writer가 남은 경우를 구분한다(D-93).
 	Traffic       bool
 	TrafficReason string
 	// Deployment·Service 는 이 그룹의 자원 이름이다. 둘 다 GroupName(cr, g) 다 — 기본 reader 그룹은

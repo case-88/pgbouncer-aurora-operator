@@ -101,7 +101,9 @@ Each `PgBouncerAurora` (`<cr>` below) creates a fixed set of PgBouncer **groups*
 
 `<cr>-reader` is the **shared reader Service**: it selects the default `reader` group and every additional group with `inReaderService: true`, and is removed when no group joins it.
 
-When none of a reader group's hosts is reachable, the operator sets `pgbouncer-aurora.io/traffic=false` on that group's running Pods so that Services skip them, unless every reader group is in that state. The Deployment template keeps `true`, so this never triggers a rollout.
+If a reader becomes the writer, the operator excludes any additional reader group that still lists it from both the shared and group Services. This applies even when no other reader is available. The default reader group retains its writer fallback.
+
+The operator also excludes groups with no reachable host, unless all eligible groups are unreachable. It changes `pgbouncer-aurora.io/traffic` on running Pods without triggering a rollout. This affects new connections, not existing sessions.
 
 ### What the operator reacts to
 

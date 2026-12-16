@@ -312,8 +312,10 @@ func report(s Snapshot, ev Evidence, groups []PgBouncerGroup, gs GateState, verd
 			switch {
 			case !ev.KubernetesKnown:
 				gr.TrafficReason = "kubernetes facts unavailable; traffic labels unchanged"
+			case ev.writerBlocked[g]:
+				gr.TrafficReason = "additional reader group still lists a writer"
 			case allBad:
-				gr.TrafficReason = "all reader groups are unreachable; keeping every group in service"
+				gr.TrafficReason = "no eligible reader group is reachable; keeping this group in service"
 			case !ev.Traffic[g]:
 				gr.TrafficReason = "no reachable host in the published list"
 			default:

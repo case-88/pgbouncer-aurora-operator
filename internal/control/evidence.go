@@ -136,11 +136,10 @@ type Evidence struct {
 	// 그 이름이 가리키는 것과 지원하지 않는 경우는 §5.6이 정한다(D-88).
 	// 항목이 없는 멤버는 AZ 를 아직 확인하지 못한 것이고, zone 을 쓴 그룹은 그 멤버를 자기 목록에 넣지 않는다.
 	MemberZones map[string]string
-	// Traffic 은 그룹별 traffic 게이트 판정이다. 그룹의 현재 게시 목록에 Known && Reachable 인 host 가
-	// 하나 이상이면 true, 아니면 false 다. reader 그룹마다 항목을 만들고 writer 그룹은 넣지 않는다 —
-	// host 가 하나뿐이라 빼도 갈 곳이 없고, 연결 거부가 엔드포인트 없음으로 바뀌어 원인만 가려진다.
-	// 여기 값은 날 판정이고, D-93 의 불변식(CR 의 모든 reader 그룹이 false 면 아무도 끄지 않는다)은 gate 단계가 적용한다.
+	// Traffic 은 D-93을 적용하기 전 reader 그룹별 판정이다.
 	Traffic map[PgBouncerGroup]bool
+	// writer가 남은 추가 그룹은 다른 그룹이 모두 불통이어도 다시 열지 않는다.
+	writerBlocked map[PgBouncerGroup]bool
 
 	// ── RDS·metadata
 	// RDSSuccess 는 마지막 성공 회차다. 없으면 nil 이고, "배포가 없다" 가 아니라 "이번 tick 에 RDS 사실을 쓸 수 없다" 다.
@@ -631,17 +630,35 @@ func refineTraffic(s Snapshot, ev *Evidence) {
 		if p := ev.Published[g]; p != nil && !p.Broken {
 			for _, h := range p.Hosts {
 				if bgNames != nil && (bgNames[h] || isIPHost(h)) {
-					on = bgHostOn(*ev, h)
-				} else {
-					on = hostReachable(*ev, h)
+					on = on || bgHostOn(*ev, h)
+					continue
 				}
-				if on {
+				// PgBouncer는 목록의 어느 host로든 연결한다. 다른 reader가 살아 있어도
+				// 승격된 host가 목록에서 빠질 때까지 추가 그룹 전체를 제외한다.
+				if g != defaultReaderGroup && ev.isWriterHost(h) {
+					if ev.writerBlocked == nil {
+						ev.writerBlocked = make(map[PgBouncerGroup]bool)
+					}
+					ev.writerBlocked[g] = true
+					on = false
+					break
+				}
+				on = on || hostReachable(*ev, h)
+				if on && g == defaultReaderGroup {
 					break
 				}
 			}
 		}
 		ev.Traffic[g] = on
 	}
+}
+
+// SQL discovery와 개별 probe 중 하나가 먼저 승격을 관측해도 차단한다.
+func (ev *Evidence) isWriterHost(host string) bool {
+	id := memberByHost(*ev, host)
+	mh := ev.Health[id]
+	return (ev.WriterState == WriterPresent && id == ev.Writer) ||
+		(mh.Known && mh.Reachable && !mh.ReadOnly && !mh.InRecovery)
 }
 
 func isIPHost(h string) bool {

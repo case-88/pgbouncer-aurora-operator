@@ -295,7 +295,7 @@ func writerPublication(t Tick) Publication {
 }
 
 // trafficVerdicts 는 reader 그룹별 traffic 게이트 판정이다(4.10).
-// 모든 reader 그룹이 false 면 D-93 에 따라 전부 true 로 되돌린 값을 돌려준다. 그때 allBad 가 참이다.
+// 모든 reader 그룹이 false 면 도달성 때문에 꺼진 그룹만 다시 연다(D-93).
 func trafficVerdicts(t Tick, groups []PgBouncerGroup) (verdicts map[PgBouncerGroup]bool, allBad bool) {
 	verdicts = make(map[PgBouncerGroup]bool, len(groups))
 	readers := 0
@@ -316,7 +316,7 @@ func trafficVerdicts(t Tick, groups []PgBouncerGroup) (verdicts map[PgBouncerGro
 	}
 	if allBad {
 		for g := range verdicts {
-			verdicts[g] = true
+			verdicts[g] = !t.Evidence.writerBlocked[g]
 		}
 	}
 	return verdicts, allBad

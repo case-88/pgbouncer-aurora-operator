@@ -381,6 +381,68 @@ func failoverWorld() *world {
 	return w
 }
 
+func TestZoneReaderPromotionAndReturn(t *testing.T) {
+	w := failoverWorld()
+	w.groups = []ReaderGroupOptions{
+		{Name: "az", Zone: "zone-c", InReaderService: true},
+		{Name: "analytics", Zone: "zone-a", InReaderService: true},
+	}
+	w.rds = &observation.RDS{LastSuccess: &observation.RDSRound{
+		Outcome: observation.RDSSuccess, StartedAt: t0.Add(-time.Minute),
+		Instances: []observation.Instance{
+			{Identifier: "orders-1", AvailabilityZone: "zone-a"},
+			{Identifier: "orders-2", AvailabilityZone: "zone-c"},
+			{Identifier: "orders-3", AvailabilityZone: "zone-a"},
+		},
+	}}
+	w.published[azGroup], w.acked[azGroup] = pubf(1, "orders-2"), 1
+	w.published[analyticsGroup] = pubf(1, "orders-3")
+	for i := range 6 {
+		d := Decide(w.snapshot())
+		if on, ok := d.Traffic[azGroup]; !ok || on || !d.Traffic[analyticsGroup] {
+			t.Fatalf("tick %d: expected only zone-a to take traffic: %v", i, d.Traffic)
+		}
+		if _, ok := d.Publish[azGroup]; ok {
+			t.Fatal("the empty zone must not publish a writer fallback")
+		}
+		w.commit(d, true, time.Second)
+	}
+	if w.transition.Active() || !inHosts(w.published[writerGroup], host("orders-2")) {
+		t.Fatal("failover did not settle on orders-2")
+	}
+	w.writer, w.readers = "orders-1", []string{"orders-2", "orders-3"}
+	w.health["orders-1"], w.health["orders-2"] = up(false), up(true)
+	for range 6 {
+		w.commit(Decide(w.snapshot()), true, time.Second)
+	}
+	if d := Decide(w.snapshot()); !d.Traffic[azGroup] || !d.Traffic[analyticsGroup] {
+		t.Fatalf("both zones should take traffic after failback: %v", d.Traffic)
+	}
+}
+
+func TestAdditionalReaderWriterVeto(t *testing.T) {
+	w := stableWorld()
+	w.groups = []ReaderGroupOptions{{Name: "az"}}
+	w.published[azGroup], w.acked[azGroup] = pubf(1, "orders-3", "orders-2"), 1
+	// probe가 discovery보다 먼저 승격을 본다. 앞의 정상 reader와 D-93 모두 차단을 풀 수 없다.
+	w.health["orders-2"] = up(false)
+	d := Decide(w.snapshot())
+	if on, ok := d.Traffic[azGroup]; !ok || on || d.Status.Report.Groups[azGroup.String()].Traffic {
+		t.Fatalf("mixed list with a writable host was served: %v", d.Traffic)
+	}
+	// 단순 도달 실패에는 기존 D-93을 적용한다.
+	delete(w.health, "orders-2")
+	delete(w.health, "orders-3")
+	if !Decide(w.snapshot()).Traffic[azGroup] {
+		t.Fatal("unknown health alone must not close every group")
+	}
+	// discovery가 승격을 확인했다면 probe가 없어도 열지 않는다.
+	w.writer, w.readers = "orders-2", []string{"orders-1", "orders-3"}
+	if Decide(w.snapshot()).Traffic[azGroup] {
+		t.Fatal("all-down fallback reopened a group containing the writer")
+	}
+}
+
 func TestWriterFailoverSequence(t *testing.T) {
 	w := failoverWorld()
 
