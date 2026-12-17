@@ -200,6 +200,40 @@ func TestCutoverOtherContractKeepsRaw(t *testing.T) {
 	}
 }
 
+func TestCutoverRemainsFrozenAcrossManagerChange(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		target int32
+		raw    string
+	}{
+		{"foreign", contract.Version + 1, `{"contractVersion":2,"future":true}`},
+		{"unreadable", contract.Version, `{"broken":`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &v1alpha1.AgentRollout{
+				ApprovalID: "a1", Policy: "rollout", Image: "agent:approved", TargetContract: tc.target,
+				CutoverDesired: map[string]string{"writer": tc.raw},
+			}
+			st := v1alpha1.PgBouncerAuroraStatus{Collect: &v1alpha1.CollectStatus{AgentRollout: r}}
+			for _, policy := range []control.UpgradePolicy{control.UpgradeRollout, control.UpgradeNone} {
+				_, col := fromStatus(st)
+				d := control.Decide(control.Snapshot{
+					Now: time.Unix(1, 0), Collect: col, ContractVersion: contract.Version,
+					Options:    control.Options{UpgradePolicy: policy, AgentImage: "agent:other"},
+					Kubernetes: &control.KubernetesFacts{},
+				})
+				st, _ = toStatus(d.Status, d.Gate.Reasons, nil, st, 1, time.Unix(1, 0))
+				if st.Collect == nil || !reflect.DeepEqual(st.Collect.AgentRollout, r) {
+					t.Fatalf("policy %s lost the frozen target", policy)
+				}
+				if d.Workload || len(d.AgentImage)+len(d.Publish)+len(d.Cutover)+len(d.Reclaim) != 0 || d.Gate.State == control.GateOpen {
+					t.Fatalf("policy %s advanced a frozen rollout: %+v", policy, d.Gate)
+				}
+			}
+		})
+	}
+}
+
 // --- readKubernetes ---
 
 type failingReader struct{ client.Reader }
@@ -211,7 +245,7 @@ func (failingReader) List(context.Context, client.ObjectList, ...client.ListOpti
 func TestReadKubernetesFailureIsNil(t *testing.T) {
 	cr := exampleCR(t)
 	in, _ := apply.Merge(cr)
-	if f := readKubernetes(context.Background(), failingReader{}, cr, in); f != nil {
+	if f := readKubernetes(context.Background(), failingReader{}, cr, in, nil); f != nil {
 		t.Fatalf("a failed List must yield nil, got %+v", f)
 	}
 }
@@ -439,7 +473,11 @@ func TestReadKubernetesFacts(t *testing.T) {
 	mk(contract.ConfigMapName(cr.Name, "reader"), reader, stranger, map[string]string{contract.CurrentKey: string(raw)}, nil)
 	mk(contract.ConfigMapName(cr.Name, "reader-gone"), gone, mine, map[string]string{contract.CurrentKey: "{broken"}, nil)
 
-	f := readKubernetes(ctx, k8s, cr, in)
+	current := make(map[control.PgBouncerGroup]string)
+	f := readKubernetes(ctx, k8s, cr, in, current)
+	if len(current) != 1 || current[writer] != string(raw) {
+		t.Fatal("only the owned, decodable current key belongs in the cutover snapshot")
+	}
 	if f == nil {
 		t.Fatal("facts = nil")
 	}
@@ -520,7 +558,7 @@ func TestReadWorkloadFacts(t *testing.T) {
 	mkPod("p-broken", oldRS, `{not json`)
 	mkPod("p-absent", oldRS, "")
 
-	f := readKubernetes(ctx, k8s, cr, in)
+	f := readKubernetes(ctx, k8s, cr, in, nil)
 	if f == nil {
 		t.Fatal("facts = nil")
 	}
@@ -586,6 +624,73 @@ func TestCutoverMatchesCurrent(t *testing.T) {
 	cr.Status.Collect.AgentRollout.TargetContract = contract.Version + 1
 	if cutoverMatches(cr, g, &corev1.ConfigMap{Data: map[string]string{contract.CurrentKey: string(fixed)}}) {
 		t.Fatal("a different target contract must not match")
+	}
+}
+
+func TestCutoverFreezesPublishedSettings(t *testing.T) {
+	cr := exampleCR(t)
+	in, rejects := apply.Merge(cr)
+	if len(rejects) != 0 {
+		t.Fatal(rejects)
+	}
+	g := control.PgBouncerGroup{Role: control.RoleWriter}
+	old := contract.Desired{
+		ContractVersion: contract.Version, DesiredGeneration: 7, Role: contract.RoleWriter, Group: g.String(),
+		BackendHosts: []string{"db.example.org"}, BackendPort: 5432, ApplyMode: contract.ApplyReload,
+		Settings:  map[string]string{"pool_mode": "session"},
+		Databases: map[string]map[string]string{"orders": {"dbname": "previous"}},
+		Users:     map[string]map[string]string{"app": {"pool_size": "4"}},
+	}
+	raw, err := contract.Encode(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm := &corev1.ConfigMap{Data: map[string]string{contract.CurrentKey: string(raw)}}
+	facts, digest := configMapFacts(cm, in, g)
+	if facts.Current.SettingsDigest == digest {
+		t.Fatal("expected a pending spec change")
+	}
+	s := control.Snapshot{
+		Now: time.Unix(1, 0), ContractVersion: contract.Version,
+		Options: control.Options{UpgradePolicy: control.UpgradeRollout},
+		Collect: control.Collect{AgentRollout: &control.AgentRollout{
+			ApprovalID: "a1", TargetContract: contract.Version, Image: "agent:next", Policy: control.UpgradeRollout,
+		}},
+		Kubernetes: &control.KubernetesFacts{Groups: map[control.PgBouncerGroup]control.GroupFacts{
+			g: {Deployment: &control.DeploymentFacts{}, ConfigMap: facts, SpecSettingsDigest: digest,
+				Pods: []control.PodFacts{{AckState: control.AckBroken}}},
+		}},
+	}
+	d := control.Decide(s)
+	current := map[control.PgBouncerGroup]string{g: cm.Data[contract.CurrentKey]}
+	fixed, err := fixCutover(in, d.Status.Collect.AgentRollout, cr.Status, current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cr.Status, _ = toStatus(d.Status, d.Gate.Reasons, fixed, cr.Status, 1, s.Now)
+	if !cutoverMatches(cr, g, cm) || string(fixed[g]) != string(raw) {
+		t.Fatal("cutover differs from published generation 7")
+	}
+	_, s.Collect = fromStatus(cr.Status)
+	gf := s.Kubernetes.Groups[g]
+	gf.CutoverMatchesCurrent = cutoverMatches(cr, g, cm)
+	s.Kubernetes.Groups[g] = gf
+	if next := control.Decide(s); next.AgentImage[g] != "agent:next" {
+		t.Fatalf("approved image did not advance: %v", next.Gate)
+	}
+	old.Users["app"]["pool_size"] = "8"
+	changed, err := contract.Encode(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm.Data[contract.CurrentKey] = string(changed)
+	current[g] = string(changed)
+	replayed, err := fixCutover(in, s.Collect.AgentRollout, cr.Status, current)
+	if err != nil || string(replayed[g]) != string(raw) {
+		t.Fatalf("restarted manager replaced the approved payload: %v", err)
+	}
+	if cutoverMatches(cr, g, cm) {
+		t.Fatal("a same-generation change after approval must still conflict")
 	}
 }
 

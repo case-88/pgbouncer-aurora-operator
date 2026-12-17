@@ -58,7 +58,7 @@ func Decide(s Snapshot) Decision {
 	// 5단계: gate 와 효과 마스킹.
 	var reclaimNext time.Duration
 	// 재결속 tick(cutoverDone) 도 AgentCutoverOnly 다 — 마지막 정리 tick 에 일반 workload 변경이 섞이지 않는다(§5.11c 6.5).
-	cutoverReady := (agent.rollout != nil && len(agent.rollout.CutoverDesired) > 0) || agent.cutoverDone
+	cutoverReady := cutoverActive(agent.rollout) || agent.cutoverDone
 	d.Gate = gate(s, ev, cutoverReady)
 	if closedWhy != "" {
 		d.Gate.Reasons = append(d.Gate.Reasons, closedWhy)
@@ -87,7 +87,7 @@ func Decide(s Snapshot) Decision {
 		for g := range d.AgentImage {
 			_, inCutover := fixed[g]
 			keep := inCutover && s.Kubernetes.Groups[g].CutoverMatchesCurrent ||
-				!inCutover && agent.rollout != nil && awaitingFirstKey(ev, s.Kubernetes, g)
+				!inCutover && agent.rollout != nil && !agent.rollout.CutoverOpaque && awaitingFirstKey(ev, s.Kubernetes, g)
 			if !keep {
 				delete(d.AgentImage, g)
 			}
@@ -436,4 +436,6 @@ func readyCondition(t Tick, groups []PgBouncerGroup, intents map[PgBouncerGroup]
 
 // cutoverActive 는 저장된 승인이 clean cutover 중인지다. 그동안 topology 는 단계를 전진하지 않는다 —
 // 불일치가 사라진 마지막 정리 tick 과 Receipt 재결속 tick 에도 새 topology 효과를 만들지 않는다(§5.11c 5.3·6.5).
-func cutoverActive(r *AgentRollout) bool { return r != nil && len(r.CutoverDesired) > 0 }
+func cutoverActive(r *AgentRollout) bool {
+	return r != nil && (r.CutoverOpaque || len(r.CutoverDesired) > 0)
+}

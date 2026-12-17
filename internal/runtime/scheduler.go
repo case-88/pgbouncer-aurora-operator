@@ -50,35 +50,49 @@ func (s *Scheduler) Set(key observation.CRKey, spec, lastID string) error {
 		s.Remove(key)
 		return nil
 	}
-	s.mu.Lock()
-	if e, ok := s.entries[key]; ok && e.spec == spec {
-		err := e.err
-		s.mu.Unlock()
-		return err
-	}
-	e := &schedEntry{spec: spec}
-	s.entries[key] = e
-	var missed *control.ApprovalEvent
-	parsed, err := cron.ParseStandard(spec)
-	switch sch, ok := parsed.(*cron.SpecSchedule); {
-	case err != nil:
-		e.err = err
-	case !ok:
-		e.err = errRelativeSchedule
-	default:
-		e.sch = sch
-		now := s.clock.Now().UTC()
-		e.next = nextOccurrence(sch, now)
-		if last := lastOccurrence(sch, now); !last.IsZero() && newerThanProcessed(last, lastID) {
-			missed = &control.ApprovalEvent{ID: cronEventID(last), Source: SourceCron, OccurredAt: last}
-		}
-	}
-	s.mu.Unlock()
-	s.signal()
+	missed, err := s.update(key, spec, lastID)
 	if missed != nil {
 		s.deliver(key, *missed)
 	}
-	return e.err
+	return err
+}
+
+// 예약 변경만 잠금 안에서 처리한다. 파싱 중 panic이 나도 다른 CR의 예약은 막지 않는다.
+func (s *Scheduler) update(key observation.CRKey, spec, lastID string) (*control.ApprovalEvent, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e, ok := s.entries[key]; ok && e.spec == spec {
+		return nil, e.err
+	}
+	e := &schedEntry{spec: spec}
+	var missed *control.ApprovalEvent
+	e.sch, e.err = parseWindow(spec)
+	if e.err == nil {
+		now := s.clock.Now().UTC()
+		e.next = nextOccurrence(e.sch, now)
+		if last := lastOccurrence(e.sch, now); !last.IsZero() && newerThanProcessed(last, lastID) {
+			missed = &control.ApprovalEvent{ID: cronEventID(last), Source: SourceCron, OccurredAt: last}
+		}
+	}
+	s.entries[key] = e
+	s.signal()
+	return missed, e.err
+}
+
+func parseWindow(spec string) (*cron.SpecSchedule, error) {
+	// robfig/cron v3.0.1은 시간대 뒤의 첫 공백을 슬라이스 끝으로 쓴다.
+	if (strings.HasPrefix(spec, "TZ=") || strings.HasPrefix(spec, "CRON_TZ=")) && !strings.Contains(spec, " ") {
+		return nil, errors.New("timezone prefix requires a space-separated cron schedule")
+	}
+	parsed, err := cron.ParseStandard(spec)
+	if err != nil {
+		return nil, err
+	}
+	sch, ok := parsed.(*cron.SpecSchedule)
+	if !ok {
+		return nil, errRelativeSchedule
+	}
+	return sch, nil
 }
 
 // newerThanProcessed 는 지난 예정 시각이 마지막으로 처리한 edge(lastID = "<source>:<UTC RFC3339>")보다 새로운지다.

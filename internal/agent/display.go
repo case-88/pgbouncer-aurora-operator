@@ -148,7 +148,8 @@ type Display struct {
 	Clock           func() time.Time
 	Log             Logger
 	SelfResumeAfter time.Duration
-	// OnSelfResume 은 pause 를 건 세대(tuple)의 Ack 에 selfResumed 를 남긴다. 그 사이 다른 세대가 Ack 됐으면 남기지 않는다.
+	// OnSelfResume 은 pause 를 건 세대(tuple)의 Ack 에 selfResumed 를 남긴다. 아직 그 세대의 Ack 가 없으면
+	// Applier 가 저장될 때 붙이도록 기억한다. 그 사이 더 새 세대가 Ack 됐으면 남기지 않는다.
 	OnSelfResume func(ctx context.Context, tuple contract.Ack) error
 	// CurrentAck 는 이 Pod 의 현재 Ack 다. 재시작 경로에서 발견한 pause 를 어느 세대에 묶을지 정한다.
 	CurrentAck   func() (contract.Ack, bool)
@@ -397,6 +398,7 @@ func (d *Display) releaseOnExit() {
 }
 
 // retryMark 는 아직 남기지 못한 selfResumed 를 다시 기록한다. 실패하면 다음 게시 회차에 또 시도한다.
+// Ack 가 아직 없는 세대는 Applier 가 기억하므로 여기서는 성공으로 보고 지운다.
 // 세대를 모르는 기록(Ack 를 읽기 전의 자가 해제)은 bindAck 가 세대를 정할 때까지 기다린다.
 func (d *Display) retryMark(ctx context.Context) {
 	d.mu.Lock()

@@ -70,13 +70,15 @@ func fromStatus(st v1alpha1.PgBouncerAuroraStatus) (*control.Cursor, control.Col
 			}
 		}
 		if r := c.AgentRollout; r != nil {
+			fixed := cutoverFromStatus(r)
 			col.AgentRollout = &control.AgentRollout{
 				ApprovalID:          r.ApprovalID,
 				Policy:              control.UpgradePolicy(r.Policy),
 				SpecImageAtApproval: r.SpecImageAtApproval,
 				Image:               r.Image,
 				TargetContract:      r.TargetContract,
-				CutoverDesired:      cutoverFromStatus(r),
+				CutoverDesired:      fixed,
+				CutoverOpaque:       len(r.CutoverDesired) > 0 && fixed == nil,
 			}
 		}
 	}
@@ -285,8 +287,8 @@ func collectToStatus(c control.Collect, cutover map[control.PgBouncerGroup][]byt
 			for g, b := range cutover {
 				ar.CutoverDesired[g.String()] = string(b)
 			}
-		case r.TargetContract != contract.Version:
-			// 다른 Contract 의 승인: 원문을 해석하지 않고 같은 승인의 이전 문자열을 그대로 둔다.
+		case r.CutoverOpaque:
+			// 형식과 관계없이 이미 고정된 원문은 같은 승인 안에서만 보존한다.
 			if p := prev.Collect; p != nil && p.AgentRollout != nil && p.AgentRollout.ApprovalID == r.ApprovalID {
 				ar.CutoverDesired = cloneMap(p.AgentRollout.CutoverDesired)
 			}

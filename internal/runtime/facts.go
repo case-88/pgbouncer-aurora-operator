@@ -21,7 +21,8 @@ import (
 
 // readKubernetes 는 API server 에 실제로 남은 것을 그룹별 사실로 모은다. 읽기는 informer cache 다.
 // 하나라도 읽지 못하면 nil 을 돌려준다 — "조회하지 못함" 을 "없음" 으로 바꾸지 않는다.
-func readKubernetes(ctx context.Context, c client.Reader, cr *v1alpha1.PgBouncerAurora, in apply.RenderInput) *control.KubernetesFacts {
+// current가 있으면 이 조회에서 해석한 현행 게시물만 담아 cutover 고정에 쓴다.
+func readKubernetes(ctx context.Context, c client.Reader, cr *v1alpha1.PgBouncerAurora, in apply.RenderInput, current map[control.PgBouncerGroup]string) *control.KubernetesFacts {
 	facts := &control.KubernetesFacts{Groups: make(map[control.PgBouncerGroup]control.GroupFacts, len(in.Groups))}
 	for g, gi := range in.Groups {
 		facts.Groups[g] = control.GroupFacts{SpecServerTLSMode: gi.Config.Settings["server_tls_sslmode"]}
@@ -42,6 +43,9 @@ func readKubernetes(ctx context.Context, c client.Reader, cr *v1alpha1.PgBouncer
 		}
 		gf := facts.Groups[g]
 		gf.ConfigMap, gf.SpecSettingsDigest = configMapFacts(cm, in, g)
+		if pub := gf.ConfigMap.Current; current != nil && pub != nil && !pub.Broken {
+			current[g] = cm.Data[contract.CurrentKey]
+		}
 		gf.CutoverMatchesCurrent = cutoverMatches(cr, g, cm)
 		facts.Groups[g] = gf
 	}

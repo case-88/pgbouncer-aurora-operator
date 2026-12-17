@@ -51,6 +51,10 @@ func agentDecide(t Tick, approval *ApprovalEvent, mgr ManagerFacts, k *Kubernete
 	if r == nil {
 		return out
 	}
+	if r.CutoverOpaque {
+		out.reasons = append(out.reasons, "approved cutover cannot be decoded by this manager: cutover paused")
+		return out
+	}
 	cutover := len(r.CutoverDesired) > 0
 	pinChanged := o.AgentImage != r.SpecImageAtApproval
 	contractChanged := r.TargetContract != 0 && r.TargetContract != t.ContractVersion

@@ -812,6 +812,117 @@ func TestSelfResumeMarksOnlyItsTuple(t *testing.T) {
 	}
 }
 
+// retryGateAcks 는 첫 Store 를 붙잡았다가 실패시키고, 다음 Store 부터 받는다.
+// Ack 저장이 API 때문에 실패하는 동안 자가 RESUME 과 재시도가 겹치는 경로를 만든다.
+type retryGateAcks struct {
+	fakeAcks
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *retryGateAcks) Store(ctx context.Context, a contract.Ack) error {
+	var err error
+	g.once.Do(func() {
+		close(g.entered)
+		<-g.release
+		err = errors.New("apiserver unavailable")
+	})
+	if err != nil {
+		return err
+	}
+	return g.fakeAcks.Store(ctx, a)
+}
+
+// Ack 저장 전에 Watchdog 이 자가 RESUME 을 하면, 늦게 저장되는 그 세대의 Ack 에 selfResumed 가 보존돼야 한다.
+func TestSelfResumeBeforeAckRetryKeepsSelfResumed(t *testing.T) {
+	f := newFixture(t, &contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 1})
+	now := time.Unix(1000, 0)
+	f.disp.Clock = func() time.Time { return now }
+	f.app.Clock = func() time.Time { return now }
+	f.disp.OnSelfResume, f.disp.CurrentAck = f.app.MarkSelfResumed, f.app.Current
+	f.dial.rows = func(sql string) []map[string]string {
+		if sql == "SHOW STATE" {
+			return []map[string]string{{"key": "active", "value": "yes"}, {"key": "paused", "value": "yes"}}
+		}
+		return nil
+	}
+	gate := &retryGateAcks{entered: make(chan struct{}), release: make(chan struct{})}
+	f.app.Acks = gate
+	ctx := context.Background()
+	out := make(chan Outcome, 1)
+	raw := encode(t, desired(2, contract.ApplyPauseReloadResume))
+	go func() { out <- f.app.Apply(ctx, raw) }()
+	select {
+	case <-gate.entered: // PAUSE·RELOAD 뒤 Ack 저장이 붙잡혀 있다
+	case result := <-out:
+		t.Fatalf("expected Ack attempt, got %s", result)
+	}
+	now = now.Add(time.Minute)
+	f.disp.tick(ctx) // 실제 Watchdog 이 gen2 pause 를 RESUME 한다
+	published := make(chan struct{})
+	go func() { defer close(published); f.disp.publish(ctx) }()
+	close(gate.release) // 첫 Ack 저장은 실패한다
+	if got := <-out; got != OutcomeFailed {
+		t.Fatalf("outcome = %s", got)
+	}
+	<-published
+	n := len(f.rec.all())
+	if got := f.app.Apply(ctx, raw); got != OutcomeAcked {
+		t.Fatalf("ack retry outcome = %s", got)
+	}
+	if extra := f.rec.all()[n:]; len(extra) != 0 {
+		t.Fatalf("ack retry must not resend PAUSE or stale state: %v", extra)
+	}
+	if a, ok, err := gate.Load(ctx); err != nil || !ok || !a.SelfResumed || a.AppliedGeneration != 2 {
+		t.Fatal("selfResumed lost when the Ack was stored after the self RESUME")
+	}
+}
+
+// Ack 를 아직 저장하지 못한 세대의 자가 해제는 그 세대의 Ack 가 늦게 저장될 때 붙고, 다음 세대로 넘어가지 않는다.
+func TestSelfResumedWaitsForItsAckAndStopsAtIt(t *testing.T) {
+	f := newFixture(t, &contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 1})
+	ctx := context.Background()
+	if err := f.app.MarkSelfResumed(ctx, contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if a, _ := f.app.Current(); a.SelfResumed {
+		t.Fatal("selfResumed attached to the older Ack")
+	}
+	f.acks.err = errors.New("apiserver unavailable")
+	if out := f.app.Apply(ctx, encode(t, desired(2, contract.ApplyReload))); out != OutcomeFailed {
+		t.Fatalf("gen2 first outcome = %s", out)
+	}
+	f.acks.err = nil
+	if out := f.app.Apply(ctx, encode(t, desired(2, contract.ApplyReload))); out != OutcomeAcked {
+		t.Fatalf("gen2 outcome = %s", out)
+	}
+	if a, _ := f.app.Current(); !a.SelfResumed {
+		t.Fatal("deferred selfResumed not attached when its generation was stored")
+	}
+	if out := f.app.Apply(ctx, encode(t, desired(3, contract.ApplyReload))); out != OutcomeAcked {
+		t.Fatalf("gen3 outcome = %s", out)
+	}
+	if a, _ := f.app.Current(); a.SelfResumed {
+		t.Fatal("selfResumed carried into the next generation")
+	}
+}
+
+// Ack 되지 않은 세대의 자가 해제는 그 세대를 건너뛴 다음 세대에도 붙지 않는다.
+func TestSelfResumedPendingDoesNotLeakOverSkippedGeneration(t *testing.T) {
+	f := newFixture(t, nil)
+	ctx := context.Background()
+	if err := f.app.MarkSelfResumed(ctx, contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if out := f.app.Apply(ctx, encode(t, desired(3, contract.ApplyReload))); out != OutcomeAcked {
+		t.Fatalf("gen3 outcome = %s", out)
+	}
+	if a, _ := f.app.Current(); a.SelfResumed {
+		t.Fatal("unapplied generation's selfResumed leaked into the next generation")
+	}
+}
+
 // --- 검수 수정(§5.14 재검토) ---
 
 // 1.25.0 미만 PgBouncer 에는 어떤 세대도 Ack 하지 않는다(D-48). 파일도 다른 명령도 건드리지 않고 state 에 버전과 사유를 남긴다.

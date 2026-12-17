@@ -1616,6 +1616,87 @@ func TestBlueGreenSettleWaitsForRenames(t *testing.T) {
 	}
 }
 
+// Settle 만료는 남은 Ack 대기만 완화한다. 표준 이름 교체(D-130)와 완료 확인(D-107·D-133)은 건너뛰지 않는다.
+func TestBlueGreenSettleExpiryWaitsForRenames(t *testing.T) {
+	e := newBG()
+	twoWayToResumeDone(t, e)
+	e.tempNames, e.renamed = true, map[int]bool{0: true}
+	d := e.step(t, true)
+	if phaseOf(d) != "Settle/Started" {
+		t.Fatalf("setup: %s", phaseOf(d))
+	}
+	e.status = observation.SwitchCompleted
+	e.w.now = e.w.now.Add(3 * time.Minute)
+	d = e.step(t, true)
+	if c := d.Status.Transition; phaseOf(d) != "Settle/Started" || !c.EndedAt.IsZero() {
+		t.Fatalf("expiry must not skip the remaining temporary name: %s ended=%v", phaseOf(d), !c.EndedAt.IsZero())
+	}
+	e.renamed = map[int]bool{0: true, 1: true}
+	d = e.step(t, true)
+	c := d.Status.Transition
+	if phaseOf(d) != "Settle/Done" || c.Exit != ExitTimeout || c.EndedAt.IsZero() {
+		t.Fatalf("expiry after canonical names and completion: %s exit=%q ended=%v", phaseOf(d), c.Exit, !c.EndedAt.IsZero())
+	}
+}
+
+func TestBlueGreenSettleExpiryWaitsForCompletion(t *testing.T) {
+	e := newBG()
+	twoWayToResumeDone(t, e)
+	e.handedOver = true
+	d := e.step(t, false) // 표준 이름 게시는 key 에 닿았지만 Ack 는 오래된 세대다
+	if phaseOf(d) != "Settle/Started" {
+		t.Fatalf("setup: %s", phaseOf(d))
+	}
+	e.w.now = e.w.now.Add(3 * time.Minute)
+	d = e.step(t, true)
+	c := d.Status.Transition
+	if phaseOf(d) != "Settle/Started" || !c.EndedAt.IsZero() || c.Exit != "" || d.RefreshRDS.IsZero() {
+		t.Fatalf("expiry must still wait for completion evidence: %s exit=%q ended=%v refresh=%v",
+			phaseOf(d), c.Exit, !c.EndedAt.IsZero(), d.RefreshRDS)
+	}
+	e.rdsRound = bgRound(e, observation.DeploymentSwitchoverCompleted, e.w.now)
+	d = e.step(t, true)
+	c = d.Status.Transition
+	if phaseOf(d) != "Settle/Done" || c.Exit != ExitTimeout || c.EndedAt.IsZero() {
+		t.Fatalf("expiry with durable publication and completion: %s exit=%q ended=%v", phaseOf(d), c.Exit, !c.EndedAt.IsZero())
+	}
+	for g, r := range c.BlueGreen.Published {
+		if r.ConvergedGeneration != 0 {
+			t.Fatalf("group %s: expiry must not record Ack convergence: %+v", g, r)
+		}
+	}
+}
+
+// Settle 전 source-only 인계에서는 배포 부재만으로 완료를 판단하지 않는다(D-107 경계). 같은 배포의 완료 회차만 통과한다.
+func TestBlueGreenSourceHandoverDeploymentAbsenceIsNotCompletion(t *testing.T) {
+	e := newBG()
+	twoWayToResumeDone(t, e)
+	e.tempNames, e.targetGone, e.from = true, true, observation.LaneSource
+	e.renamed, e.status = map[int]bool{0: true, 1: true}, ""
+	since := e.w.transition.Since
+	e.w.now = since.Add(2 * time.Second)
+	e.rdsRound = &observation.RDSRound{StartedAt: since.Add(time.Second), ObservedAt: since.Add(time.Second),
+		BlueGreen: observation.BlueGreen{Checked: true}}
+	for i := 0; i < 3; i++ {
+		d := e.step(t, true)
+		if phaseOf(d) != "Resume/Done" {
+			t.Fatalf("deployment absence before Settle must not hand over: %s", phaseOf(d))
+		}
+	}
+	e.rdsRound = bgRound(e, observation.DeploymentSwitchoverCompleted, e.w.now)
+	d := e.step(t, true)
+	if phaseOf(d) != "Settle/Started" {
+		t.Fatalf("same-deployment completion must still allow source-only handover: %s", phaseOf(d))
+	}
+	// 인계가 끝나면 같은 부재 응답도 새 회차에 한해 완료 근거다.
+	e.w.now = d.Status.Transition.Since.Add(2 * time.Second)
+	e.rdsRound = &observation.RDSRound{StartedAt: e.w.now, ObservedAt: e.w.now,
+		BlueGreen: observation.BlueGreen{Checked: true}}
+	if d = e.step(t, true); phaseOf(d) != "Settle/Done" {
+		t.Fatalf("fresh deployment absence after handover: %s", phaseOf(d))
+	}
+}
+
 // 1차 점프의 적용 방법은 green writer 상태와 두 옵션의 조합으로 정해진다(5.11b 5.2 표). reader 그룹에는 PAUSE 를 주지 않고,
 // PAUSE 를 건 경로만 RESUME 의무를 남긴다.
 func TestBlueGreenSwitchModeMatrix(t *testing.T) {

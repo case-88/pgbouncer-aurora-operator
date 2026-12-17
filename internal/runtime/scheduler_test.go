@@ -135,6 +135,83 @@ func TestSchedulerSet(t *testing.T) {
 	t.Logf("edges=%v", e.ids())
 }
 
+func TestSchedulerTimezonePrefixWithoutSchedule(t *testing.T) {
+	now := time.Date(2026, 8, 31, 3, 30, 0, 0, time.UTC)
+	for _, spec := range []string{"TZ=UTC", "CRON_TZ=Asia/Seoul", "TZ=Asia/Seoul\t0 3 * * *"} {
+		t.Run(spec, func(t *testing.T) {
+			clock := clocktest.New(now)
+			e := newEdges()
+			s := NewScheduler(clock, e.deliver)
+			bad := observation.CRKey{Namespace: "db", Name: "bad"}
+			if err := s.Set(bad, spec, ""); err == nil {
+				t.Errorf("Set(%q) = nil, want an error", spec)
+			}
+			if !s.mu.TryLock() {
+				t.Fatal("Set left the scheduler lock held")
+			}
+			s.mu.Unlock()
+			if !s.entries[bad].next.IsZero() {
+				t.Fatalf("invalid schedule has a next occurrence: %v", s.entries[bad].next)
+			}
+			if ids := e.ids(); len(ids) != 0 {
+				t.Fatalf("invalid schedule delivered edges: %v", ids)
+			}
+
+			// 같은 Scheduler 에 다른 CR 을 정상 등록하고, 제거하고, Run 을 종료할 수 있다.
+			good := observation.CRKey{Namespace: "db", Name: "good"}
+			if err := s.Set(good, "TZ=UTC 0 3 * * *", "cron:2026-08-30T03:00:00Z"); err != nil {
+				t.Fatalf("valid schedule after invalid one: %v", err)
+			}
+			if got := s.entries[good].next.Format(time.RFC3339); got != "2026-09-01T03:00:00Z" {
+				t.Fatalf("next = %s", got)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- s.Run(ctx) }()
+			waitPending(t, clock)
+			s.Remove(good)
+			if _, ok := s.entries[good]; ok {
+				t.Fatal("Remove left the entry")
+			}
+			cancel()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Run did not stop")
+			}
+		})
+	}
+}
+
+func TestSchedulerValidTimezonePrefix(t *testing.T) {
+	now := time.Date(2026, 8, 31, 3, 30, 0, 0, time.UTC)
+	for _, spec := range []string{"TZ=Asia/Seoul 0 3 * * *", "CRON_TZ=Asia/Seoul 0 3 * * *"} {
+		t.Run(spec, func(t *testing.T) {
+			clock := clocktest.New(now)
+			e := newEdges()
+			s := NewScheduler(clock, e.deliver)
+			key := observation.CRKey{Namespace: "db", Name: "orders"}
+			if err := s.Set(key, spec, "cron:2026-08-30T18:00:00Z"); err != nil {
+				t.Fatalf("Set(%q) = %v", spec, err)
+			}
+			entry := s.entries[key]
+			if got := entry.next.UTC().Format(time.RFC3339); got != "2026-08-31T18:00:00Z" {
+				t.Fatalf("next = %s", got)
+			}
+			if got := lastOccurrence(entry.sch, now).UTC().Format(time.RFC3339); got != "2026-08-30T18:00:00Z" {
+				t.Fatalf("last = %s", got)
+			}
+			if ids := e.ids(); len(ids) != 0 {
+				t.Fatalf("processed edge restored: %v", ids)
+			}
+		})
+	}
+}
+
 func TestSchedulerRun(t *testing.T) {
 	clock := clocktest.New(time.Date(2026, 8, 31, 2, 0, 0, 0, time.UTC))
 	e := newEdges()

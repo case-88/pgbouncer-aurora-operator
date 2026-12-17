@@ -229,8 +229,14 @@ func (a *actor) tick(ctx context.Context) (time.Duration, bool) {
 	view := m.deps.Cache.Load(a.key)
 	a.updateFirstSeen(view.Discovery)
 	var kube *control.KubernetesFacts
+	// 승인 뒤 처음 목표를 고정할 때만 관측한 key 원문을 보관한다. Precheck는
+	// 더 늦은 시점의 조회라 판단에 사용한 세대와 다른 내용을 돌려줄 수 있다.
+	var current map[control.PgBouncerGroup]string
+	if r := col.AgentRollout; r != nil && !r.CutoverOpaque && len(r.CutoverDesired) == 0 {
+		current = make(map[control.PgBouncerGroup]string, len(in.Groups))
+	}
 	_ = m.call(ctx, func(ctx context.Context) error {
-		kube = readKubernetes(ctx, m.deps.Client, &cr, in)
+		kube = readKubernetes(ctx, m.deps.Client, &cr, in, current)
 		return nil
 	})
 	snap := control.Snapshot{
@@ -277,7 +283,7 @@ func (a *actor) tick(ctx context.Context) (time.Duration, bool) {
 	}
 
 	// 7 status 변환과 조건부 커밋. 내용이 같아도 커밋한다(D-46).
-	cutover, err := fixCutover(in, d.Status.Collect.AgentRollout, cr.Status)
+	cutover, err := fixCutover(in, d.Status.Collect.AgentRollout, cr.Status, current)
 	if err != nil {
 		log.Error(err, "render cutover desired")
 		return m.nextOr(d.NextTick), false
@@ -403,8 +409,8 @@ func (a *actor) credentials(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (
 }
 
 // fixCutover 는 cutover Publication 을 status 에 넣을 wire 바이트로 고정한다.
-// 직전 status 의 같은 그룹 문자열이 현행 Contract 로 읽히면 그대로 잇고, 아니면 새로 만든다(§5.13 cutover 규칙).
-func fixCutover(in apply.RenderInput, r *control.AgentRollout, prev v1alpha1.PgBouncerAuroraStatus) (map[control.PgBouncerGroup][]byte, error) {
+// 이미 고정한 목표가 우선이다. 처음 고정할 때도 현재 게시물이 있으면 새 spec으로 다시 렌더하지 않는다.
+func fixCutover(in apply.RenderInput, r *control.AgentRollout, prev v1alpha1.PgBouncerAuroraStatus, current map[control.PgBouncerGroup]string) (map[control.PgBouncerGroup][]byte, error) {
 	if r == nil || len(r.CutoverDesired) == 0 {
 		return nil, nil
 	}
@@ -416,12 +422,12 @@ func fixCutover(in apply.RenderInput, r *control.AgentRollout, prev v1alpha1.PgB
 	missing := make(map[control.PgBouncerGroup]control.Publication)
 	for g, pub := range r.CutoverDesired {
 		if raw, ok := prevRaw[g.String()]; ok {
-			if _, err := contract.Decode([]byte(raw)); err == nil {
-				out[g] = []byte(raw)
-				continue
-			}
+			out[g] = []byte(raw)
+		} else if raw, ok := current[g]; ok {
+			out[g] = []byte(raw)
+		} else {
+			missing[g] = pub
 		}
-		missing[g] = pub
 	}
 	if len(missing) > 0 {
 		fresh, err := apply.CutoverBytes(in, missing)

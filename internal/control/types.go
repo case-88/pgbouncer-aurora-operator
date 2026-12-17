@@ -760,9 +760,11 @@ type AgentRollout struct {
 	// Image 는 확정한 목표 image, TargetContract 는 목표 Contract 다.
 	Image          string
 	TargetContract int32
-	// CutoverDesired 는 Contract 가 다를 때 그룹별로 고정한 게시 내용이다. desiredGeneration 은 1 이다.
-	// CR status 에는 이 내용으로 렌더한 wire 바이트가 그대로 저장되고, runtime 이 양방향으로 옮긴다(8번).
+	// CutoverDesired는 기존 key의 세대와 내용을 유지하고 새 key만 세대 1로 시작한다.
 	CutoverDesired map[PgBouncerGroup]Publication
+	// CutoverOpaque는 승인된 원문이 있지만 이 Manager가 해석할 수 없는 상태다.
+	// 아직 목표를 고정하지 않은 일반 교체와 구별한다.
+	CutoverOpaque bool
 }
 
 // Publication 은 그룹 하나의 게시 의도다. Desired 가 아니다 — control 은 사용자 설정과 파일 렌더를 모른다.

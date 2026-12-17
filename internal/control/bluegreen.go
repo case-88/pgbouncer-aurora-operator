@@ -554,8 +554,9 @@ func canonicalHandover(t Tick, groups []PgBouncerGroup, d *Decision) (hosts map[
 //
 //	metadata 함수가 SWITCHOVER_COMPLETED 를 답했다
 //	source current 의 writer 가 target topology(신선하지 않아도 된다)의 member 다 — 이름 교체 뒤에는 원래 이름이 green 이다
-//	지금 단계의 Since 뒤 시작한 RDS 성공 회차가 이 배포의 완료를 알렸다(D-107). 그런 회차가 아직 없으면 한 번 당긴다 —
-//	하한을 밀지 않으므로 정지가 길어도 RDS 를 거듭 당기지 않는다
+//	지금 단계의 Since 뒤 시작한 RDS 성공 회차가 같은 배포의 SWITCHOVER_COMPLETED 를 답했다. 배포 부재(D-107)는
+//	Settle 뒤 완료 확인에만 적용한다. 그런 회차가 아직 없으면 한 번 당긴다 — 하한을 밀지 않으므로 정지가 길어도
+//	RDS 를 거듭 당기지 않는다
 func switchedOver(t Tick, c *Cursor, d *Decision) bool {
 	ev := t.Evidence
 	if st, _, ok := metadataStatus(ev); ok && st == observation.SwitchCompleted {
@@ -565,7 +566,7 @@ func switchedOver(t Tick, c *Cursor, d *Decision) bool {
 		return true
 	}
 	r := ev.RDSSuccess
-	if rdsSwitchCompleted(r, c.Since, c.BlueGreen.DeploymentIdentifier) {
+	if rdsDeploymentCompleted(r, c.Since, c.BlueGreen.DeploymentIdentifier) {
 		return true
 	}
 	if r == nil || !r.StartedAt.After(c.Since) {
@@ -972,7 +973,7 @@ func bgTrySettle(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Curso
 }
 
 // bgSettleDone 은 표준 이름 게시의 마무리다. 모든 그룹의 Ack 수렴과 완료 확인이 있으면 끝낸다.
-// 만료 뒤에는 표준 이름의 내구 게시만 확인하고 남은 Ack 대기를 생략한다.
+// 만료 뒤에는 내구 게시를 확인하면 남은 Ack 대기만 생략한다.
 func bgSettleDone(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Cursor {
 	b := c.BlueGreen
 	expired := t.Now.Sub(c.OpenedAt) >= t.Options.SwitchTimeout
@@ -991,11 +992,6 @@ func bgSettleDone(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Curs
 	if !all {
 		return c
 	}
-	if expired {
-		c.Exit = ExitTimeout
-		c.Step, c.Since, c.EndedAt = StepDone, stamp(t.Now), stamp(t.Now)
-		return c
-	}
 	// 인스턴스 이름 교체가 다 끝나야 끝낸다. 남은 green 임시 이름이 있는데 끝내면 다음 tick 의 평상시 경로가 그 이름을
 	// reader 로 게시할 수 있고, 그 이름은 곧 사라진다(D-130).
 	if !startNamed(t.Evidence.SourceCurrent, startNames(b.SourceStart)) {
@@ -1004,10 +1000,15 @@ func bgSettleDone(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Curs
 	if !switchCompleted(t, c, d) {
 		return c
 	}
-	for _, g := range groups {
-		if r, ok := b.Published[g]; ok {
-			r.ConvergedGeneration = replay(t, g, r).Generation
-			b.Published[g] = r
+	if expired {
+		// 만료는 Ack 대기만 완화한다. 얻지 못한 Ack 를 수렴으로 꾸미지 않는다.
+		c.Exit = ExitTimeout
+	} else {
+		for _, g := range groups {
+			if r, ok := b.Published[g]; ok {
+				r.ConvergedGeneration = replay(t, g, r).Generation
+				b.Published[g] = r
+			}
 		}
 	}
 	c.Step, c.Since, c.EndedAt = StepDone, stamp(t.Now), stamp(t.Now)
@@ -1032,14 +1033,21 @@ func switchCompleted(t Tick, c *Cursor, d *Decision) bool {
 	return false
 }
 
-// rdsSwitchCompleted 는 after 뒤에 시작한 RDS 성공 회차가 이 배포의 완료를 알렸는지다 — 같은 배포의
-// SWITCHOVER_COMPLETED 이거나 배포 없음(D-107). 다른 배포(E)의 완료는 이 전환의 근거가 아니다(D-133).
-func rdsSwitchCompleted(r *observation.RDSRound, after time.Time, deployment string) bool {
-	if r == nil || !r.StartedAt.After(after) || !r.BlueGreen.Checked {
+// rdsDeploymentCompleted 는 after 뒤에 시작한 RDS 성공 회차가 같은 배포의 SWITCHOVER_COMPLETED 를 답했는지다.
+// 다른 배포(E)의 완료는 이 전환의 근거가 아니다(D-133).
+func rdsDeploymentCompleted(r *observation.RDSRound, after time.Time, deployment string) bool {
+	if r == nil || !r.StartedAt.After(after) || !r.BlueGreen.Checked || !r.BlueGreen.Exists {
 		return false
 	}
-	bg := r.BlueGreen
-	return !bg.Exists || (bg.DeploymentIdentifier == deployment && bg.Status == observation.DeploymentSwitchoverCompleted)
+	return r.BlueGreen.DeploymentIdentifier == deployment &&
+		r.BlueGreen.Status == observation.DeploymentSwitchoverCompleted
+}
+
+// rdsSwitchCompleted 는 Settle 뒤 완료 확인이다 — 같은 배포의 SWITCHOVER_COMPLETED 이거나 배포 없음(D-107).
+// 다른 배포(E)의 완료는 이 전환의 근거가 아니다(D-133).
+func rdsSwitchCompleted(r *observation.RDSRound, after time.Time, deployment string) bool {
+	return rdsDeploymentCompleted(r, after, deployment) ||
+		(r != nil && r.StartedAt.After(after) && r.BlueGreen.Checked && !r.BlueGreen.Exists)
 }
 
 // refreshRDS 는 RDS 회차 하한을 after 로 당긴다. 이미 더 이른 하한이 있으면 그대로 둔다.

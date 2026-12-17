@@ -99,7 +99,7 @@ Each `PgBouncerAurora` (`<cr>` below) creates a fixed set of PgBouncer **groups*
 | `reader` | Every healthy reader | Falls back to the writer when no reader is healthy (`ReaderFallback` condition). Disable with `spec.pgbouncer.reader.enabled: false`. |
 | `reader-<key>` | Readers filtered by `zone`, `include` and `exclude` | Up to four, under `spec.pgbouncer.additionalReaders`. No writer fallback. |
 
-`<cr>-reader` is the **shared reader Service**: it selects the default `reader` group and every additional group with `inReaderService: true`, and is removed when no group joins it.
+`<cr>-reader` is the **shared reader Service**: it selects the default `reader` group and every additional group with `inReaderService: true`, and is removed when no group joins it. Changing `inReaderService` rolls out the affected group's Pods. When you set it to `false`, replacement Pods no longer match the shared Service but remain available through the group's own Service.
 
 If a reader becomes the writer, the operator excludes any additional reader group that still lists it from both the shared and group Services. This applies even when no other reader is available. The default reader group retains its writer fallback.
 
@@ -473,7 +473,7 @@ A complete example is in [`deploy/example-cr.yaml`](deploy/example-cr.yaml). Def
 | `writerIsAlsoReader` | `false` | Also list the writer in the default reader group while healthy readers exist. |
 | `dropOldWriterConnections` | `false` | After a failover, disconnect clients still on the old writer (`KILL_CLIENT`). |
 | `bluegreen.enabled` | `true` | Track Blue/Green deployments of this cluster. |
-| `bluegreen.switchTimeout` | `2m` | Time allowed for a switchover. Before the IP switch, expiry keeps blue; after it, writes resume and `HandoverStalled` is reported until the original names return. |
+| `bluegreen.switchTimeout` | `2m` | Before the IP switch, expiry keeps blue. After the IP switch, writes resume. Once the original names are published, expiry skips waiting for Agent Acks, but the operator still checks the instance names and switchover completion. |
 | `bluegreen.switchResumeTimeout` | `30s` | Longest time writes stay paused before `RESUME`. |
 | `bluegreen.suspendBlueWriteConnections` | `true` | If green does not accept writes yet when the switchover is detected, pause the writer (`PAUSE`) until it does. Readers are never paused. |
 | `bluegreen.dropBlueConnections` | `true` | After moving to green, disconnect clients still using blue (`KILL_CLIENT`), writer and readers. |
@@ -499,9 +499,11 @@ The writer stays paused for at most `switchResumeTimeout`; if the Manager cannot
 | `imagePullPolicy`, `resources` | — | Applied to the Agent's init container and sidecar. |
 | `logFormat` | `plain` | `plain` or `json`. |
 | `upgradePolicy` | `rollout` | After an approval, `rollout` updates every group at once, `smart` one group at a time (readers first, writer last), `none` never. A wire-contract change always moves one group at a time. |
-| `upgradeWindow` | — | Cron expression that approves upgrades (`0 3 * * *`, `CRON_TZ=Asia/Seoul 0 3 * * *`, `@daily`; `@every` is rejected). Empty means one approval each time a Manager becomes leader. |
+| `upgradeWindow` | — | Cron expression that approves upgrades (`0 3 * * *`, `CRON_TZ=Asia/Seoul 0 3 * * *`, `@daily`). Invalid schedules, including a time zone without a schedule or `@every`, produce a warning and grant no approval. Empty means one approval each time a Manager becomes leader. |
 | `selfResumeAfter` | `1m` | The Agent sends `RESUME` on its own if a pause lasts this long. Must exceed `bluegreen.switchResumeTimeout`. |
 | `podReclaimTimeout` | `5m` | A Pod that has not acknowledged the current configuration for this long is deleted. |
+
+During a wire-contract upgrade, the Manager keeps each group's published configuration and generation if the current key already exists. A Manager that cannot decode the approved configuration pauses the upgrade and preserves the original data. Restore a compatible Manager to continue.
 
 ### Secrets
 
