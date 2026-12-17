@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	agentclient "github.com/case-88/pgbouncer-aurora-operator/internal/agent"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 )
 
@@ -127,7 +128,7 @@ func TestManagerManifestIsRestrictedAndSpread(t *testing.T) {
 	}
 }
 
-// Agent ServiceAccount 는 자기 Pod 의 pgbouncer-aurora.io/ annotation 만 바꿀 수 있다.
+// Agent ServiceAccount의 ConfigMap watch와 자기 Pod의 annotation patch를 실제 권한으로 확인한다.
 func TestAgentPodPatchPolicy(t *testing.T) {
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		t.Skip("KUBEBUILDER_ASSETS 가 없다")
@@ -245,6 +246,43 @@ func TestAgentPodPatchPolicy(t *testing.T) {
 	if _, err := admin.CoreV1().Pods(ns).Patch(ctx, "other", k8stypes.MergePatchType, []byte(`{"metadata":{"labels":{"x":"y"}}}`), metav1.PatchOptions{}); err != nil {
 		t.Errorf("관리자 patch 가 거부됐다: %v", err)
 	}
+
+	t.Run("watch group configuration", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		cms := admin.CoreV1().ConfigMaps(ns)
+		cm, err := cms.Create(ctx, &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "orders-reader"},
+			Data:       map[string]string{"key": "initial"},
+		}, metav1.CreateOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		k, err := agentclient.NewClientKube(agentCfg, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var events []string
+		err = k.WatchConfigMap(ctx, ns, cm.Name, func(data map[string]string) {
+			events = append(events, data["key"])
+			switch len(events) {
+			case 1:
+				cm.Data["key"] = "updated"
+				if _, err := cms.Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			case 2:
+				if err := cms.Delete(ctx, cm.Name, metav1.DeleteOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			case 3:
+				cancel()
+			}
+		})
+		if err != nil || strings.Join(events, ",") != "initial,updated," {
+			t.Fatalf("watch events=%q err=%v", events, err)
+		}
+	})
 }
 
 func resetAnnotations(ctx context.Context, c kubernetes.Interface, ns, pod string) error {

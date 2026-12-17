@@ -247,7 +247,7 @@ AWS suggests listing individual instances in a host-list for the fastest failove
 
 | Component | Requirement | Notes |
 |---|---|---|
-| Kubernetes | 1.34 | Built with `client-go` v0.34 and `controller-runtime` v0.22; tested against a 1.34.1 API server (envtest). Older versions are untested. |
+| Kubernetes | 1.34 | The Agent uses [streaming lists](https://kubernetes.io/docs/reference/using-api/api-concepts/#streaming-lists) to read the current ConfigMap and subsequent changes on one watch. Keep the API server's `WatchList` feature enabled (the default in 1.34). |
 | Aurora PostgreSQL | `aurora_replica_status()`, `aurora_db_instance_identifier()` | Discovery reads the topology with the first; probes check each instance's identity with the second. |
 | Aurora PostgreSQL, Blue/Green | 17.5, 16.9, 15.13, 14.18, 13.21 or later for `get_blue_green_fast_switchover_metadata()` | With the function, the operator sees a switchover start from SQL, usually before green accepts writes, so writes can be paused before the move. Without it, the switch is detected later from RDS and probes, often after green already accepts writes, and then no pause is needed. AWS documents shorter switchover downtime from 17.7, 16.11, 15.15, 14.20 and 13.23 ([AWS Advanced Wrapper: Blue/Green](https://aws.github.io/aws-advanced-wrapper-docs/rust/using-plugins/blue-green#known-limitation)). |
 | PgBouncer | 1.25.0 or later (tested with 1.25.2) | The Agent checks `SHOW VERSION` and does not acknowledge on older releases, which can report a successful `RELOAD` after failing to load the file. Pin the image by digest. |
@@ -286,7 +286,7 @@ kubectl -n db get pgbounceraurora orders -o jsonpath='{.status.conditions}' | jq
 ```
 
 - **The Manager install** creates the `pgbouncer-aurora-system` namespace, the Manager's RBAC, a two-replica Manager Deployment with leader election (Pod Security Standards `restricted`), and a PodDisruptionBudget that keeps one replica available.
-- **The Agent RBAC** lets the Agent `get`/`watch` ConfigMaps and `get`/`patch` Pods in its namespace. It cannot read Secrets through the API.
+- **The Agent RBAC** lets the Agent `watch` ConfigMaps and `get`/`patch` Pods in its namespace. It cannot read Secrets through the API. When upgrading, keep ConfigMap `get` permission until all older Agents have been replaced.
 - **Connect applications** to `<cr>-writer` for writes and `<cr>-reader` for reads (port `spec.services.*.port`, default `6432`), for example `postgresql://orders-writer.db.svc.cluster.local:6432/app`.
 
 **Optional: restrict Agent Pod patches.** RBAC lets the Agent patch any Pod in its namespace. `deploy/agent-admission-policy.yaml` (Kubernetes 1.30+) limits it to `pgbouncer-aurora.io/` annotations on its own Pod, which it identifies from the Pod name that the API server attaches to Pod-bound tokens such as the default projected token. With a legacy Secret token or a manually issued token, every Agent patch is denied and no Pod can record its Ack. After `kubectl apply -f deploy/agent-admission-policy.yaml`, confirm that each Agent Pod's `pgbouncer-aurora.io/ack` annotation keeps updating.

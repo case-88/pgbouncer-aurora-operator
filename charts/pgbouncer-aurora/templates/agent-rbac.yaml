@@ -20,7 +20,7 @@ rules:
   # Its group's ConfigMap only. ConfigMap names follow the CR name, so resourceNames cannot narrow this.
   - apiGroups: [""]
     resources: ["configmaps"]
-    verbs: ["get", "watch"]
+    verbs: ["watch"]
   # Its own Pod's annotations. agentAdmissionPolicy in the operator chart narrows patch to exactly that.
   - apiGroups: [""]
     resources: ["pods"]

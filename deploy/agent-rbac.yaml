@@ -14,7 +14,7 @@ rules:
   # 자기 역할 ConfigMap 만 읽는다. list 는 없다(1차). 이름은 CR 이름으로 정해지므로 resourceNames 로 좁히지 못한다.
   - apiGroups: [""]
     resources: ["configmaps"]
-    verbs: ["get", "watch"]
+    verbs: ["watch"]
   # 자기 Pod 의 annotation 만 쓴다.
   - apiGroups: [""]
     resources: ["pods"]
