@@ -258,6 +258,12 @@ func TestAgentPodPatchPolicy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// Role이 먼저 갱신돼도 이전 Agent는 GET으로 설정을 읽을 수 있어야 한다.
+		legacy := kubernetes.NewForConfigOrDie(agentCfg)
+		current, err := legacy.CoreV1().ConfigMaps(ns).Get(ctx, cm.Name, metav1.GetOptions{})
+		if err != nil || current.Data["key"] != "initial" {
+			t.Fatalf("legacy Agent could not read the initial configuration: %v", err)
+		}
 		k, err := agentclient.NewClientKube(agentCfg, nil)
 		if err != nil {
 			t.Fatal(err)

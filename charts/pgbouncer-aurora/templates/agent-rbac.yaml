@@ -17,10 +17,10 @@ metadata:
   labels:
     {{- include "pgbouncer-aurora.labels" . | nindent 4 }}
 rules:
-  # Its group's ConfigMap only. ConfigMap names follow the CR name, so resourceNames cannot narrow this.
+  # Older Agents need get to reconnect while they wait for rollout approval.
   - apiGroups: [""]
     resources: ["configmaps"]
-    verbs: ["watch"]
+    verbs: ["get", "watch"]
   # Its own Pod's annotations. agentAdmissionPolicy in the operator chart narrows patch to exactly that.
   - apiGroups: [""]
     resources: ["pods"]

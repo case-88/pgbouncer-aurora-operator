@@ -286,7 +286,7 @@ kubectl -n db get pgbounceraurora orders -o jsonpath='{.status.conditions}' | jq
 ```
 
 - **The Manager install** creates the `pgbouncer-aurora-system` namespace, the Manager's RBAC, a two-replica Manager Deployment with leader election (Pod Security Standards `restricted`), and a PodDisruptionBudget that keeps one replica available.
-- **The Agent RBAC** lets the Agent `watch` ConfigMaps and `get`/`patch` Pods in its namespace. It cannot read Secrets through the API. When upgrading, keep ConfigMap `get` permission until all older Agents have been replaced.
+- **The Agent RBAC** allows `get`/`watch` on ConfigMaps and `get`/`patch` on Pods in its namespace. The Agent uses only `watch` for ConfigMaps. The Role keeps `get` so older Agents can reconnect while awaiting rollout. The Agent cannot read Secrets through the API.
 - **Connect applications** to `<cr>-writer` for writes and `<cr>-reader` for reads (port `spec.services.*.port`, default `6432`), for example `postgresql://orders-writer.db.svc.cluster.local:6432/app`.
 
 **Optional: restrict Agent Pod patches.** RBAC lets the Agent patch any Pod in its namespace. `deploy/agent-admission-policy.yaml` (Kubernetes 1.30+) limits it to `pgbouncer-aurora.io/` annotations on its own Pod, which it identifies from the Pod name that the API server attaches to Pod-bound tokens such as the default projected token. With a legacy Secret token or a manually issued token, every Agent patch is denied and no Pod can record its Ack. After `kubectl apply -f deploy/agent-admission-policy.yaml`, confirm that each Agent Pod's `pgbouncer-aurora.io/ack` annotation keeps updating.
