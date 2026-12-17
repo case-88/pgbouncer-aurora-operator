@@ -25,31 +25,42 @@ import (
 // patch 는 읽은 resourceVersion 을 조건으로 건다. 그사이 Pod 가 바뀌었으면(새 리더의 판정 포함) 409 로 그 tick 을
 // 끝내고 다음 tick 이 새 값을 읽어 다시 판단한다. 낡은 판단이 남의 새 쓰기를 덮지 않는다.
 func (e Executor) patchTraffic(ctx context.Context, in RenderInput, traffic map[control.PgBouncerGroup]bool) error {
-	for _, g := range control.SortedGroups(traffic) {
-		if g.Role != control.RoleReader {
-			continue
-		}
-		want := "false"
-		if traffic[g] {
-			want = "true"
-		}
-		var pods corev1.PodList
-		if err := e.Client.List(ctx, &pods, client.InNamespace(in.CR.Namespace), client.MatchingLabels{
-			LabelName: AppName, LabelCR: in.CR.Name, LabelGroup: g.String(),
-		}); err != nil {
-			return fmt.Errorf("list pods %s: %w", g, err)
-		}
-		prefix := control.GroupName(in.CR.Name, g) + "-"
-		for i := range pods.Items {
-			p := &pods.Items[i]
-			if p.DeletionTimestamp != nil || p.Labels[LabelTraffic] == want || !ownedByReplicaSet(p, prefix) {
+	// 그룹 이름순으로 기존 그룹부터 닫으면 대표 Service의 endpoint가 잠시 0개가 된다.
+	groups := control.SortedGroups(traffic)
+	for _, enable := range []bool{true, false} {
+		for _, g := range groups {
+			if g.Role != control.RoleReader || traffic[g] != enable {
 				continue
 			}
-			before := p.DeepCopy()
-			p.Labels[LabelTraffic] = want
-			if err := e.Client.Patch(ctx, p, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil && !apierrors.IsNotFound(err) {
-				return fmt.Errorf("patch traffic %s/%s: %w", p.Namespace, p.Name, err)
+			if err := e.patchGroupTraffic(ctx, in, g, enable); err != nil {
+				return err
 			}
+		}
+	}
+	return nil
+}
+
+func (e Executor) patchGroupTraffic(ctx context.Context, in RenderInput, g control.PgBouncerGroup, enable bool) error {
+	want := "false"
+	if enable {
+		want = "true"
+	}
+	var pods corev1.PodList
+	if err := e.Client.List(ctx, &pods, client.InNamespace(in.CR.Namespace), client.MatchingLabels{
+		LabelName: AppName, LabelCR: in.CR.Name, LabelGroup: g.String(),
+	}); err != nil {
+		return fmt.Errorf("list pods %s: %w", g, err)
+	}
+	prefix := control.GroupName(in.CR.Name, g) + "-"
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		if p.DeletionTimestamp != nil || p.Labels[LabelTraffic] == want || !ownedByReplicaSet(p, prefix) {
+			continue
+		}
+		before := p.DeepCopy()
+		p.Labels[LabelTraffic] = want
+		if err := e.Client.Patch(ctx, p, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("patch traffic %s/%s: %w", p.Namespace, p.Name, err)
 		}
 	}
 	return nil

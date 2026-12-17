@@ -187,8 +187,9 @@ func podGroup(p *corev1.Pod, rsGroup map[types.UID]control.PgBouncerGroup) (cont
 func podFacts(p *corev1.Pod) control.PodFacts {
 	pf := control.PodFacts{
 		Name: p.Name, UID: string(p.UID), CreatedAt: p.CreationTimestamp.Time,
-		Deleting: p.DeletionTimestamp != nil,
-		Revision: p.Labels[appsv1.DefaultDeploymentUniqueLabelKey],
+		Deleting:   p.DeletionTimestamp != nil,
+		Revision:   p.Labels[appsv1.DefaultDeploymentUniqueLabelKey],
+		TrafficOff: p.Labels[apply.LabelTraffic] == "false",
 	}
 	for _, c := range p.Status.Conditions {
 		if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {

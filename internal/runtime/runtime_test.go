@@ -147,6 +147,35 @@ func TestStatusRoundTrip(t *testing.T) {
 	}
 }
 
+func TestReaderTrafficStatusThroughAPIServer(t *testing.T) {
+	ctx := t.Context()
+	cr := exampleCR(t)
+	cr.Namespace = newNamespace(t, ctx, "runtime-traffic")
+	if err := k8s.Create(ctx, cr); err != nil {
+		t.Fatal(err)
+	}
+	for _, enabled := range []bool{true, false, true} {
+		cr.Status.Report = reportToStatus(control.Report{Groups: map[string]control.GroupReport{
+			"reader-az": {Role: control.RoleReader, Name: "az", Traffic: enabled},
+			"writer":    {Role: control.RoleWriter},
+		}})
+		if err := k8s.Status().Update(ctx, cr); err != nil {
+			t.Fatal(err)
+		}
+		var got v1alpha1.PgBouncerAurora
+		if err := k8s.Get(ctx, client.ObjectKeyFromObject(cr), &got); err != nil {
+			t.Fatal(err)
+		}
+		groups := got.Status.Report.Groups
+		if v := groups["reader-az"].Traffic; v == nil || *v != enabled {
+			t.Fatalf("reader traffic missing or wrong, want %t", enabled)
+		}
+		if groups["writer"].Traffic != nil {
+			t.Fatal("writer must not report a reader traffic gate")
+		}
+	}
+}
+
 func TestConditionMessageTruncated(t *testing.T) {
 	long := strings.Repeat("가", maxConditionMessage) // 3바이트 문자라 바이트 수가 상한을 넘는다
 	st, trimmed := toStatus(control.StatusOut{Conditions: []control.Condition{{Type: "SpecValid", Reason: "Rejected", Message: long}}},

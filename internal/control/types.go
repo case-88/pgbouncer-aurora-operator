@@ -579,6 +579,8 @@ type PodFacts struct {
 	UID       string
 	CreatedAt time.Time
 	Ready     bool
+	// TrafficOff는 operator가 이 Pod를 Service에서 제외한 상태다.
+	TrafficOff bool
 	// Deleting 은 deletionTimestamp 가 있는지다. 삭제 중인 Pod 는 serving 집합에서 빼고, Agent 교체의
 	// "옛 image Pod 가 없다" 판정에도 세지 않는다 — 종료 중인 Pod 는 다시 부팅하지 않는다(§5.11c 5.2).
 	Deleting bool

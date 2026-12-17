@@ -306,16 +306,19 @@ func reportToStatus(r control.Report) *v1alpha1.ReportStatus {
 	if len(r.Groups) > 0 {
 		out.Groups = make(map[string]v1alpha1.GroupReport, len(r.Groups))
 		for k, g := range r.Groups {
-			out.Groups[k] = v1alpha1.GroupReport{
+			group := v1alpha1.GroupReport{
 				Role:          v1alpha1.Role(g.Role),
 				Name:          g.Name,
 				Zone:          g.Zone,
 				Hosts:         cloneStrings(g.Hosts),
-				Traffic:       g.Traffic,
 				TrafficReason: g.TrafficReason,
 				Deployment:    g.Deployment,
 				Service:       g.Service,
 			}
+			if g.Role == control.RoleReader {
+				group.Traffic = new(g.Traffic)
+			}
+			out.Groups[k] = group
 		}
 	}
 	if len(r.Published) > 0 {

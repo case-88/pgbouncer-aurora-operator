@@ -103,13 +103,15 @@ Each `PgBouncerAurora` (`<cr>` below) creates a fixed set of PgBouncer **groups*
 
 If a reader becomes the writer, the operator excludes any additional reader group that still lists it from both the shared and group Services. This applies even when no other reader is available. The default reader group retains its writer fallback.
 
-The operator also excludes groups with no reachable host, unless all eligible groups are unreachable. It changes `pgbouncer-aurora.io/traffic` on running Pods without triggering a rollout. This affects new connections, not existing sessions.
+The operator also excludes groups with no reachable host, unless all eligible groups are unreachable. When switching groups, it enables incoming Pods before disabling outgoing Pods. Kubernetes propagates these changes asynchronously. This affects new connections, not existing sessions.
+
+`status.report.groups.<group>.traffic` shows the reader group's routing decision (`true` or `false`); `trafficReason` explains it. Writer groups have no traffic gate. Check the `pgbouncer-aurora.io/traffic` Pod labels and Service EndpointSlices for the actual routing state.
 
 ### What the operator reacts to
 
 | Event | Response |
 |---|---|
-| **Writer failover** | Publishes the new writer as soon as SQL discovery reports it as the only writer, unless a probe finds it read-only. Reader lists can grow but not shrink until the old writer returns, is confirmed gone, or 30 s pass. With `dropOldWriterConnections`, clients still on the old writer are disconnected after `RELOAD`. |
+| **Writer failover** | Publishes the new writer as soon as SQL discovery reports it as the only writer, unless a probe finds it read-only. If an additional reader group still lists the new writer and has other eligible readers, the operator publishes the replacement list immediately and waits for the excluded Ready Pods to acknowledge it before reopening the group. Other lists can grow but do not shrink until the old writer returns, is confirmed gone, or 30 s pass. With `dropOldWriterConnections`, clients still on the old writer are disconnected after `RELOAD`. |
 | **Reader added** | Joins after `healthyThreshold` successful probes spanning `healthyAfter`. |
 | **Reader removed** | Leaves once SQL discovery no longer reports it. |
 | **Reader failing** | Leaves after `unhealthyThreshold` failed probes spanning `unhealthyAfter`. |

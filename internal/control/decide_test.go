@@ -443,6 +443,34 @@ func TestAdditionalReaderWriterVeto(t *testing.T) {
 	}
 }
 
+func TestMixedReaderGroupReturnsBeforeOldWriter(t *testing.T) {
+	w := failoverWorld()
+	delete(w.health, "orders-1") // 이전 writer는 아직 복귀하지 않았다.
+	d := Decide(w.snapshot())
+	wantCursor(t, d, PhaseSwitch, StepStarted)
+	wantPublish(t, d, analyticsGroup, 2, "orders-3")
+	if d.Traffic[analyticsGroup] {
+		t.Fatal("group still serving the promoted writer")
+	}
+	w.commit(d, false, time.Second)
+	w.acked[writerGroup] = w.published[writerGroup].Generation
+	s := w.snapshot()
+	s.Kubernetes.Groups[analyticsGroup].Pods[0].TrafficOff = true
+	d = Decide(s)
+	wantCursor(t, d, PhaseSwitch, StepDone)
+	if d.Traffic[analyticsGroup] || d.Status.Report.Groups[analyticsGroup.String()].Traffic {
+		t.Fatal("publishing the replacement is not an acknowledgement")
+	}
+	w.commit(d, true, time.Second)
+	s = w.snapshot()
+	s.Kubernetes.Groups[analyticsGroup].Pods[0].TrafficOff = true
+	d = Decide(s)
+	wantCursor(t, d, PhaseSwitch, StepDone)
+	if !d.Traffic[analyticsGroup] {
+		t.Fatal("safe reader group still waiting for the old writer")
+	}
+}
+
 func TestWriterFailoverSequence(t *testing.T) {
 	w := failoverWorld()
 

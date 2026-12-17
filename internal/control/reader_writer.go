@@ -162,6 +162,9 @@ func readerCandidatesExcept(t Tick, g PgBouncerGroup, skip string) (hosts []stri
 			continue
 		}
 		mh, known := ev.Health[id]
+		if g != defaultReaderGroup && mh.Known && mh.Reachable && !mh.ReadOnly && !mh.InRecovery {
+			continue // probe가 discovery보다 먼저 승격을 확인했다.
+		}
 		if !known {
 			if !inHosts(cur, host) {
 				continue
@@ -294,6 +297,20 @@ func writerPublication(t Tick) Publication {
 	return stablePublication(t, writerGroup, append([]string(nil), cur.Hosts...))
 }
 
+// 차단한 Pod에 승격 전 목록이 남아 있으면 ConfigMap만 바뀌어도 다시 열면 안 된다.
+func (ev *Evidence) waitingForReaderReload(g PgBouncerGroup) bool {
+	cur := ev.Published[g]
+	if g == defaultReaderGroup || cur == nil || cur.Broken {
+		return false
+	}
+	for _, pod := range ev.Serving[g] {
+		if pod.TrafficOff && pod.Ready && (pod.AckState != AckOK || pod.AckGeneration != cur.Generation) {
+			return true
+		}
+	}
+	return false
+}
+
 // trafficVerdicts 는 reader 그룹별 traffic 게이트 판정이다(4.10).
 // 모든 reader 그룹이 false 면 도달성 때문에 꺼진 그룹만 다시 연다(D-93).
 func trafficVerdicts(t Tick, groups []PgBouncerGroup) (verdicts map[PgBouncerGroup]bool, allBad bool) {
@@ -305,7 +322,7 @@ func trafficVerdicts(t Tick, groups []PgBouncerGroup) (verdicts map[PgBouncerGro
 			continue
 		}
 		readers++
-		v := t.Evidence.Traffic[g]
+		v := t.Evidence.Traffic[g] && !t.Evidence.waitingForReaderReload(g)
 		verdicts[g] = v
 		if v {
 			allBad = false
@@ -316,7 +333,7 @@ func trafficVerdicts(t Tick, groups []PgBouncerGroup) (verdicts map[PgBouncerGro
 	}
 	if allBad {
 		for g := range verdicts {
-			verdicts[g] = !t.Evidence.writerBlocked[g]
+			verdicts[g] = !t.Evidence.writerBlocked[g] && !t.Evidence.waitingForReaderReload(g)
 		}
 	}
 	return verdicts, allBad
@@ -454,6 +471,17 @@ func newWriterWindow(t Tick, d *Decision, host string) *Cursor {
 		Published: map[PgBouncerGroup]Receipt{writerGroup: receiptOf(wpub)},
 	}
 	d.Publish[writerGroup] = wpub
+	// 추가 그룹은 writer를 포함한 동안 닫힌다. 다른 reader가 있으면 이전 writer의
+	// 복귀를 기다리지 않고 같은 tick에 안전한 목록을 게시한다.
+	for g := range ev.writerBlocked {
+		hosts, _, ok := readerCandidatesExcept(t, g, memberByHost(ev, old))
+		if !ok {
+			continue
+		}
+		pub := stablePublication(t, g, hosts)
+		pay.Published[g] = receiptOf(pub)
+		d.Publish[g] = pub
+	}
 	if _, inSpec := readerOptions(t.Options, defaultReaderGroup); inSpec && ev.Published[defaultReaderGroup] == nil {
 		rpub := numbered(t, defaultReaderGroup, Publication{
 			Hosts: []string{host}, Port: int32(ev.Port), Mode: ModeReload, ServerTLSMode: tlsOverride(t),
@@ -609,15 +637,14 @@ func replayReaders(t Tick, d *Decision, w *WriterChangePayload) {
 	}
 }
 
-// windowReaders 는 Switch/Done 창 안의 reader 게시다(5.3). 목록을 줄이지 않고, 길어질 때만 게시한다.
-// Switch/Started 가 고정한 fallback Receipt 가 있는 그룹은 그 Receipt 를 기준 목록으로 삼는다.
+// windowReaders 는 Switch/Done 창 안의 reader 게시다. 승격된 writer 제거 외에는 목록을 늘리기만 한다.
 func windowReaders(t Tick, d *Decision, w *WriterChangePayload) {
 	ev := t.Evidence
 	for _, rg := range t.Options.ReaderGroups {
 		g := PgBouncerGroup{Role: RoleReader, Name: rg.Name}
 		cur := ev.Published[g]
-		// fallback Receipt 는 아직 게시되지 않았을 때만 재생한다. 게시된 뒤에는 목록을 줄이지 않는 규칙만 탄다.
-		if r, ok := w.Published[g]; ok && cur == nil {
+		// writer 게시만 성공한 경우에도 reader 목록에서 승격된 host를 빼는 게시를 재시도한다.
+		if r, ok := w.Published[g]; ok && (cur == nil || ev.writerBlocked[g]) {
 			pub := replay(t, g, r)
 			d.Publish[g] = pub
 			r.Generation = pub.Generation

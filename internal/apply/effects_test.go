@@ -66,6 +66,53 @@ func replicaSetPod(t *testing.T, cr *v1alpha1.PgBouncerAurora, g control.PgBounc
 	return p
 }
 
+func TestTrafficHandoffKeepsASelectedPod(t *testing.T) {
+	ctx := t.Context()
+	cr := createCR(t)
+	cr.Spec.PgBouncer.AdditionalReaders = map[string]v1alpha1.AdditionalReaderSpec{"analytics": {InReaderService: true}}
+	in, rejects := Merge(cr)
+	if len(rejects) != 0 {
+		t.Fatal(rejects)
+	}
+	e := Executor{Client: k8s, Clock: clocktest.New(time.Now())}
+	converge(t, e, in, writerG, readerG, analyticsG)
+	first := replicaSetPod(t, cr, readerG, "orders-reader-abc-1")
+	second := replicaSetPod(t, cr, analyticsG, "orders-reader-analytics-abc-1")
+	if err := e.patchTraffic(ctx, in, map[control.PgBouncerGroup]bool{analyticsG: false}); err != nil {
+		t.Fatal(err)
+	}
+	selector := client.MatchingLabels(ReaderService(in).Spec.Selector)
+	selected := func() []corev1.Pod {
+		t.Helper()
+		var list corev1.PodList
+		if err := k8s.List(ctx, &list, client.InNamespace(cr.Namespace), selector); err != nil {
+			t.Fatal(err)
+		}
+		return list.Items
+	}
+	e.Client = interceptor.NewClient(k8s, interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if err := c.Patch(ctx, obj, patch, opts...); err != nil {
+				return err
+			}
+			if len(selected()) == 0 {
+				t.Fatalf("shared reader Service lost all pods after patching %s", obj.GetName())
+			}
+			return nil
+		},
+	})
+	for _, target := range []string{second.Name, first.Name} {
+		if err := e.patchTraffic(ctx, in, map[control.PgBouncerGroup]bool{
+			readerG: target == first.Name, analyticsG: target == second.Name,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if pods := selected(); len(pods) != 1 || pods[0].Name != target {
+			t.Fatalf("expected only %s after handoff", target)
+		}
+	}
+}
+
 func TestTrafficPatchesOnlyLivePods(t *testing.T) {
 	ctx := context.Background()
 	cr := createCR(t)
