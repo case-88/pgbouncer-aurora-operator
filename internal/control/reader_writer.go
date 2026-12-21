@@ -417,8 +417,8 @@ func readerList(t Tick, g PgBouncerGroup, skip string) (hosts []string, ok bool)
 	return rest, true
 }
 
-// noReader 는 추가 그룹 g 에 넣을 reader 가 확실히 없는지다. 모름(writer 미확정, AZ 자료 없음, endpoint 이름 없음,
-// Blue/Green 전환 중의 임시 이름)은 아니다.
+// noReader 는 추가 그룹 g 에 넣을 reader 가 확실히 없는지다. 모름(writer 미확정, AZ 자료 없음, Blue/Green 전환 중의
+// 임시 이름)은 아니다.
 func noReader(t Tick, g PgBouncerGroup) bool {
 	ev := t.Evidence
 	if g == defaultReaderGroup || ev.WriterState != WriterPresent || ev.Port == 0 || activeBlueGreen(t.Cursor) != nil {
@@ -427,11 +427,6 @@ func noReader(t Tick, g PgBouncerGroup) bool {
 	ids, ok := selectMembers(t, g)
 	if !ok {
 		return false
-	}
-	for _, id := range ids {
-		if ev.Endpoints[id] == "" {
-			return false
-		}
 	}
 	eligible, _ := splitReaders(t, g, ids, "")
 	return len(eligible) == 0

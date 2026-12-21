@@ -598,20 +598,6 @@ func TestUnknownCandidatesDropOnlyTheWriter(t *testing.T) {
 	}
 }
 
-// writer 가 확정되지 않은 회차에도 조건에 맞는 reader 가 없는 추가 그룹은 Service 에서 뺀다.
-func TestUnmatchedGroupLeavesServiceWithoutWriter(t *testing.T) {
-	w := stableWorld()
-	w.groups = append(w.groups, ReaderGroupOptions{Name: "analytics", Include: []string{"orders-9"}})
-	w.published[analyticsGroup], w.acked[analyticsGroup] = pubf(1, "orders-3"), 1
-	s := w.snapshot()
-	src := s.Discovery[observation.LaneSource]
-	src.Current.Topology.Writer, src.Current.Topology.WriterCount = "", 0
-	s.Discovery[observation.LaneSource] = src
-	if d := Decide(s); d.Traffic[analyticsGroup] || !d.Traffic[defaultReaderGroup] {
-		t.Fatalf("traffic = %v", d.Traffic)
-	}
-}
-
 // Contract 전환이 아직 오지 않은 그룹(현행 key 없음, 옛 key 만 있음)의 traffic label 은 건드리지 않는다. 다른 그룹이
 // 먼저 새 key 를 받아도 그 그룹을 Service 에서 빼거나, writer 를 가리키던 그룹을 다시 넣지 않는다.
 func TestTrafficLeavesGroupsWithoutCurrentKey(t *testing.T) {
@@ -628,24 +614,6 @@ func TestTrafficLeavesGroupsWithoutCurrentKey(t *testing.T) {
 	}
 	if why := d.Status.Report.Groups[azGroup.String()].TrafficReason; !strings.Contains(why, "cutover has not reached") {
 		t.Fatalf("traffic reason = %q", why)
-	}
-}
-
-// endpoint 이름을 모르는 reader 는 "reader 없음"이 아니다. 그 그룹을 닫힌 목록으로 고정하지 않는다.
-func TestNoReaderNeedsEndpointNames(t *testing.T) {
-	w := stableWorld()
-	w.groups = append(w.groups, ReaderGroupOptions{Name: "az", Include: []string{"orders-3"}})
-	tickOf := func(s Snapshot) Tick {
-		return Tick{Now: s.Now, ContractVersion: s.ContractVersion, Options: s.Options, Timing: s.Timing, Evidence: refine(s)}
-	}
-	s := w.snapshot()
-	delete(s.Discovery[observation.LaneSource].Current.Topology.Endpoints, "orders-3")
-	if noReader(tickOf(s), azGroup) {
-		t.Fatal("a reader without an endpoint name was taken as no reader")
-	}
-	w.groups[len(w.groups)-1].Include = []string{"orders-9"}
-	if !noReader(tickOf(w.snapshot()), azGroup) {
-		t.Fatal("a group no reader matches must count as no reader")
 	}
 }
 

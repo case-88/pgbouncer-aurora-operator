@@ -633,8 +633,9 @@ func refineTraffic(s Snapshot, ev *Evidence) {
 			bgNames = map[string]bool{}
 		}
 	}
-	// 그룹 조건은 평상시에만 묻는다. 전환 중에는 green 의 임시 이름이 include·exclude 와 어긋난다.
-	matchable := bgNames == nil
+	// 그룹 조건은 writer 가 확정된 평상시에만 묻는다. writer 가 정해지지 않은 회차에는 역할이 바뀌는 멤버가 어느
+	// 목록에도 없을 수 있다. 전환 중에는 green 의 임시 이름이 include·exclude 와 어긋난다.
+	matchable := bgNames == nil && ev.WriterState == WriterPresent
 	var sel Tick
 	if matchable {
 		sel = Tick{Options: s.Options, Evidence: *ev}
