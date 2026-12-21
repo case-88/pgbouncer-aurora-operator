@@ -631,6 +631,28 @@ func TestDialAfterRestartTriesDiskWhenSavedCredentialIsRejected(t *testing.T) {
 	}
 }
 
+// 이 프로세스가 기억한 자격이 거절되고 디스크 userlist 의 자격이 통하면 기억을 그 자격으로 바꾼다. 다음 Dial 이
+// 거절될 자격을 다시 시도하지 않게 한다.
+func TestDialReplacesRejectedMemoryWithDiskCredential(t *testing.T) {
+	dir := t.TempDir()
+	userlist := filepath.Join(dir, "userlist.txt")
+	if err := os.WriteFile(userlist, []byte(`"pgba_admin" "p2"`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b := startBouncer(t, userlist)
+	d := &SocketDialer{Dir: b.dir, Port: b.port, Userlist: userlist, Timeout: time.Second,
+		Secrets: func() (Secrets, error) { return Secrets{AdminUser: "pgba_admin", AdminPassword: "p3"}, nil }}
+	d.accepted = adminCred{user: "pgba_admin", password: "p1"}
+	a, err := d.Dial(context.Background())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	a.Close()
+	if want := (adminCred{user: "pgba_admin", password: "p2"}); d.accepted != want {
+		t.Fatalf("remembered %+v, want the disk credential", d.accepted)
+	}
+}
+
 // admin-accepted 를 쓰지 못해도 Dial 은 성공한다. 그 파일은 재시작 뒤의 복구 수단일 뿐이다.
 func TestDialSucceedsWhenAcceptedCredentialCannotBeSaved(t *testing.T) {
 	dir := t.TempDir()

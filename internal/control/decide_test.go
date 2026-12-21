@@ -486,6 +486,10 @@ func TestWriterFallbackHoldsUntilWriterIsConfirmedDown(t *testing.T) {
 	// unhealthy 가 확정되면 reader 전부로 내려간다.
 	w.health["orders-1"] = down
 	wantPublish(t, Decide(w.snapshot()), defaultReaderGroup, 6, "orders-2", "orders-3")
+	// writer 가 읽기 전용이나 복구 중으로 확인되면 게시 중이어도 바로 옮긴다.
+	w = fallback()
+	w.health["orders-1"] = up(true)
+	wantPublish(t, Decide(w.snapshot()), defaultReaderGroup, 6, "orders-2", "orders-3")
 
 	// reader 목록을 게시 중이면 방향이 반대다. writer 를 모르면 현행을 두고, 닿지 않으면 reader 전부를 게시한다.
 	w = stableWorld()
@@ -560,6 +564,91 @@ func TestWriterFallbackFollowsFailoverInsideWindow(t *testing.T) {
 	t.Fatal("the default group kept pointing at the old writer inside the window")
 }
 
+// reader 가 하나뿐인 클러스터(2-node)에서도 같다. 이전 writer 는 창 안에서 후보가 아니므로 남은 후보는 새 writer 뿐이다.
+func TestWriterFallbackFollowsTwoNodeFailoverInsideWindow(t *testing.T) {
+	w := stableWorld()
+	down := probeState{steadySince: t0.Add(-time.Minute)}
+	w.published[defaultReaderGroup], w.acked[defaultReaderGroup] = pubf(5, "orders-1"), 5
+	w.writer, w.readers = "orders-2", []string{"orders-1"}
+	w.health = map[string]probeState{"orders-1": down, "orders-2": up(false)}
+	for i := range 3 {
+		d := Decide(w.snapshot())
+		if p, ok := d.Publish[defaultReaderGroup]; ok && sameHosts(p.Hosts, []string{host("orders-2")}) {
+			if !d.Status.Transition.Active() {
+				t.Fatalf("tick %d: the list moved only after the window closed", i)
+			}
+			return
+		}
+		w.commit(d, true, time.Second)
+	}
+	t.Fatal("the default group kept pointing at the old writer inside the window")
+}
+
+// 후보를 모르는 tick(zone 그룹인데 RDS 자료가 없음)에 writer 가 목록에 남으면 writer 만 뺀다. 같은 목록의 reader 까지
+// 끊으며 그룹을 닫지 않는다.
+func TestUnknownCandidatesDropOnlyTheWriter(t *testing.T) {
+	w := stableWorld()
+	w.groups = append(w.groups, ReaderGroupOptions{Name: "az", Zone: "zone-a"})
+	w.published[azGroup], w.acked[azGroup] = pubf(6, "orders-1", "orders-3"), 6
+	d := Decide(w.snapshot())
+	wantPublish(t, d, azGroup, 7, "orders-3")
+	w.commit(d, true, time.Second)
+	if _, ok := Decide(w.snapshot()).Publish[azGroup]; ok {
+		t.Fatal("the list changed again without new facts")
+	}
+}
+
+// writer 가 확정되지 않은 회차에도 조건에 맞는 reader 가 없는 추가 그룹은 Service 에서 뺀다.
+func TestUnmatchedGroupLeavesServiceWithoutWriter(t *testing.T) {
+	w := stableWorld()
+	w.groups = append(w.groups, ReaderGroupOptions{Name: "analytics", Include: []string{"orders-9"}})
+	w.published[analyticsGroup], w.acked[analyticsGroup] = pubf(1, "orders-3"), 1
+	s := w.snapshot()
+	src := s.Discovery[observation.LaneSource]
+	src.Current.Topology.Writer, src.Current.Topology.WriterCount = "", 0
+	s.Discovery[observation.LaneSource] = src
+	if d := Decide(s); d.Traffic[analyticsGroup] || !d.Traffic[defaultReaderGroup] {
+		t.Fatalf("traffic = %v", d.Traffic)
+	}
+}
+
+// Contract 전환이 아직 오지 않은 그룹(현행 key 없음, 옛 key 만 있음)의 traffic label 은 건드리지 않는다. 다른 그룹이
+// 먼저 새 key 를 받아도 그 그룹을 Service 에서 빼거나, writer 를 가리키던 그룹을 다시 넣지 않는다.
+func TestTrafficLeavesGroupsWithoutCurrentKey(t *testing.T) {
+	w := stableWorld()
+	w.groups = append(w.groups, ReaderGroupOptions{Name: "az"})
+	delete(w.published, azGroup)
+	s := w.snapshot()
+	gf := s.Kubernetes.Groups[azGroup]
+	gf.ConfigMap = &ConfigMapFacts{Retained: map[int32]struct{}{s.ContractVersion + 1: {}}}
+	s.Kubernetes.Groups[azGroup] = gf
+	d := Decide(s)
+	if _, ok := d.Traffic[azGroup]; ok || !d.Traffic[defaultReaderGroup] {
+		t.Fatalf("traffic = %v", d.Traffic)
+	}
+	if why := d.Status.Report.Groups[azGroup.String()].TrafficReason; !strings.Contains(why, "cutover has not reached") {
+		t.Fatalf("traffic reason = %q", why)
+	}
+}
+
+// endpoint 이름을 모르는 reader 는 "reader 없음"이 아니다. 그 그룹을 닫힌 목록으로 고정하지 않는다.
+func TestNoReaderNeedsEndpointNames(t *testing.T) {
+	w := stableWorld()
+	w.groups = append(w.groups, ReaderGroupOptions{Name: "az", Include: []string{"orders-3"}})
+	tickOf := func(s Snapshot) Tick {
+		return Tick{Now: s.Now, ContractVersion: s.ContractVersion, Options: s.Options, Timing: s.Timing, Evidence: refine(s)}
+	}
+	s := w.snapshot()
+	delete(s.Discovery[observation.LaneSource].Current.Topology.Endpoints, "orders-3")
+	if noReader(tickOf(s), azGroup) {
+		t.Fatal("a reader without an endpoint name was taken as no reader")
+	}
+	w.groups[len(w.groups)-1].Include = []string{"orders-9"}
+	if !noReader(tickOf(w.snapshot()), azGroup) {
+		t.Fatal("a group no reader matches must count as no reader")
+	}
+}
+
 // 마지막 discovery 가 실패한 tick 에는 writer 창을 열 수 없다. 그 전의 성공값이 다른 writer 를 가리켜도 reader 쪽만 옮기지 않는다.
 func TestStaleWriterChangeKeepsReaders(t *testing.T) {
 	w := stableWorld()
@@ -597,8 +686,8 @@ func TestNoZoneMatchPolicy(t *testing.T) {
 	// AZ를 아직 모르는 reader가 있으면 그 zone일 수 있으므로 넓히지 않는다.
 	w.readers = append(w.readers, "orders-5")
 	w.health["orders-5"] = up(true)
-	if p := Decide(w.snapshot()).Publish[azGroup]; len(p.Hosts) != 0 {
-		t.Fatalf("anyZone widened while a reader's zone is unknown: %+v", p)
+	if p, ok := Decide(w.snapshot()).Publish[azGroup]; !ok || len(p.Hosts) != 0 {
+		t.Fatalf("anyZone widened while a reader's zone is unknown, or the writer stayed listed: ok=%v %+v", ok, p)
 	}
 	w.readers = w.readers[:len(w.readers)-1]
 	d = Decide(w.snapshot())
@@ -804,6 +893,11 @@ func TestClosedGroupWaitsForContractCutover(t *testing.T) {
 	}
 	if p := fixed[writerGroup]; !sameHosts(p.Hosts, []string{host("orders-2")}) {
 		t.Fatalf("writer cutover target = %+v", p)
+	}
+	// 후보를 모르면(AZ 자료 없음) 닫힌 목록으로 고정하지 않고 cutover 를 미룬다.
+	tick.Options.ReaderGroups = []ReaderGroupOptions{{Name: "az", Zone: "zone-a"}}
+	if fixed, ok := cutoverDesired(tick, s.Kubernetes); ok {
+		t.Fatalf("cutover fixed a group whose readers are unknown: %+v", fixed)
 	}
 }
 

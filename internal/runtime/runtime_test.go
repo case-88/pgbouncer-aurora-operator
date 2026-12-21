@@ -189,15 +189,16 @@ func TestConditionMessageTruncated(t *testing.T) {
 }
 
 func TestCutoverOtherContractKeepsRaw(t *testing.T) {
+	raw := fmt.Sprintf(`{"contractVersion":%d}`, contract.Version+1)
 	prev := v1alpha1.PgBouncerAuroraStatus{Collect: &v1alpha1.CollectStatus{AgentRollout: &v1alpha1.AgentRollout{
-		ApprovalID: "a1", TargetContract: contract.Version + 1, CutoverDesired: map[string]string{"writer": `{"contractVersion":2}`},
+		ApprovalID: "a1", TargetContract: contract.Version + 1, CutoverDesired: map[string]string{"writer": raw},
 	}}}
 	_, col := fromStatus(prev)
 	if col.AgentRollout.CutoverDesired != nil {
 		t.Fatal("other-contract cutover must not be decoded")
 	}
 	st, _ := toStatus(control.StatusOut{Collect: col}, nil, nil, prev, 1, time.Unix(0, 0))
-	if got := st.Collect.AgentRollout.CutoverDesired["writer"]; got != `{"contractVersion":2}` {
+	if got := st.Collect.AgentRollout.CutoverDesired["writer"]; got != raw {
 		t.Fatalf("raw cutover = %q", got)
 	}
 }
@@ -208,7 +209,7 @@ func TestCutoverRemainsFrozenAcrossManagerChange(t *testing.T) {
 		target int32
 		raw    string
 	}{
-		{"foreign", contract.Version + 1, `{"contractVersion":2,"future":true}`},
+		{"foreign", contract.Version + 1, fmt.Sprintf(`{"contractVersion":%d,"future":true}`, contract.Version+1)},
 		{"unreadable", contract.Version, `{"broken":`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -194,6 +194,12 @@ func readerCandidatesExcept(t Tick, g PgBouncerGroup, skip string) (hosts []stri
 	eligible, healthy := splitReaders(t, g, ids, skip)
 	if len(healthy) == 0 {
 		if len(eligible) == 0 {
+			// writer 창 안에서 이전 writer 만 남은 기본 그룹은 writer 만 있는 토폴로지와 같다(2-node failover).
+			if g == defaultReaderGroup && skip != "" {
+				if wh, use, _ := fallbackWriter(ev, cur); use {
+					return []string{wh}, true, true
+				}
+			}
 			return nil, false, false
 		}
 		if g == defaultReaderGroup && t.Options.NoHealthyReader != NoHealthyReaderAllReaders {
@@ -252,13 +258,20 @@ func splitReaders(t Tick, g PgBouncerGroup, ids []string, skip string) (eligible
 // readerRecovery 는 다음 tick 이 복구 임계값을 요구할 reader host 다(그룹별). healthy reader 가 하나도 없는 그룹은 후보
 // 전부를 health 와 무관하게 게시할 수 있다. 그 host 를 다음 tick 에 목록 안으로 보면 첫 성공 하나로 목록이 그 한 대로
 // 줄어든다. 그래서 healthy 가 없던 tick 의 후보는 recovered 가 확정될 때까지 남긴다.
-// Blue/Green 전환이 게시하는 이름은 좌표 신원으로 확인한 것이므로 전환 중에는 비운다. cursor 는 이 tick 이 커밋할 값이다.
+// Blue/Green 전환이 target IP 를 게시한 뒤로는 비운다. 그 뒤 게시되는 이름은 좌표 신원으로 확인한 것이다. 게시 전에는
+// 판단하지 않고 그대로 둔다 — 게시 전에 끝난 전환은 목록을 바꾸지 않는다. cursor 는 이 tick 이 커밋할 값이다.
 func readerRecovery(s Snapshot, t Tick, cursor *Cursor) map[PgBouncerGroup]map[string]bool {
 	ev := t.Evidence
-	if activeBlueGreen(s.Transition) != nil || activeBlueGreen(cursor) != nil {
-		return nil
+	inBG := false
+	for _, c := range []*Cursor{s.Transition, cursor} {
+		if bg := activeBlueGreen(c); bg != nil {
+			if len(bg.TargetIPPublished) > 0 {
+				return nil
+			}
+			inBG = true
+		}
 	}
-	if !ev.KubernetesKnown || ev.WriterState != WriterPresent {
+	if inBG || !ev.KubernetesKnown || ev.WriterState != WriterPresent {
 		return s.ReaderRecovery // 게시 목록이나 역할을 모르는 tick 에는 판단하지 않는다
 	}
 	skip := ""
@@ -372,25 +385,53 @@ func stablePublication(t Tick, g PgBouncerGroup, hosts []string) Publication {
 }
 
 // readerList 는 reader 그룹 g 가 이 tick 에 게시할 목록이다. ok=false 면 현행 게시를 둔다.
-// 후보가 없는 추가 그룹이 writer 를 게시 중이면 빈 목록을 돌려준다. traffic 게이트는 새 접속만 막으므로, 이미 붙은
-// client 와 Service 에서 빠지기 직전에 들어온 접속이 writer 로 가지 않게 PgBouncer 에서 database 를 내린다.
-// 빈 목록은 후보가 다시 생길 때까지 그대로다 — 그때 이 함수가 그 목록을 돌려준다.
+// 추가 그룹의 현행 목록에 writer 나 Blue/Green 이 남긴 IP 가 있으면 후보가 없어도 그 host 를 뺀다. 후보를 모르면
+// 현행 목록에서 그 host 만 빼고, 후보가 확실히 없거나 남는 host 가 없으면 빈 목록으로 그룹을 닫는다. traffic
+// 게이트는 새 접속만 막으므로, 이미 붙은 client 와 Service 에서 빠지기 직전에 들어온 접속이 writer 나 IP 로 가지
+// 않게 PgBouncer 에서 database 를 내린다. 빈 목록은 후보가 다시 생길 때까지 그대로다.
 func readerList(t Tick, g PgBouncerGroup, skip string) (hosts []string, ok bool) {
-	if hosts, _, ok := readerCandidatesExcept(t, g, skip); ok && len(hosts) > 0 {
+	hosts, _, known := readerCandidatesExcept(t, g, skip)
+	if known && len(hosts) > 0 {
 		return hosts, true
 	}
-	return nil, g != defaultReaderGroup && t.Evidence.writerBlocked[g]
+	ev := t.Evidence
+	cur := ev.Published[g]
+	if g == defaultReaderGroup || cur == nil || cur.Broken {
+		return nil, false
+	}
+	var rest []string
+	stale := false
+	for _, h := range cur.Hosts {
+		if ev.isWriterHost(h) || isIPHost(h) {
+			stale = true
+			continue
+		}
+		rest = append(rest, h)
+	}
+	if !stale {
+		return nil, false
+	}
+	if known {
+		return []string{}, true
+	}
+	return rest, true
 }
 
-// noReader 는 추가 그룹 g 에 넣을 reader 가 확실히 없는지다. 모름(writer 미확정, AZ 자료 없음)은 아니다.
+// noReader 는 추가 그룹 g 에 넣을 reader 가 확실히 없는지다. 모름(writer 미확정, AZ 자료 없음, endpoint 이름 없음,
+// Blue/Green 전환 중의 임시 이름)은 아니다.
 func noReader(t Tick, g PgBouncerGroup) bool {
 	ev := t.Evidence
-	if g == defaultReaderGroup || ev.WriterState != WriterPresent || ev.Port == 0 {
+	if g == defaultReaderGroup || ev.WriterState != WriterPresent || ev.Port == 0 || activeBlueGreen(t.Cursor) != nil {
 		return false
 	}
 	ids, ok := selectMembers(t, g)
 	if !ok {
 		return false
+	}
+	for _, id := range ids {
+		if ev.Endpoints[id] == "" {
+			return false
+		}
 	}
 	eligible, _ := splitReaders(t, g, ids, "")
 	return len(eligible) == 0
@@ -444,6 +485,9 @@ func trafficVerdicts(t Tick, groups []PgBouncerGroup) (verdicts map[PgBouncerGro
 	for _, g := range groups {
 		if g.Role != RoleReader {
 			continue
+		}
+		if t.Evidence.Published[g] == nil && len(t.Evidence.RetainedKeys[g]) > 0 {
+			continue // Contract 전환이 아직 이 그룹에 오지 않았다. 판정할 현행 목록이 없으니 label 을 그대로 둔다
 		}
 		readers++
 		v := t.Evidence.Traffic[g] && !t.Evidence.waitingForReaderReload(g)

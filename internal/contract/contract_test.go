@@ -325,6 +325,10 @@ func TestEmptyBackendHostsClosesAReaderGroup(t *testing.T) {
 	if got, err := Decode(raw); err != nil || len(got.BackendHosts) != 0 {
 		t.Fatalf("Decode = %+v, %v", got, err)
 	}
+	d.BackendHosts = nil // nil 도 null 이 아니라 [] 로 나가야 같은 codec 이 다시 읽는다
+	if raw, err := Encode(d); err != nil || !bytes.Contains(raw, []byte(`"backendHosts":[]`)) {
+		t.Fatalf("Encode(nil hosts) = %s, %v", raw, err)
+	}
 	d.Role, d.Group = RoleWriter, "writer"
 	if _, err := Encode(d); err == nil {
 		t.Fatal("a writer group with no backend was accepted")

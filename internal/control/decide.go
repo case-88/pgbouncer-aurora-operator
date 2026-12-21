@@ -341,6 +341,8 @@ func report(s Snapshot, ev Evidence, groups []PgBouncerGroup, gs GateState, verd
 			switch {
 			case !ev.KubernetesKnown:
 				gr.TrafficReason = "kubernetes facts unavailable; traffic labels unchanged"
+			case ev.Published[g] == nil && len(ev.RetainedKeys[g]) > 0:
+				gr.TrafficReason = "contract cutover has not reached this group; traffic labels unchanged"
 			case ev.writerBlocked[g]:
 				gr.TrafficReason = "additional reader group still lists a writer"
 			case ev.closed(g):

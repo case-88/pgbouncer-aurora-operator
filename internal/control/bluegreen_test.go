@@ -2,6 +2,7 @@ package control
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1313,6 +1314,73 @@ func TestBlueGreenOneGroupHandoverFails(t *testing.T) {
 	}
 	if r := d.Publish[defaultReaderGroup]; len(r.Hosts) != 1 || r.Hosts[0] != host("orders-2") {
 		t.Fatalf("the other group keeps its handed-over reader names: %+v", r)
+	}
+	// 전환이 끝나면 그 그룹도 target IP 를 떠난다. 맞는 reader 가 없으면 빈 목록으로 닫힌다.
+	e.status = observation.SwitchCompleted
+	leavesTargetIP(t, e, analytics)
+}
+
+// leavesTargetIP 는 전환이 끝날 때까지 돌린 뒤 g 의 목록에 target IP 와 writer 가 남지 않았는지 본다.
+// 도는 동안 g 에 writer 를 게시한 적이 없어야 한다.
+func leavesTargetIP(t *testing.T, e *bgEnv, g PgBouncerGroup) {
+	t.Helper()
+	writer := host(e.w.writer)
+	ended := 0
+	for i := 0; i < 20 && ended < 3; i++ {
+		d := e.step(t, true)
+		if p, ok := d.Publish[g]; ok && slices.Contains(p.Hosts, writer) {
+			t.Fatalf("tick %d: %s got the writer: %+v", i, g, p)
+		}
+		if c := d.Status.Transition; c == nil || !c.Active() {
+			ended++
+		}
+	}
+	if ended == 0 {
+		t.Fatal("the switchover did not end")
+	}
+	for _, h := range e.w.published[g].Hosts {
+		if isIPHost(h) || h == writer {
+			t.Fatalf("%s still lists %s after the switchover: %+v", g, h, e.w.published[g])
+		}
+	}
+}
+
+// 되돌림도 같다. blue 표준 이름에 맞는 reader 가 없는 추가 그룹은 writer 이름을 받지 않고, 전환이 끝나면 target IP 를 떠난다.
+func TestBlueGreenRollbackLeavesNoGroupOnTargetIP(t *testing.T) {
+	e := newBG()
+	e.w.readers = append(e.w.readers, "orders-4")
+	e.green = []string{"orders-1-green", "orders-2-green", "orders-3-green"}
+	analytics := PgBouncerGroup{Role: RoleReader, Name: "analytics"}
+	e.w.groups = append(e.w.groups, ReaderGroupOptions{Name: "analytics", Include: []string{"orders-3-green"}})
+	e.w.published[analytics] = &PublishedFacts{Generation: 1, Hosts: []string{host("orders-3")}, Port: 5432, Mode: ModeReload, SettingsDigest: "d"}
+	e.w.acked[analytics] = 1
+	twoWayToSwitchDone(t, e)
+	if _, ok := e.w.transition.BlueGreen.TargetIPPublished[analytics]; !ok {
+		t.Fatalf("setup: analytics must have a target IP receipt: %+v", e.w.transition.BlueGreen.TargetIPPublished)
+	}
+	e.tempNames, e.status = true, observation.SwitchFailed
+	leavesTargetIP(t, e, analytics)
+}
+
+// target IP 를 게시하기 전의 전환은 reader 목록을 바꾸지 않는다. 그동안 복구를 기다리던 reader 를 잊으면, 전환이 게시
+// 없이 끝난 다음 tick 에 첫 성공 하나로 목록이 그 한 대로 줄어든다. IP 를 게시한 뒤로는 비운다.
+func TestBlueGreenKeepsReaderRecoveryUntilTargetIPs(t *testing.T) {
+	e := newBG()
+	e.step(t, true)
+	pending := map[PgBouncerGroup]map[string]bool{defaultReaderGroup: {host("orders-3"): true}}
+	e.w.readerRecovery = pending
+	e.status = observation.SwitchInitiated
+	d := e.step(t, true)
+	if c := d.Status.Transition; !c.Active() || len(c.BlueGreen.TargetIPPublished) != 0 {
+		t.Fatalf("setup: %s", phaseOf(d))
+	}
+	if !d.ReaderRecovery[defaultReaderGroup][host("orders-3")] {
+		t.Fatalf("a switchover that published nothing dropped the pending reader: %v", d.ReaderRecovery)
+	}
+	e.status, e.blueLocked = observation.SwitchInProgress, true
+	e.step(t, true)
+	if d = e.step(t, true); phaseOf(d) != "Switch/Done" || len(d.ReaderRecovery) != 0 {
+		t.Fatalf("after the target IPs: %s recovery=%v", phaseOf(d), d.ReaderRecovery)
 	}
 }
 

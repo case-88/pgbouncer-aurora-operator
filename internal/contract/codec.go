@@ -25,10 +25,13 @@ var desiredKeys = []string{
 	"users",
 }
 
-// Encode 는 Desired 를 정규 바이트로 만든다. nil map 은 {} 로 만들고 입력 map 은 복사한다.
+// Encode 는 Desired 를 정규 바이트로 만든다. nil map 은 {}, nil backendHosts 는 [] 로 만들고 입력 map 은 복사한다.
 func Encode(d Desired) ([]byte, error) {
 	if err := validateDesired(d); err != nil {
 		return nil, err
+	}
+	if d.BackendHosts == nil {
+		d.BackendHosts = []string{}
 	}
 	d.Settings = copyMap(d.Settings)
 	d.Databases = copyNested(d.Databases)

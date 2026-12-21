@@ -445,6 +445,24 @@ func TestCutoverDoneTickWithGroupWithoutDeployment(t *testing.T) {
 	}
 }
 
+// 넣을 reader 가 확실히 없는 그룹도 한 번도 게시하지 못했으면 닫힌 목록으로 고정하지 않고 cutover 목표에서 뺀다.
+func TestCutoverSkipsNeverPublishedGroupWithoutReader(t *testing.T) {
+	s := oldContractSnapshot()
+	s.Options.ReaderGroups = append(s.Options.ReaderGroups, ReaderGroupOptions{Name: "az", Include: []string{"orders-9"}})
+	az := GroupFacts{SpecSettingsDigest: "d", Pods: []PodFacts{{Name: "az-a", AckState: AckAbsent}}}
+	setImage(&az, "agent:1.4.0")
+	s.Kubernetes.Groups[azGroup] = az
+	s.Approval = edge("start")
+	d := Decide(s)
+	s = next(s, d)
+	d = Decide(s)
+	if r := d.Status.Collect.AgentRollout; r == nil || len(r.CutoverDesired) != 2 {
+		t.Fatalf("cutover must start without the group: %+v reasons=%v", r, d.Gate.Reasons)
+	} else if _, ok := r.CutoverDesired[azGroup]; ok {
+		t.Fatal("a never-published group without a reader was fixed into the cutover")
+	}
+}
+
 // 한 번도 게시하지 못한 추가 reader 그룹(현행·옛 key 없음, 후보 없음)은 cutover 목표에서 빼고 시작한다. 그 그룹 때문에
 // CR 전체의 cutover 가 얼지 않고, 나머지 그룹이 끝나면 cutover 도 끝난다(D-90).
 func TestCutoverSkipsNeverPublishedReaderGroup(t *testing.T) {
