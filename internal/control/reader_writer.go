@@ -75,7 +75,14 @@ func selectMembers(t Tick, g PgBouncerGroup) (ids []string, ok bool) {
 	}
 	ids = pick(rg.Zone)
 	if len(ids) == 0 && rg.Zone != "" && rg.NoZoneMatch == NoZoneMatchAnyZone {
-		ids = pick("")
+		// AZ를 모르는 후보가 그 zone에 있을 수 있으면 넓히지 않고 현행 목록을 둔다.
+		wide := pick("")
+		for _, id := range wide {
+			if ev.MemberZones[id] == "" {
+				return nil, true
+			}
+		}
+		ids = wide
 	}
 	sort.Strings(ids)
 	return ids, true

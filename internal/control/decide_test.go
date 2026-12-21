@@ -476,6 +476,13 @@ func TestNoZoneMatchPolicy(t *testing.T) {
 	}
 
 	w.groups[len(w.groups)-1].NoZoneMatch = NoZoneMatchAnyZone
+	// AZ를 아직 모르는 reader가 있으면 그 zone일 수 있으므로 넓히지 않는다.
+	w.readers = append(w.readers, "orders-5")
+	w.health["orders-5"] = up(true)
+	if _, ok := Decide(w.snapshot()).Publish[azGroup]; ok {
+		t.Fatal("anyZone widened while a reader's zone is unknown")
+	}
+	w.readers = w.readers[:len(w.readers)-1]
 	d = Decide(w.snapshot())
 	wantPublish(t, d, azGroup, 2, "orders-2")
 	w.commit(d, true, time.Second)
