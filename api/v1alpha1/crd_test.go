@@ -138,7 +138,10 @@ func TestCRDIsAcceptedByAPIServerValidation(t *testing.T) {
 		if f.Description == "" {
 			t.Errorf("%s 의 한 줄 설명이 지워졌다", name)
 		}
-		if d := f.Properties["seccompProfile"].Description; d != "" {
+		sp, ok := f.Properties["seccompProfile"]
+		if !ok {
+			t.Errorf("%s.seccompProfile 이 스키마에 없다", name)
+		} else if d := sp.Description; d != "" {
 			t.Errorf("%s.seccompProfile description survived trim: %q", name, d)
 		}
 	}
@@ -330,17 +333,16 @@ func TestCRDIsAcceptedByAPIServerValidation(t *testing.T) {
 func TestCRDKeepsEphemeralVolumeClaimTemplateMetadata(t *testing.T) {
 	_, structural := schemaOf(t, readCRD(t))
 
-	metadata := map[string]interface{}{
-		"labels":      map[string]interface{}{"team": "db"},
-		"annotations": map[string]interface{}{"note": "scratch"},
-	}
 	obj := loadCR(t, minimalCR)
 	child(t, child(t, obj, "spec"), "pgbouncer")["volumes"] = []interface{}{
 		map[string]interface{}{
 			"name": "scratch",
 			"ephemeral": map[string]interface{}{
 				"volumeClaimTemplate": map[string]interface{}{
-					"metadata": metadata,
+					"metadata": map[string]interface{}{
+						"labels":      map[string]interface{}{"team": "db"},
+						"annotations": map[string]interface{}{"note": "scratch"},
+					},
 					"spec": map[string]interface{}{
 						"accessModes": []interface{}{"ReadWriteOnce"},
 						"resources":   map[string]interface{}{"requests": map[string]interface{}{"storage": "1Gi"}},
@@ -351,6 +353,13 @@ func TestCRDKeepsEphemeralVolumeClaimTemplateMetadata(t *testing.T) {
 	}
 	structuralpruning.Prune(obj, structural, true)
 
+	// pruning 이 상위 맵에서 metadata 키를 통째로 지울 수 있으니 obj 를 다시 따라가 확인한다.
+	vols := child(t, child(t, obj, "spec"), "pgbouncer")["volumes"].([]interface{})
+	tmpl := vols[0].(map[string]interface{})["ephemeral"].(map[string]interface{})["volumeClaimTemplate"].(map[string]interface{})
+	metadata, ok := tmpl["metadata"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("volumeClaimTemplate.metadata 가 pruning 으로 지워졌다: %v", tmpl)
+	}
 	for _, key := range []string{"labels", "annotations"} {
 		if _, ok := metadata[key]; !ok {
 			t.Errorf("volumeClaimTemplate.metadata.%s 가 pruning 으로 지워졌다: %v", key, metadata)
