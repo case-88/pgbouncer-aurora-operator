@@ -459,7 +459,7 @@ A complete example is in [`deploy/example-cr.yaml`](deploy/example-cr.yaml). Def
 | `podDisruptionBudget` | — | One PodDisruptionBudget per group when set. |
 | `writer`, `reader` | — | Per-group overrides (`config`, `replicas`, `resources`, …). `reader.enabled` (default `true`) turns the default reader group on or off. |
 | `additionalReaders.<key>` | — | Up to four extra reader groups: `zone`, `include`, `exclude`, `noZoneMatch`, `inReaderService` (default `false`) and workload overrides. They use the reader group's PgBouncer configuration. Keys are RFC 1123 labels other than `writer` and `reader`. |
-| `additionalReaders.<key>.noZoneMatch` | `exclude` | Requires `zone`. When no reader passes the group's filters, `exclude` keeps the group out of its Services and empties its list if that list holds the writer. `anyZone` picks readers from any zone that pass `include` and `exclude`. While the AZ of any such reader is still unknown, it keeps the current list instead. Keeping a reader in each zone is up to you. |
+| `additionalReaders.<key>.noZoneMatch` | `exclude` | Requires `zone`. When no reader passes the group's filters, `exclude` keeps the group out of its Services and empties its list if that list holds the writer. `anyZone` picks readers from any zone that pass `include` and `exclude`. While the AZ of any such reader is still unknown, it does not widen and only removes the writer from the current list, which empties the list if the writer was its only host. Keeping a reader in each zone is up to you. |
 | `zoneNodeLabel` | `topology.kubernetes.io/zone` | Node label used to place zone-pinned groups. |
 
 ### `spec.services`
