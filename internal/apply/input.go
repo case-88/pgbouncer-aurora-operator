@@ -468,6 +468,7 @@ func SpecFacts(in RenderInput) control.Options {
 		MissingAfter:       orDuration(tp.MissingAfter.Duration, defaultMissingAfter),
 
 		WriterIsAlsoReader:       tp.WriterIsAlsoReader,
+		NoHealthyReader:          control.NoHealthyReader(orString(string(tp.NoHealthyReader), string(control.NoHealthyReaderWriter))),
 		DropOldWriterConnections: tp.DropOldWriterConnections,
 
 		BlueGreenEnabled:            orBool(bg.Enabled, true),
@@ -502,6 +503,7 @@ func SpecFacts(in RenderInput) control.Options {
 			item := s.PgBouncer.AdditionalReaders[g.Name]
 			rg.Include = cloneStrings(item.Include)
 			rg.Exclude = cloneStrings(item.Exclude)
+			rg.NoZoneMatch = control.NoZoneMatch(item.NoZoneMatch)
 		}
 		o.ReaderGroups = append(o.ReaderGroups, rg)
 	}

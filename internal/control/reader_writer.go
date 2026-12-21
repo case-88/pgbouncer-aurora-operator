@@ -30,6 +30,7 @@ func readerOptions(o Options, g PgBouncerGroup) (ReaderGroupOptions, bool) {
 
 // selectMembers 는 그룹 하나의 후보 server_id 목록이다(4.2).
 // 현재 writer 를 빼고, zone 이 있으면 그 AZ 의 멤버만 남기고, include 교집합과 exclude 차집합을 적용한다.
+// zone 까지 통과한 멤버가 없고 NoZoneMatchAnyZone 이면 zone 조건만 빼고 다시 고른다.
 // 아직 health gate 를 지나지 않았다. ok=false 는 zone 을 쓴 그룹인데 RDS AZ 자료가 없다는 뜻이고,
 // 그때 호출한 쪽은 그 그룹의 목록을 새로 만들지 않는다(D-90). 처음 보는 멤버의 Refresh 하한은 zoneRefresh 가 낸다.
 func selectMembers(t Tick, g PgBouncerGroup) (ids []string, ok bool) {
@@ -53,21 +54,28 @@ func selectMembers(t Tick, g PgBouncerGroup) (ids []string, ok bool) {
 		exclude[n] = true
 	}
 	readers := ev.SourceCurrent.Topology.Readers
-	ids = make([]string, 0, len(readers))
-	for _, id := range readers {
-		if id == ev.Writer {
-			continue
+	pick := func(zone string) []string {
+		out := make([]string, 0, len(readers))
+		for _, id := range readers {
+			if id == ev.Writer {
+				continue
+			}
+			if zone != "" && ev.MemberZones[id] != zone {
+				continue
+			}
+			if include != nil && !include[id] {
+				continue
+			}
+			if exclude[id] {
+				continue
+			}
+			out = append(out, id)
 		}
-		if rg.Zone != "" && ev.MemberZones[id] != rg.Zone {
-			continue
-		}
-		if include != nil && !include[id] {
-			continue
-		}
-		if exclude[id] {
-			continue
-		}
-		ids = append(ids, id)
+		return out
+	}
+	ids = pick(rg.Zone)
+	if len(ids) == 0 && rg.Zone != "" && rg.NoZoneMatch == NoZoneMatchAnyZone {
+		ids = pick("")
 	}
 	sort.Strings(ids)
 	return ids, true
@@ -137,8 +145,8 @@ func writerVetoed(ev Evidence) bool {
 	return mh.Known && mh.Reachable && (mh.ReadOnly || mh.InRecovery)
 }
 
-// readerCandidates는 그룹별 건강한 reader를 우선하고, 전멸하면 마지막 성공 회차의 reader를 모두 쓴다.
-// fallback은 reader 자체가 없어 기본 그룹에 writer를 대신 넣었다는 뜻이다.
+// readerCandidates는 그룹별 건강한 reader를 우선한다. 건강한 reader가 없으면 기본 그룹은 NoHealthyReader를 따르고,
+// 추가 그룹은 마지막 성공 회차의 reader를 모두 쓴다. fallback은 기본 그룹에 writer를 대신 넣었다는 뜻이다.
 // ok=false 는 게시할 후보를 만들 수 없다는 뜻이므로 호출한 쪽이 그 그룹의 현재 게시를 그대로 두어야 한다.
 func readerCandidates(t Tick, g PgBouncerGroup) (hosts []string, fallback bool, ok bool) {
 	return readerCandidatesExcept(t, g, "")
@@ -190,6 +198,12 @@ func readerCandidatesExcept(t Tick, g PgBouncerGroup, skip string) (hosts []stri
 	if len(healthy) == 0 {
 		if len(eligible) == 0 {
 			return nil, false, false
+		}
+		// writer가 거부되거나 닿지 않으면 reader 전부로 내려간다. 둘 다 없는 것보다 회복 경로가 남는다.
+		if g == defaultReaderGroup && t.Options.NoHealthyReader != NoHealthyReaderAllReaders {
+			if wh, usable := writerUsable(ev); usable {
+				return []string{wh}, true, true
+			}
 		}
 		return eligible, false, true
 	}

@@ -96,8 +96,8 @@ Each `PgBouncerAurora` (`<cr>` below) creates a fixed set of PgBouncer **groups*
 | Group | Backends | Notes |
 |---|---|---|
 | `writer` | The current writer | Always present. |
-| `reader` | Every healthy reader | When no reader is healthy, lists every reader from the last successful SQL discovery. Uses the writer only when the cluster has no reader (`ReaderFallback` condition). Disable with `spec.pgbouncer.reader.enabled: false`. |
-| `reader-<key>` | Readers filtered by `zone`, `include` and `exclude` | Up to four, under `spec.pgbouncer.additionalReaders`. When none of its readers is healthy, lists all of them. No writer fallback. |
+| `reader` | Every healthy reader | When no reader is healthy, uses the writer by default (`ReaderFallback` condition). Set `spec.topologyPolicy.noHealthyReader: allReaders` to list every reader from the last successful SQL discovery instead. Disable with `spec.pgbouncer.reader.enabled: false`. |
+| `reader-<key>` | Readers filtered by `zone`, `include` and `exclude` | Up to four, under `spec.pgbouncer.additionalReaders`. When none of its readers is healthy, lists all of them. When no reader matches its zone, follows `noZoneMatch`. No writer fallback. |
 
 `<cr>-reader` is the **shared reader Service**: it selects the default `reader` group and every additional group with `inReaderService: true`, and is removed when no group joins it. Changing `inReaderService` rolls out the affected group's Pods. When you set it to `false`, replacement Pods no longer match the shared Service but remain available through the group's own Service.
 
@@ -114,7 +114,7 @@ The operator also excludes groups with no reachable host, unless all eligible gr
 | **Writer failover** | Publishes the new writer as soon as SQL discovery reports it as the only writer, unless a probe finds it read-only. If an additional reader group still lists the new writer and has other eligible readers, the operator publishes the replacement list immediately and waits for the excluded Ready Pods to acknowledge it before reopening the group. Other lists can grow but do not shrink until the old writer returns, is confirmed gone, or 30 s pass. With `dropOldWriterConnections`, clients still on the old writer are disconnected after `RELOAD`. |
 | **Reader added** | Joins after `healthyThreshold` successful probes spanning `healthyAfter`. |
 | **Reader removed** | Leaves once SQL discovery no longer reports it. |
-| **Reader failing** | Leaves after `unhealthyThreshold` failed probes spanning `unhealthyAfter`. If no reader in a group stays healthy, the group lists all its readers, so recovered readers share new connections. Each reader then leaves again unless it passes the `healthyThreshold` and `healthyAfter` check. |
+| **Reader failing** | Leaves after `unhealthyThreshold` failed probes spanning `unhealthyAfter`. If no reader in the default group stays healthy, the group follows `noHealthyReader`. An additional group lists all its readers. A reader listed this way counts as healthy again only after the `healthyThreshold` and `healthyAfter` check. |
 | **SQL discovery fails** | Keeps using the last successful result. A failed query never removes readers or starts a writer change. After a Manager restart, published lists stay unchanged until the first successful query. |
 | **Blue/Green switchover** | Points every group at green's IP addresses, then returns to the original instance names once they resolve to green. Whether writes are paused and blue clients disconnected depends on `bluegreen.suspendBlueWriteConnections` and `dropBlueConnections`. If the switchover fails before that, the operator releases any pause (`RESUME`) and points back to blue. If `switchTimeout` passes after the IP switch, it resumes writes and keeps waiting for the original names (`HandoverStalled`). |
 | **Spec change** | Merged and validated. A rejected spec closes the gate and reports `SpecAccepted=False`. |
@@ -133,7 +133,7 @@ PgBouncer is a lightweight connection pooler, not a high-availability proxy that
 
 - **Writer change:** on a failover the operator changes the writer PgBouncer's host with `RELOAD`. With `pool_mode = transaction`, a transaction already running finishes on its current server connection, which is then closed, while new transactions go to the new writer. With `dropOldWriterConnections: true`, clients still on the old writer are disconnected (`KILL_CLIENT`).
 - **Multiple PgBouncer Pods:** run at least two replicas per group so there is no window without a Pod to connect to. Deployments use the RollingUpdate strategy, and a PodDisruptionBudget (`spec.pgbouncer.podDisruptionBudget`) keeps Pods available during node maintenance.
-- **Reader outage:** when no reader is healthy, each reader group lists all its readers rather than only the last one, so new connections spread out as readers recover. On a cluster with only a writer, the default reader group serves from the writer. Applications with a role check should use `targetServerType=preferSecondary` or `any` on read connections.
+- **Reader outage:** when no reader is healthy, the default reader group serves from the writer unless `noHealthyReader` is `allReaders`. Additional groups never use the writer. Applications with a role check should use `targetServerType=preferSecondary` or `any` on read connections.
 - **Blue/Green switchover:** when a Blue/Green deployment appears, the operator prepares for the switch. As soon as the switchover starts, every PgBouncer is pointed at the green instances; whether writes are paused and blue clients disconnected is set by `spec.topologyPolicy.bluegreen` (see Configuration). While a switchover is open, writer failovers are not followed, and Agent upgrades, Pod reclaim and new reader groups wait.
 
 If you need failover that fully preserves existing connections, consider a layer built for that purpose, such as RDS Proxy, Pgpool-II or PgCat.
@@ -216,7 +216,7 @@ postgresql://orders-reader.db.svc.cluster.local:6432/app
 postgresql://orders-writer.db.svc.cluster.local:6432,orders-reader.db.svc.cluster.local:6432/app?targetServerType=primary
 ```
 
-- The driver picks the Service whose role matches when it opens a connection. Use `primary` for writes, and `preferSecondary` or `any` for reads, so reads still work on a cluster with only a writer.
+- The driver picks the Service whose role matches when it opens a connection. Use `primary` for writes, and `preferSecondary` or `any` for reads, so reads still work while the default reader group falls back to the writer.
 
 **Option 3 — additional reader group Services as a host-list**
 
@@ -457,7 +457,8 @@ A complete example is in [`deploy/example-cr.yaml`](deploy/example-cr.yaml). Def
 | `replicas`, `resources`, `affinity`, `tolerations`, `nodeSelector`, probes, `env`, `volumes`, `sidecars`, … | `replicas: 1` | Workload settings shared by every group. |
 | `podDisruptionBudget` | — | One PodDisruptionBudget per group when set. |
 | `writer`, `reader` | — | Per-group overrides (`config`, `replicas`, `resources`, …). `reader.enabled` (default `true`) turns the default reader group on or off. |
-| `additionalReaders.<key>` | — | Up to four extra reader groups: `zone`, `include`, `exclude`, `inReaderService` (default `false`) and workload overrides. They use the reader group's PgBouncer configuration. Keys are RFC 1123 labels other than `writer` and `reader`. |
+| `additionalReaders.<key>` | — | Up to four extra reader groups: `zone`, `include`, `exclude`, `noZoneMatch`, `inReaderService` (default `false`) and workload overrides. They use the reader group's PgBouncer configuration. Keys are RFC 1123 labels other than `writer` and `reader`. |
+| `additionalReaders.<key>.noZoneMatch` | `exclude` | Requires `zone`. When no reader passes the group's filters, `exclude` keeps the group out of its Services, and `anyZone` picks readers from any zone that pass `include` and `exclude`. Keeping a reader in each zone is up to you. |
 | `zoneNodeLabel` | `topology.kubernetes.io/zone` | Node label used to place zone-pinned groups. |
 
 ### `spec.services`
@@ -472,6 +473,7 @@ A complete example is in [`deploy/example-cr.yaml`](deploy/example-cr.yaml). Def
 | `healthyThreshold` / `healthyAfter` | `2` / `5s` | Consecutive successful probes, and the minimum time they span, before a reader joins or returns. |
 | `missingThreshold` / `missingAfter` | `3` / `30s` | Discovery rounds, and the minimum time, an instance must be absent before probing stops. |
 | `writerIsAlsoReader` | `false` | Also list the writer in the default reader group while healthy readers exist. |
+| `noHealthyReader` | `writer` | What the default reader group lists when no reader is healthy: the writer (`writer`) or every reader from the last successful SQL discovery (`allReaders`). With `writer`, a vetoed or unreachable writer falls back to every reader. |
 | `dropOldWriterConnections` | `false` | After a failover, disconnect clients still on the old writer (`KILL_CLIENT`). |
 | `bluegreen.enabled` | `true` | Track Blue/Green deployments of this cluster. |
 | `bluegreen.switchTimeout` | `2m` | Before the IP switch, expiry keeps blue. After the IP switch, writes resume. Once the original names are published, expiry skips waiting for Agent Acks, but the operator still checks the instance names and switchover completion. |

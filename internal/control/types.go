@@ -157,6 +157,26 @@ const (
 	UpgradeSmart UpgradePolicy = "smart"
 )
 
+// NoHealthyReader 는 spec.topologyPolicy.noHealthyReader 의 값이다.
+type NoHealthyReader string
+
+const (
+	// NoHealthyReaderWriter: 기본 reader 그룹에 healthy reader 가 없으면 쓸 수 있는 writer 를 가리킨다. 기본값이다.
+	NoHealthyReaderWriter NoHealthyReader = "writer"
+	// NoHealthyReaderAllReaders: 기본 reader 그룹에 healthy reader 가 없으면 마지막 성공 discovery 의 reader 를 모두 가리킨다.
+	NoHealthyReaderAllReaders NoHealthyReader = "allReaders"
+)
+
+// NoZoneMatch 는 spec.pgbouncer.additionalReaders.<key>.noZoneMatch 의 값이다.
+type NoZoneMatch string
+
+const (
+	// NoZoneMatchExclude: 현행 목록을 두고 그룹을 traffic 게이트에 맡긴다. 기본값이다.
+	NoZoneMatchExclude NoZoneMatch = "exclude"
+	// NoZoneMatchAnyZone: zone 조건만 빼고 include·exclude 로 다시 고른다.
+	NoZoneMatchAnyZone NoZoneMatch = "anyZone"
+)
+
 // AckState 는 Pod annotation 의 Ack 를 해석한 결과다. 네 값이 서로 다른 행동을 부른다.
 type AckState string
 
@@ -378,10 +398,10 @@ type Options struct {
 	MissingAfter       time.Duration
 
 	// WriterIsAlsoReader 는 건강한 reader 가 있을 때 기본 reader 그룹(Name 이 빈 값)에 writer 를 함께 넣을지다.
-	// writer 를 더하는 일과, 후보가 없을 때의 writer fallback 은 둘 다 기본 reader 그룹에서만 한다 —
-	// 이 값과 무관하게 fallback 을 하는 것도 기본 reader 그룹뿐이고, 추가 reader 그룹에는 둘 다 적용하지 않는다.
-	// 추가 reader 그룹은 후보가 없으면 게시하지 않고 현행 목록이 남는다(D-68).
+	// writer 를 더하는 일과 writer fallback 은 둘 다 기본 reader 그룹에서만 한다(D-68).
 	WriterIsAlsoReader bool
+	// NoHealthyReader 는 기본 reader 그룹에 healthy reader 가 없을 때의 대상이다. 빈 값은 NoHealthyReaderWriter 다.
+	NoHealthyReader NoHealthyReader
 	// DropOldWriterConnections 는 writer failover 의 RELOAD 뒤 옛 writer 를 붙든 client 를 끊을지다.
 	DropOldWriterConnections bool
 
@@ -432,6 +452,8 @@ type ReaderGroupOptions struct {
 	Zone string
 	// Include 는 담을 인스턴스 이름 목록이다. 비어 있으면 모든 reader 다.
 	Include []string
+	// NoZoneMatch 는 zone 조건까지 통과한 reader 가 없을 때의 처리다. 빈 값은 NoZoneMatchExclude 다.
+	NoZoneMatch NoZoneMatch
 	// Exclude 는 언제나 차집합으로 뺀다. 알 수 없는 인스턴스 이름은 Warning event 와 로그로만 알리고
 	// 거부하지 않는다(D-96) — 오타 하나로 failover 까지 막지 않는다.
 	Exclude []string

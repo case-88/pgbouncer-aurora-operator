@@ -22,6 +22,14 @@ const (
 // +kubebuilder:validation:Enum=plain;json
 type AgentLogFormat string
 
+// NoHealthyReaderPolicy 는 기본 reader 그룹에 healthy reader 가 하나도 없을 때 가리킬 대상이다.
+// +kubebuilder:validation:Enum=writer;allReaders
+type NoHealthyReaderPolicy string
+
+// NoZoneMatchPolicy 는 zone 그룹에 그 AZ 의 reader 가 하나도 없을 때의 처리다.
+// +kubebuilder:validation:Enum=exclude;anyZone
+type NoZoneMatchPolicy string
+
 const (
 	AgentLogFormatPlain AgentLogFormat = "plain"
 	AgentLogFormatJSON  AgentLogFormat = "json"
@@ -305,6 +313,7 @@ type ReaderSpec struct {
 }
 
 // AdditionalReaderSpec 은 추가 reader 그룹 하나다. PgBouncer 설정은 받지 않는다.
+// +kubebuilder:validation:XValidation:rule="!has(self.noZoneMatch) || has(self.zone)",message="noZoneMatch requires zone"
 type AdditionalReaderSpec struct {
 	// WorkloadOverrideSpec 의 항목이 이 항목 아래 key 로 나온다.
 	WorkloadOverrideSpec `json:",inline"`
@@ -314,6 +323,9 @@ type AdditionalReaderSpec struct {
 	Include []string `json:"include,omitempty"`
 	// Exclude 는 항상 차집합으로 뺀다.
 	Exclude []string `json:"exclude,omitempty"`
+	// NoZoneMatch 는 zone·include·exclude 를 모두 통과한 reader 가 없을 때의 처리다.
+	// exclude(기본값)는 현행 목록을 두고 traffic 게이트에 맡기고, anyZone 은 zone 조건만 빼고 다시 고른다.
+	NoZoneMatch NoZoneMatchPolicy `json:"noZoneMatch,omitempty"`
 	// InReaderService 는 이 그룹을 대표 Service <cr>-reader 에 편입할지다.
 	// +kubebuilder:default=false
 	InReaderService bool `json:"inReaderService,omitempty"`
@@ -399,6 +411,10 @@ type TopologyPolicySpec struct {
 	MissingAfter metav1.Duration `json:"missingAfter,omitempty,omitzero"`
 	// WriterIsAlsoReader 는 실제 reader 가 있을 때 writer 를 기본 reader 목록에도 넣을지다.
 	WriterIsAlsoReader bool `json:"writerIsAlsoReader,omitempty"`
+	// NoHealthyReader 는 기본 reader 그룹에 healthy reader 가 없을 때 writer 를 가리킬지(writer),
+	// discovery 의 reader 를 모두 가리킬지(allReaders)다. 추가 reader 그룹은 언제나 자기 reader 를 모두 가리킨다.
+	// +kubebuilder:default=writer
+	NoHealthyReader NoHealthyReaderPolicy `json:"noHealthyReader,omitempty"`
 	// DropOldWriterConnections 는 RELOAD 뒤 이전 writer server 를 붙든 client 를 KILL_CLIENT 할지다.
 	DropOldWriterConnections bool `json:"dropOldWriterConnections,omitempty"`
 	// +kubebuilder:default={}

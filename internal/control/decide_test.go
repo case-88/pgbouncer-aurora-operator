@@ -35,6 +35,7 @@ type world struct {
 	transition     *Cursor
 	rds            *observation.RDS
 	readerRecovery map[string]bool
+	noHealthy      NoHealthyReader
 }
 
 type probeState struct {
@@ -120,7 +121,8 @@ func (w *world) snapshot() Snapshot {
 			ClusterName: "orders", EndpointDomain: testDomain, Port: 5432,
 			UnhealthyThreshold: 3, UnhealthyAfter: 30 * time.Second,
 			HealthyThreshold: 3, HealthyAfter: 30 * time.Second,
-			ReaderGroups: w.groups,
+			ReaderGroups:    w.groups,
+			NoHealthyReader: w.noHealthy,
 		},
 		Transition:     w.transition,
 		ReaderRecovery: w.readerRecovery,
@@ -312,6 +314,7 @@ func TestReaderCandidatesSortedByInstanceName(t *testing.T) {
 
 func TestAllReadersDownUsesLastSuccessfulDiscovery(t *testing.T) {
 	w := stableWorld()
+	w.noHealthy = NoHealthyReaderAllReaders
 	down := probeState{steadySince: t0.Add(-time.Minute)}
 	w.health["orders-2"] = down
 	d := Decide(w.snapshot())
@@ -402,7 +405,10 @@ func TestReaderFallbackRequiresSingleWriter(t *testing.T) {
 	w = stableWorld()
 	w.readers = []string{"orders-2"}
 	w.health["orders-2"] = probeState{steadySince: t0.Add(-time.Minute)}
+	wantPublish(t, Decide(w.snapshot()), defaultReaderGroup, 5, "orders-1")
+	w.noHealthy = NoHealthyReaderAllReaders
 	wantPublish(t, Decide(w.snapshot()), defaultReaderGroup, 5, "orders-2")
+	w.noHealthy = ""
 	w.readers = nil
 	w.health["orders-1"] = up(true)
 	if _, ok := Decide(w.snapshot()).Publish[defaultReaderGroup]; ok {
@@ -420,6 +426,68 @@ func TestReaderFallbackRequiresSingleWriter(t *testing.T) {
 			t.Fatalf("ambiguous discovery with %d writers changed the reader list", count)
 		}
 	}
+}
+
+// 기본값에서는 healthy reader가 없을 때 writer가 읽기를 받는다. 추가 그룹에는 writer를 넣지 않는다.
+func TestNoHealthyReaderPointsToWriter(t *testing.T) {
+	w := stableWorld()
+	w.groups = append(w.groups, ReaderGroupOptions{Name: "analytics"})
+	w.published[analyticsGroup], w.acked[analyticsGroup] = pubf(1, "orders-3"), 1
+	down := probeState{steadySince: t0.Add(-time.Minute)}
+	w.health["orders-2"], w.health["orders-3"] = down, down
+	d := Decide(w.snapshot())
+	wantPublish(t, d, defaultReaderGroup, 5, "orders-1")
+	wantPublish(t, d, analyticsGroup, 2, "orders-2", "orders-3")
+	w.commit(d, true, time.Second)
+	if !condition(Decide(w.snapshot()), CondReaderFallback).Status {
+		t.Fatal("published writer fallback is not reported")
+	}
+
+	// 목록 밖의 reader는 복구 임계값을 채워야 writer를 대신한다.
+	w.health["orders-2"] = probeState{reachable: true, readOnly: true, steadySince: w.now}
+	wantPublish(t, Decide(w.snapshot()), defaultReaderGroup, 5, "orders-1")
+	w.health["orders-2"] = up(true)
+	wantPublish(t, Decide(w.snapshot()), defaultReaderGroup, 6, "orders-2")
+
+	// 거부된 writer 대신 reader 전부를 가리킨다.
+	w = stableWorld()
+	w.health["orders-2"], w.health["orders-3"] = down, down
+	w.health["orders-1"] = up(true)
+	w.published[defaultReaderGroup] = pubf(4, "orders-2")
+	wantPublish(t, Decide(w.snapshot()), defaultReaderGroup, 5, "orders-2", "orders-3")
+}
+
+func TestNoZoneMatchPolicy(t *testing.T) {
+	w := stableWorld()
+	w.rds = &observation.RDS{LastSuccess: &observation.RDSRound{
+		Outcome: observation.RDSSuccess, StartedAt: t0.Add(-time.Minute),
+		Instances: []observation.Instance{
+			{Identifier: "orders-1", AvailabilityZone: "zone-c"},
+			{Identifier: "orders-2", AvailabilityZone: "zone-a"},
+			{Identifier: "orders-3", AvailabilityZone: "zone-a"},
+		},
+	}}
+	// zone-c의 유일한 reader였던 orders-1이 writer가 됐다.
+	w.groups = append(w.groups, ReaderGroupOptions{Name: "az", Zone: "zone-c", Exclude: []string{"orders-3"}})
+	w.published[azGroup], w.acked[azGroup] = pubf(1, "orders-1"), 1
+	d := Decide(w.snapshot())
+	if _, ok := d.Publish[azGroup]; ok || d.Traffic[azGroup] {
+		t.Fatalf("exclude must keep the group out of service: %+v traffic=%v", d.Publish[azGroup], d.Traffic)
+	}
+
+	w.groups[len(w.groups)-1].NoZoneMatch = NoZoneMatchAnyZone
+	d = Decide(w.snapshot())
+	wantPublish(t, d, azGroup, 2, "orders-2")
+	w.commit(d, true, time.Second)
+	if d = Decide(w.snapshot()); !d.Traffic[azGroup] {
+		t.Fatal("group serving other-zone readers stayed out of service")
+	}
+
+	// 그 zone에 reader가 돌아오면 zone 조건이 다시 이긴다.
+	w.readers = append(w.readers, "orders-4")
+	w.health["orders-4"] = up(true)
+	w.rds.LastSuccess.Instances = append(w.rds.LastSuccess.Instances, observation.Instance{Identifier: "orders-4", AvailabilityZone: "zone-c"})
+	wantPublish(t, Decide(w.snapshot()), azGroup, 3, "orders-4")
 }
 
 func TestNoSuccessfulDiscoveryKeepsExistingKeys(t *testing.T) {
