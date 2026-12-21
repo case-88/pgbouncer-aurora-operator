@@ -45,8 +45,9 @@ type actor struct {
 
 	schedSpec string // 마지막으로 Warning 을 남긴 잘못된 upgradeWindow. 같은 문자열의 event 를 반복하지 않는다
 
-	firstSeen    map[string]time.Time
-	firstSeenGen int64
+	firstSeen      map[string]time.Time
+	firstSeenGen   int64
+	readerRecovery map[string]bool
 
 	// tickStart 는 진행 중인 tick 이 시작한 시각(UnixNano)이다. tick 밖이면 0 이다. /healthz 가 다른 goroutine 에서 읽는다.
 	tickStart atomic.Int64
@@ -255,6 +256,7 @@ func (a *actor) tick(ctx context.Context) (time.Duration, bool) {
 		Transition:      cur,
 		Collect:         col,
 		FirstSeen:       maps.Clone(a.firstSeen),
+		ReaderRecovery:  a.readerRecovery,
 		Kubernetes:      kube,
 		Approval:        a.latched(),
 	}
@@ -269,6 +271,7 @@ func (a *actor) tick(ctx context.Context) (time.Duration, bool) {
 
 	// 5 판단은 정확히 한 번
 	d := control.Decide(snap)
+	a.readerRecovery = d.ReaderRecovery
 
 	// 6 Precheck. 실패하면 status 도 쓰지 않는다.
 	var cms map[control.PgBouncerGroup]*corev1.ConfigMap
@@ -366,6 +369,7 @@ func (a *actor) resetLifetime(ctx context.Context, uid types.UID) {
 	a.co.Start(ctx)
 	clear(a.firstSeen)
 	a.firstSeenGen = 0
+	a.readerRecovery = nil
 }
 
 // updateFirstSeen 은 §5.13 4단계의 FirstSeen 규칙이다. source lane 의 live generation 이 바뀐 tick 에만 갱신한다.

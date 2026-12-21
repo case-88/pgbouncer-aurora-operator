@@ -31,9 +31,10 @@ type world struct {
 	// published 는 그룹별 현행 key. 없는 그룹은 ConfigMap 이 없다.
 	published map[PgBouncerGroup]*PublishedFacts
 	// acked 는 그룹별 serving Pod 가 Ack 한 generation 이다. 없으면 Pod 하나가 AckAbsent.
-	acked      map[PgBouncerGroup]int64
-	transition *Cursor
-	rds        *observation.RDS
+	acked          map[PgBouncerGroup]int64
+	transition     *Cursor
+	rds            *observation.RDS
+	readerRecovery map[string]bool
 }
 
 type probeState struct {
@@ -121,7 +122,8 @@ func (w *world) snapshot() Snapshot {
 			HealthyThreshold: 3, HealthyAfter: 30 * time.Second,
 			ReaderGroups: w.groups,
 		},
-		Transition: w.transition,
+		Transition:     w.transition,
+		ReaderRecovery: w.readerRecovery,
 		Discovery: map[observation.Lane]observation.Discovery{
 			observation.LaneSource: {
 				Lane: observation.LaneSource,
@@ -160,6 +162,7 @@ func (w *world) commit(d Decision, ack bool, step time.Duration) {
 		}
 	}
 	w.transition = d.Status.Transition
+	w.readerRecovery = d.ReaderRecovery
 	w.now = w.now.Add(step)
 }
 
@@ -307,6 +310,135 @@ func TestReaderCandidatesSortedByInstanceName(t *testing.T) {
 	wantPublish(t, d, writerGroup, 7, "orders-1")
 }
 
+func TestAllReadersDownUsesLastSuccessfulDiscovery(t *testing.T) {
+	w := stableWorld()
+	down := probeState{steadySince: t0.Add(-time.Minute)}
+	w.health["orders-2"] = down
+	d := Decide(w.snapshot())
+	wantPublish(t, d, defaultReaderGroup, 5, "orders-3")
+	w.commit(d, true, time.Second)
+
+	// 현재 key에는 마지막 한 대만 있다. discovery까지 실패해도 직전 성공의 두 대를 다시 넣는다.
+	w.health["orders-3"] = down
+	s := w.snapshot()
+	s.Options.WriterIsAlsoReader = true
+	src := s.Discovery[observation.LaneSource]
+	src.Current.ObservedAt = t0.Add(-time.Minute)
+	src.LatestAttempt = observation.Attempt{ObservedAt: w.now, Err: "both endpoints unavailable"}
+	s.Discovery[observation.LaneSource] = src
+	d = Decide(s)
+	wantPublish(t, d, defaultReaderGroup, 6, "orders-2", "orders-3")
+	if d.Status.Transition.Active() || condition(d, CondReaderFallback).Status {
+		t.Fatal("an observation failure is not a writer switch or a writer fallback")
+	}
+	w.commit(d, true, time.Second)
+
+	// 목록에 복원했다는 사실만으로 첫 성공을 정상 복구로 판단하지 않는다.
+	w.health["orders-2"] = probeState{reachable: true, readOnly: true, steadySince: w.now}
+	d = Decide(w.snapshot())
+	wantPublish(t, d, defaultReaderGroup, 6, "orders-2", "orders-3")
+	if d.Status.Report.Health[observation.LaneSource]["orders-2"] != HealthUnhealthy {
+		t.Fatal("recovery time threshold bypassed")
+	}
+	w.commit(d, true, 30*time.Second)
+	s = w.snapshot()
+	for key, p := range s.Probes {
+		if key.Member == "orders-2" {
+			p.Level.Count = 1
+			s.Probes[key] = p
+		}
+	}
+	wantPublish(t, Decide(s), defaultReaderGroup, 6, "orders-2", "orders-3")
+	d = Decide(w.snapshot())
+	wantPublish(t, d, defaultReaderGroup, 7, "orders-2")
+	w.commit(d, true, time.Second)
+	w.health["orders-3"] = up(true)
+	wantPublish(t, Decide(w.snapshot()), defaultReaderGroup, 8, "orders-2", "orders-3")
+}
+
+func TestDiscoveryFallbackRespectsReaderGroup(t *testing.T) {
+	w := stableWorld()
+	w.readers = []string{"orders-6", "orders-5", "orders-4", "orders-3", "orders-2"}
+	w.groups = append(w.groups, ReaderGroupOptions{
+		Name: "az", Zone: "a", Include: []string{"orders-2", "orders-3", "orders-4", "orders-5"},
+		Exclude: []string{"orders-4"},
+	})
+	w.rds = &observation.RDS{LastSuccess: &observation.RDSRound{
+		Outcome: observation.RDSSuccess, StartedAt: t0.Add(-time.Minute),
+		Instances: []observation.Instance{
+			{Identifier: "orders-2", AvailabilityZone: "a"}, {Identifier: "orders-3", AvailabilityZone: "a"},
+			{Identifier: "orders-4", AvailabilityZone: "a"}, {Identifier: "orders-5", AvailabilityZone: "c"},
+			{Identifier: "orders-6", AvailabilityZone: "a"},
+		},
+	}}
+	w.published[azGroup] = pubf(2, "orders-2")
+	w.health["orders-2"] = probeState{steadySince: t0.Add(-time.Minute)}
+	w.health["orders-3"] = w.health["orders-2"]
+	w.health["orders-5"] = up(true)
+	d := Decide(w.snapshot())
+	wantPublish(t, d, azGroup, 3, "orders-2", "orders-3")
+	wantPublish(t, d, defaultReaderGroup, 5, "orders-5")
+
+	// discovery가 뒤처져도 writable로 응답한 멤버는 전체 목록으로 복원할 때도 제외한다.
+	w.health["orders-2"] = up(false)
+	wantPublish(t, Decide(w.snapshot()), azGroup, 3, "orders-3")
+	w.readers = []string{"orders-5"}
+	if _, ok := Decide(w.snapshot()).Publish[azGroup]; ok {
+		t.Fatal("empty zone acquired an out-of-zone reader or writer")
+	}
+}
+
+func TestReaderFallbackRequiresSingleWriter(t *testing.T) {
+	w := stableWorld()
+	w.groups = append(w.groups, ReaderGroupOptions{Name: "analytics"})
+	w.readers = nil
+	w.published = map[PgBouncerGroup]*PublishedFacts{}
+	w.health = nil
+	d := Decide(w.snapshot())
+	wantPublish(t, d, defaultReaderGroup, 1, "orders-1")
+	if _, ok := d.Publish[analyticsGroup]; ok {
+		t.Fatal("additional group fell back to a writer")
+	}
+	w = stableWorld()
+	w.readers = []string{"orders-2"}
+	w.health["orders-2"] = probeState{steadySince: t0.Add(-time.Minute)}
+	wantPublish(t, Decide(w.snapshot()), defaultReaderGroup, 5, "orders-2")
+	w.readers = nil
+	w.health["orders-1"] = up(true)
+	if _, ok := Decide(w.snapshot()).Publish[defaultReaderGroup]; ok {
+		t.Fatal("writer veto ignored")
+	}
+	w.health["orders-1"] = up(false)
+	s := w.snapshot()
+	src := s.Discovery[observation.LaneSource]
+	src.LatestAttempt = observation.Attempt{ObservedAt: w.now, Err: "timeout"}
+	s.Discovery[observation.LaneSource] = src
+	wantPublish(t, Decide(s), defaultReaderGroup, 5, "orders-1")
+	for _, count := range []int{0, 2} {
+		src.Current.Topology.WriterCount = count
+		if _, ok := Decide(s).Publish[defaultReaderGroup]; ok {
+			t.Fatalf("ambiguous discovery with %d writers changed the reader list", count)
+		}
+	}
+}
+
+func TestNoSuccessfulDiscoveryKeepsExistingKeys(t *testing.T) {
+	for _, initial := range []bool{false, true} {
+		w := stableWorld()
+		if initial {
+			w.published = nil
+		}
+		s := w.snapshot()
+		s.Discovery[observation.LaneSource] = observation.Discovery{
+			LatestAttempt: observation.Attempt{ObservedAt: w.now, Err: "timeout"},
+		}
+		d := Decide(s)
+		if len(d.Publish) != 0 || d.Status.Transition.Active() || condition(d, CondReaderFallback).Status {
+			t.Fatalf("initial=%t: failed discovery invented topology: %+v", initial, d.Publish)
+		}
+	}
+}
+
 func zoneWorld() *world {
 	w := stableWorld()
 	w.groups = append(w.groups, ReaderGroupOptions{Name: "az", Zone: "ap-northeast-2a"})
@@ -353,7 +485,7 @@ func TestFirstTickOpensWriterChange(t *testing.T) {
 		t.Fatalf("cursor = %+v writer=%+v", c, c.Writer)
 	}
 	wantPublish(t, d, writerGroup, 1, "orders-1")
-	wantPublish(t, d, defaultReaderGroup, 1, "orders-1")
+	wantPublish(t, d, defaultReaderGroup, 1, "orders-2", "orders-3")
 	if _, ok := d.Publish[analyticsGroup]; ok {
 		t.Fatal("an additional reader group must not get a writer fallback")
 	}
@@ -793,7 +925,8 @@ func TestWriterWindowEndsWithoutReaderListsAfterExpiry(t *testing.T) {
 	w.commit(d, true, 100*time.Millisecond)
 	d = Decide(w.snapshot())
 	done := wantCursor(t, d, PhaseSwitch, StepDone)
-	// reader 도, fallback 할 writer 도 닿지 않는다. 이전 writer 의 health 는 모른다.
+	// discovery에 reader가 없고 단일 writer에도 연결할 수 없다.
+	w.readers = nil
 	delete(w.health, "orders-1")
 	down := probeState{reachable: false, steadySince: t0.Add(-time.Hour)}
 	w.health["orders-2"], w.health["orders-3"] = down, down
@@ -851,8 +984,7 @@ func TestReaderFallbackFollowsPublishedKey(t *testing.T) {
 	}
 	// 의도만 fallback 으로 바뀐 tick 에는 아직 거짓이다. 게시가 key 에 닿은 다음 tick 부터 참이다.
 	w = stableWorld()
-	down := probeState{reachable: false, steadySince: t0.Add(-time.Hour)}
-	w.health["orders-2"], w.health["orders-3"] = down, down
+	w.readers = nil
 	d := Decide(w.snapshot())
 	wantPublish(t, d, defaultReaderGroup, 5, "orders-1")
 	if c := condition(d, CondReaderFallback); c.Status {

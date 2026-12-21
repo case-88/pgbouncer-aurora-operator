@@ -22,6 +22,20 @@ func Decide(s Snapshot) Decision {
 
 	// 1·2단계: monitor 주기를 고르고 Evidence 를 만든다(refine 안에서 monitorEvery 가 주기를 고른다).
 	ev := refine(s)
+	// 전멸 시에는 health를 통과하지 않은 reader도 게시한다. 다음 tick에 게시 여부만
+	// 보면 첫 성공 하나로 목록이 다시 한 대로 줄어드므로 복구 임계값까지 구분한다.
+	if !ev.KubernetesKnown || ev.WriterState != WriterPresent {
+		d.ReaderRecovery = s.ReaderRecovery
+	} else {
+		for _, id := range ev.SourceCurrent.Topology.Readers {
+			if host := ev.Endpoints[id]; host != "" && !ev.Health[id].Healthy {
+				if d.ReaderRecovery == nil {
+					d.ReaderRecovery = make(map[string]bool)
+				}
+				d.ReaderRecovery[host] = true
+			}
+		}
+	}
 	t := Tick{
 		Now: s.Now, ContractVersion: s.ContractVersion, Options: s.Options, Timing: s.Timing,
 		Cursor: s.Transition, Collect: s.Collect, Evidence: ev,
@@ -382,7 +396,7 @@ func conditions(s Snapshot, t Tick, groups []PgBouncerGroup, intents map[PgBounc
 
 	if readerFallback(ev) {
 		out = append(out, Condition{Type: CondReaderFallback, Status: true, Reason: ReasonWriterInReaders,
-			Message: "no healthy reader in the default reader group; the writer serves reads"})
+			Message: "the default reader group currently lists only the writer"})
 	} else {
 		out = append(out, Condition{Type: CondReaderFallback, Reason: ReasonFallbackInactive})
 	}

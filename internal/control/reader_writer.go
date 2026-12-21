@@ -137,8 +137,8 @@ func writerVetoed(ev Evidence) bool {
 	return mh.Known && mh.Reachable && (mh.ReadOnly || mh.InRecovery)
 }
 
-// readerCandidates 는 지금 Evidence 로 만든 그룹 하나의 reader host 목록이다.
-// 규칙은 4.1~4.7 이다. fallback 은 writer 를 대신 넣었다는 표시이고, 기본 reader 그룹에서만 참이 된다.
+// readerCandidates는 그룹별 건강한 reader를 우선하고, 전멸하면 마지막 성공 회차의 reader를 모두 쓴다.
+// fallback은 reader 자체가 없어 기본 그룹에 writer를 대신 넣었다는 뜻이다.
 // ok=false 는 게시할 후보를 만들 수 없다는 뜻이므로 호출한 쪽이 그 그룹의 현재 게시를 그대로 두어야 한다.
 func readerCandidates(t Tick, g PgBouncerGroup) (hosts []string, fallback bool, ok bool) {
 	return readerCandidatesExcept(t, g, "")
@@ -146,7 +146,7 @@ func readerCandidates(t Tick, g PgBouncerGroup) (hosts []string, fallback bool, 
 
 func readerCandidatesExcept(t Tick, g PgBouncerGroup, skip string) (hosts []string, fallback bool, ok bool) {
 	ev := t.Evidence
-	if !ev.Discovered || ev.Port == 0 {
+	if ev.WriterState != WriterPresent || ev.Port == 0 {
 		return nil, false, false
 	}
 	ids, ok := selectMembers(t, g)
@@ -154,50 +154,55 @@ func readerCandidatesExcept(t Tick, g PgBouncerGroup, skip string) (hosts []stri
 		return nil, false, false
 	}
 	cur := ev.Published[g]
-	type named struct{ id, host string }
-	picked := make([]named, 0, len(ids)+1)
+	if len(ids) == 0 {
+		// 조회 실패나 필터 결과가 아니라 writer만 있는 토폴로지여야 한다.
+		if g != defaultReaderGroup || len(ev.SourceCurrent.Topology.Readers) != 0 {
+			return nil, false, false
+		}
+		if wh, usable := writerUsable(ev); usable {
+			return []string{wh}, true, true
+		}
+		// 첫 게시에는 probe가 아직 없어도 이번 회차에 확인한 단일 writer를 쓴다.
+		if cur == nil && !ev.Health[ev.Writer].Known {
+			if wh, confirmed := confirmedWriter(ev); confirmed {
+				return []string{wh}, true, true
+			}
+		}
+		return nil, false, false
+	}
+	// health만 완화한다. 역할·그룹 필터를 통과하지 못한 멤버는 복구 후보에도 넣지 않는다.
+	eligible := ids[:0]
+	healthy := make([]string, 0, len(ids)+1)
 	for _, id := range ids {
 		host := ev.Endpoints[id]
 		if id == skip || host == "" {
 			continue
 		}
-		mh, known := ev.Health[id]
-		if g != defaultReaderGroup && mh.Known && mh.Reachable && !mh.ReadOnly && !mh.InRecovery {
+		mh := ev.Health[id]
+		if mh.Known && mh.Reachable && !mh.ReadOnly && !mh.InRecovery {
 			continue // probe가 discovery보다 먼저 승격을 확인했다.
 		}
-		if !known {
-			if !inHosts(cur, host) {
-				continue
-			}
-			mh = MemberHealth{} // 모르면 목록 안의 이름은 유지한다
-		}
-		if healthyIn(mh, inHosts(cur, host)) {
-			picked = append(picked, named{id, host})
+		eligible = append(eligible, host)
+		if mh.recovered || (mh.Healthy && inHosts(cur, host)) {
+			healthy = append(healthy, id)
 		}
 	}
-	isDefault := g == defaultReaderGroup
-	if len(picked) > 0 {
-		if isDefault && t.Options.WriterIsAlsoReader {
-			// writer 도 reader 와 같은 방향 있는 health gate 를 지난다. 목록 안이면 한 번의 실패나 모름으로 빼지 않는다.
-			if wh := ev.Endpoints[ev.Writer]; ev.WriterState == WriterPresent && wh != "" && !writerVetoed(ev) &&
-				healthyIn(ev.Health[ev.Writer], inHosts(cur, wh)) {
-				picked = append(picked, named{ev.Writer, wh})
-			}
+	if len(healthy) == 0 {
+		if len(eligible) == 0 {
+			return nil, false, false
 		}
-		sort.Slice(picked, func(i, j int) bool { return picked[i].id < picked[j].id })
-		hosts = make([]string, len(picked))
-		for i, p := range picked {
-			hosts[i] = p.host
+		return eligible, false, true
+	}
+	if g == defaultReaderGroup && t.Options.WriterIsAlsoReader {
+		if wh := ev.Endpoints[ev.Writer]; wh != "" && !writerVetoed(ev) && healthyIn(ev.Health[ev.Writer], inHosts(cur, wh)) {
+			healthy = append(healthy, ev.Writer)
+			sort.Strings(healthy)
 		}
-		return hosts, false, true
 	}
-	if !isDefault {
-		return nil, false, false // 추가 그룹은 fallback 하지 않는다. 현행 게시가 남는다
+	for i, id := range healthy {
+		healthy[i] = ev.Endpoints[id]
 	}
-	if wh, usable := writerUsable(ev); usable {
-		return []string{wh}, true, true
-	}
-	return nil, false, false
+	return healthy, false, true
 }
 
 // tlsOverride 는 이 tick 의 게시가 실을 TLS override 다. 준비 묶음이 있으면 require, 아니면 사용자 설정 그대로다.
@@ -353,7 +358,9 @@ func readerNoShrink(t Tick, g PgBouncerGroup, cur *PublishedFacts) []string {
 			}
 		}
 	}
-	hosts, fallback, ok := readerCandidates(t, g)
+	// 이전 writer는 복귀가 확인돼 창이 닫힐 때만 새 reader로 편입한다.
+	old := memberByHost(t.Evidence, t.Cursor.Writer.OldWriter)
+	hosts, fallback, ok := readerCandidatesExcept(t, g, old)
 	if !ok || (fallback && len(out) > 0) {
 		return out // fallback writer 는 이미 목록이 있는 그룹에 덧붙이지 않는다
 	}
@@ -431,7 +438,7 @@ func windowConverged(t Tick, g PgBouncerGroup, contract int32, gen int64) bool {
 }
 
 // openWriterChange 는 안정 상태에서 창을 열어야 하는지 본다(5.1).
-// 열면 Switch/Started cursor 를 돌려주고 d.Publish 에 writer 게시(기본 그룹에 필요하면 reader fallback)를 넣는다.
+// 열면 Switch/Started cursor를 돌려주고 writer 게시와 필요한 reader 게시를 함께 넣는다.
 // 열지 않으면 nil 이다.
 func openWriterChange(t Tick, d *Decision) *Cursor {
 	host, ok := confirmedWriter(t.Evidence)
@@ -483,11 +490,12 @@ func newWriterWindow(t Tick, d *Decision, host string) *Cursor {
 		d.Publish[g] = pub
 	}
 	if _, inSpec := readerOptions(t.Options, defaultReaderGroup); inSpec && ev.Published[defaultReaderGroup] == nil {
-		rpub := numbered(t, defaultReaderGroup, Publication{
-			Hosts: []string{host}, Port: int32(ev.Port), Mode: ModeReload, ServerTLSMode: tlsOverride(t),
-		})
-		pay.Published[defaultReaderGroup] = receiptOf(rpub)
-		d.Publish[defaultReaderGroup] = rpub
+		hosts, _, ok := readerCandidatesExcept(t, defaultReaderGroup, memberByHost(ev, old))
+		if ok {
+			rpub := stablePublication(t, defaultReaderGroup, hosts)
+			pay.Published[defaultReaderGroup] = receiptOf(rpub)
+			d.Publish[defaultReaderGroup] = rpub
+		}
 	}
 	return &Cursor{
 		Transition: TransitionWriterChange, Phase: PhaseSwitch, Step: StepStarted,
@@ -619,7 +627,7 @@ func writerScenario(t Tick, d *Decision) *Cursor {
 	return c
 }
 
-// replayReaders 는 Switch/Started 가 함께 고정한 reader fallback Receipt 를 재생한다.
+// replayReaders는 Switch/Started가 함께 고정한 reader Receipt를 재생한다.
 func replayReaders(t Tick, d *Decision, w *WriterChangePayload) {
 	for _, g := range SortedGroups(w.Published) {
 		if g.Role != RoleReader {

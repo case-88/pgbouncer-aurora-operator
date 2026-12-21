@@ -362,7 +362,11 @@ func refineHealth(s Snapshot, ev *Evidence) {
 	case ev.SourceCurrent != nil:
 		ips = ev.SourceCurrent.MemberIPs
 	}
-	ev.Health = laneHealth(s, observation.LaneSource, ev.Members, ev.Endpoints, ips, publishedHosts(ev))
+	inList := publishedHosts(ev)
+	for host := range s.ReaderRecovery {
+		delete(inList, host)
+	}
+	ev.Health = laneHealth(s, observation.LaneSource, ev.Members, ev.Endpoints, ips, inList)
 }
 
 // laneHealth 는 lane 하나의 member 별 정제 결과다. 이름 좌표는 endpoints[id], IP 좌표는 ips[그 이름] 과 맞는 probe 만
