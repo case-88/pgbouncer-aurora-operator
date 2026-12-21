@@ -684,7 +684,7 @@ spec:
                             description: |-
                               NoZoneMatch 는 zone·include·exclude 를 모두 통과한 reader 가 없을 때의 처리다.
                               exclude(기본값)는 traffic 게이트로 그룹을 Service 에서 빼고, 현행 목록에 writer 가 남았으면 목록을 비운다.
-                              anyZone 은 zone 조건만 빼고 다시 고른다.
+                              anyZone 은 zone 조건만 빼고 다시 고른다. 그 후보 가운데 AZ 를 아직 모르는 reader 가 있으면 넓히지 않고 현행 목록을 둔다.
                             enum:
                               - exclude
                               - anyZone
