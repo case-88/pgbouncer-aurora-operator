@@ -6,11 +6,9 @@ import (
 	"bytes"
 	"strings"
 	"testing"
-)
 
-// reservedPaths 는 contract.ReservedPaths 와 같은 값이다. 이 패키지는 internal 을 import 할 수 없어
-// 검사 대상 값을 인자로 받으므로, 테스트가 그 값을 글자로 넣는다.
-var reservedPaths = []string{"/etc/pgbouncer", "/etc/pgbouncer-secrets/manager", "/etc/pgbouncer-secrets/user"}
+	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
+)
 
 // mustINI 는 직렬화 경계를 지키는 입력에 쓴다.
 func mustINI(t *testing.T, c Config) []byte {
@@ -72,8 +70,6 @@ func TestOverrideCannotTouchCommonOnlyKeys(t *testing.T) {
 			"unix_socket_mode": "0700",
 			"auth_file":        "/tmp/auth.txt",
 		},
-		// 이 다섯은 [pgbouncer] key 다. 항목 안의 같은 이름은 검사 대상이 아니다.
-		Databases: map[string]Section{"app": {"listen_addr": "무시"}},
 	}
 
 	err := ValidateOverride(override)
@@ -85,6 +81,11 @@ func TestOverrideCannotTouchCommonOnlyKeys(t *testing.T) {
 		if !strings.Contains(err.Error(), key) {
 			t.Errorf("위반 목록에 %q 가 없다: %v", key, err)
 		}
+	}
+
+	// 이 다섯은 [pgbouncer] key 다. [databases] 항목 안의 같은 이름은 검사 대상이 아니다.
+	if err := ValidateOverride(Config{Databases: map[string]Section{"app": override.Settings}}); err != nil {
+		t.Errorf("[databases] 항목 안의 같은 이름이 거부됐다: %v", err)
 	}
 
 	if err := ValidateOverride(Config{}); err != nil {
@@ -130,7 +131,7 @@ func TestNormalizeFillsOnlyMissing(t *testing.T) {
 	if blank.Settings["listen_addr"] != "" {
 		t.Errorf("빈 listen_addr 를 %q 로 바꿨다", blank.Settings["listen_addr"])
 	}
-	if err := Validate(blank, reservedPaths); err == nil || !strings.Contains(err.Error(), "listen_addr") {
+	if err := Validate(blank, contract.ReservedPaths); err == nil || !strings.Contains(err.Error(), "listen_addr") {
 		t.Errorf("빈 listen_addr 를 Validate 가 listen_addr 이유로 거부하지 않았다: %v", err)
 	}
 
@@ -140,7 +141,7 @@ func TestNormalizeFillsOnlyMissing(t *testing.T) {
 		if got := ListenPort(c) != 0; got != ok {
 			t.Errorf("ListenPort(%q) accepted=%v, want %v", port, got, ok)
 		}
-		if err := Validate(c, reservedPaths); (err == nil) != ok {
+		if err := Validate(c, contract.ReservedPaths); (err == nil) != ok {
 			t.Errorf("Validate(listen_port=%q) err=%v, want accepted=%v", port, err, ok)
 		}
 	}
@@ -158,7 +159,7 @@ func TestValidateRejectsOwnershipAndFormat(t *testing.T) {
 		Databases: map[string]Section{"app": {"host": "10.0.1.5"}},
 	}
 
-	err := Validate(c, reservedPaths)
+	err := Validate(c, contract.ReservedPaths)
 	if err == nil {
 		t.Fatal("위반 다섯을 넣었는데 통과했다")
 	}
@@ -168,7 +169,7 @@ func TestValidateRejectsOwnershipAndFormat(t *testing.T) {
 		}
 	}
 
-	if err := Validate(Config{Settings: Section{"unix_socket_dir": "/var/run/pgbouncer", "unix_socket_mode": "0777"}}, reservedPaths); err == nil ||
+	if err := Validate(Config{Settings: Section{"unix_socket_dir": "/var/run/pgbouncer", "unix_socket_mode": "0777"}}, contract.ReservedPaths); err == nil ||
 		!strings.Contains(err.Error(), "[databases]") {
 		t.Errorf("[databases] 가 빈 설정이 거부되지 않았다: %v", err)
 	}
@@ -179,8 +180,20 @@ func TestValidateRejectsOwnershipAndFormat(t *testing.T) {
 			Settings:  Section{"unix_socket_dir": "/var/run/pgbouncer", "unix_socket_mode": "0777", key: "x"},
 			Databases: map[string]Section{"app": {}},
 		}
-		if err := Validate(bad, reservedPaths); err == nil || !strings.Contains(err.Error(), key) {
+		if err := Validate(bad, contract.ReservedPaths); err == nil || !strings.Contains(err.Error(), key) {
 			t.Errorf("[pgbouncer] %q 가 거부되지 않았다: %v", key, err)
+		}
+	}
+
+	// [databases] 항목의 control 소유 key 셋. 나머지는 정상이라 위반은 그 key 하나다
+	for _, key := range []string{"host", "port", "load_balance_hosts"} {
+		bad := Config{
+			Settings:  Section{"listen_addr": "*", "listen_port": "6432", "unix_socket_dir": "/var/run/pgbouncer", "unix_socket_mode": "0777"},
+			Databases: map[string]Section{"app": {"dbname": "app", key: "x"}},
+		}
+		want := `[databases] 항목 "app" 의 "` + key + `"`
+		if err := Validate(bad, contract.ReservedPaths); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("[databases] 항목의 %q 가 거부되지 않았다: %v", key, err)
 		}
 	}
 }
@@ -223,7 +236,7 @@ func TestValidateAndINIRejectLineInjection(t *testing.T) {
 	for _, tc := range cases {
 		c := valid()
 		tc.mutate(&c)
-		if err := Validate(c, reservedPaths); err == nil || !strings.Contains(err.Error(), tc.want) {
+		if err := Validate(c, contract.ReservedPaths); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: Validate 가 %q 이유로 거부하지 않았다: %v", tc.name, tc.want, err)
 		}
 		if b, err := INI(c); err == nil || !strings.Contains(err.Error(), tc.want) {
@@ -238,7 +251,7 @@ func TestValidateAndINIRejectLineInjection(t *testing.T) {
 		t.Errorf("값을 오류 문구에 실었다: %v", err)
 	}
 
-	if err := Validate(valid(), reservedPaths); err != nil {
+	if err := Validate(valid(), contract.ReservedPaths); err != nil {
 		t.Errorf("정상 입력이 거부됐다: %v", err)
 	}
 
@@ -260,7 +273,7 @@ func TestValidateRejectsPaddedSocketDir(t *testing.T) {
 			},
 			Databases: map[string]Section{"app": {}},
 		}
-		if err := Validate(c, reservedPaths); err == nil || !strings.Contains(err.Error(), "공백") {
+		if err := Validate(c, contract.ReservedPaths); err == nil || !strings.Contains(err.Error(), "공백") {
 			t.Errorf("unix_socket_dir %q 가 공백 이유로 거부되지 않았다: %v", dir, err)
 		}
 	}
@@ -290,7 +303,7 @@ func TestValidatePathOverlap(t *testing.T) {
 		{"/var/run/../../etc/pgbouncer", false}, // path.Clean 뒤 겹친다
 	}
 	for _, tc := range cases {
-		err := Validate(base(tc.dir), reservedPaths)
+		err := Validate(base(tc.dir), contract.ReservedPaths)
 		if tc.want && err != nil {
 			t.Errorf("%q 는 통과해야 하는데 거부됐다: %v", tc.dir, err)
 		}
@@ -401,7 +414,7 @@ func TestExpectedINI(t *testing.T) {
 		t.Fatalf("ValidateOverride: %v", err)
 	}
 	merged := Normalize(Merge(common, override))
-	if err := Validate(merged, reservedPaths); err != nil {
+	if err := Validate(merged, contract.ReservedPaths); err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
 	if got := ListenPort(merged); got != 6432 {

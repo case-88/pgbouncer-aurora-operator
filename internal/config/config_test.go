@@ -16,8 +16,8 @@ func TestParseManagerDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("인자 없는 파싱: %v", err)
 	}
-	if !reflect.DeepEqual(got, DefaultManager()) {
-		t.Errorf("인자 없는 파싱이 기본값과 다르다:\n got %+v\nwant %+v", got, DefaultManager())
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("인자 없는 파싱이 기본값과 다르다:\n got %+v\nwant %+v", got, want)
 	}
 	if err := DefaultManager().Validate(); err != nil {
 		t.Errorf("기본값이 Validate 를 통과하지 못한다: %v", err)

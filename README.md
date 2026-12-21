@@ -227,7 +227,7 @@ postgresql://orders-reader-zone-a.db.svc.cluster.local:6432,orders-reader-zone-c
 - Each additional reader group (`spec.pgbouncer.additionalReaders.<key>`) has its own Service, `<cr>-reader-<key>`. Listing them lets the driver walk the groups, for example to prefer readers in the application's zone.
 - **Groups do not follow scale-out on their own:** a new reader joins a group only if it matches the group's `zone`, `include` and `exclude`. Options 1 and 2 follow every topology change automatically.
 
-> Connect to PgBouncer's port (`listen_port`, `6432` by default), not Aurora's (`5432`).
+> Connect to the Service port (`spec.services.*.port`, `6432` by default), not Aurora's (`5432`). The Service forwards to PgBouncer's `listen_port`.
 
 ### PgBouncer settings
 
@@ -324,7 +324,7 @@ helm upgrade --install pgbouncer-aurora-operator ${HELM_CHART_REPO}/pgbouncer-au
   --set-string serviceAccount.annotations.eks\.amazonaws\.com/role-arn=arn:aws:iam::<account>:role/<role>
 ```
 
-Manager flags go under `args` as `name: value`, for example `--set args.workers=8`; the chart rejects unknown flags.
+Manager flags go under `args` as `name: value`, for example `--set args.workers=8`; the chart rejects unknown flags and `health-probe-bind-address`, because its probes use port `8081`.
 
 **3. Secrets** — by default the instance chart uses existing Secrets named `<release>-manager` and `<release>-user`:
 
@@ -463,7 +463,7 @@ A complete example is in [`deploy/example-cr.yaml`](deploy/example-cr.yaml). Def
 
 ### `spec.services`
 
-`writer` and `reader` take the standard Service settings: `type` (`ClusterIP`, `NodePort` or `LoadBalancer`; default `ClusterIP`), `port` (default `6432`), labels and annotations, node ports, traffic policies, session affinity and load-balancer options. Only `reader` accepts `trafficDistribution: PreferSameZone` (not with `internalTrafficPolicy: Local`). The `reader` settings apply to the shared reader Service and to each additional group's Service, but a fixed `nodePort` or `healthCheckNodePort` only to the shared one.
+`writer` and `reader` take the standard Service settings: `type` (`ClusterIP`, `NodePort` or `LoadBalancer`; default `ClusterIP`), `port` (default `6432`), labels and annotations, node ports, traffic policies, session affinity and load-balancer options. Only `reader` accepts `trafficDistribution: PreferSameZone` (not with `internalTrafficPolicy: Local`). The `reader` settings apply to the shared reader Service and to each additional group's Service, but `trafficDistribution` and a fixed `nodePort` or `healthCheckNodePort` only to the shared one.
 
 ### `spec.topologyPolicy`
 
