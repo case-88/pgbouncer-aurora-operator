@@ -102,6 +102,8 @@ If a reader becomes the writer, the operator excludes any additional reader grou
 
 A Service change only stops new connections, so the operator also removes the writer from that group's list. If the group has other readers, it lists them. If it has none, it publishes an empty list: PgBouncer closes the group's client connections and rejects new ones with `no such database` until a reader matches the group again.
 
+Neither change happens at the moment of promotion. The operator acts once SQL discovery reports the new writer, or once a probe sees the promoted instance accept writes. Kubernetes then propagates the label change. A new connection opened in those few seconds can still reach the new writer. If a read connection must never run on the writer, add a role check such as `targetServerType=secondary` on the client.
+
 The operator also excludes a group when none of its listed hosts is reachable, or when no reader matches an additional group's `zone`, `include` and `exclude`. If that would exclude every reader group, those groups stay in service. When switching groups, it enables incoming Pods before disabling outgoing Pods. Kubernetes propagates these changes asynchronously. This affects new connections, not existing sessions.
 
 `status.report.groups.<group>.traffic` shows the reader group's routing decision (`true` or `false`); `trafficReason` explains it. Writer groups have no traffic gate. Check the `pgbouncer-aurora.io/traffic` Pod labels and Service EndpointSlices for the actual routing state.
