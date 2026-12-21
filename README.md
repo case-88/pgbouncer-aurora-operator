@@ -11,9 +11,6 @@
 - **Follows Aurora.** Failovers, added or removed readers, and Blue/Green switchovers update the backend lists automatically.
 - **Confirmed changes.** A change counts as done only when every PgBouncer Pod reports that it has loaded it.
 
-> [!NOTE]
-> **v0.3.1 requires separate Aurora and PgBouncer credentials.** See [Secrets](#secrets) before upgrading. The measurements below are from v0.3.0 on one Aurora test cluster, not production.
-
 ## Table of contents
 
 - [Why it exists](#why-it-exists)
