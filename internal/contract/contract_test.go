@@ -130,6 +130,7 @@ func TestDecodeIsExactMatch(t *testing.T) {
 		wantIsErr bool
 	}{
 		{"다른 버전", `"contractVersion":2`, `"contractVersion":3`, "unsupported contract version", true},
+		{"옛 버전", `"contractVersion":2`, `"contractVersion":1`, "unsupported contract version", true},
 		{"모르는 field", `"contractVersion":2,`, `"contractVersion":2,"extra":1,`, "모르는 field", false},
 		{"generation 0", `"desiredGeneration":9`, `"desiredGeneration":0`, "desiredGeneration", false},
 		{"role 밖의 값", `"role":"writer"`, `"role":"primary"`, "role", false},
@@ -224,6 +225,7 @@ func TestDecodeAck(t *testing.T) {
 	}{
 		{"appliedGeneration 0", `{"contractVersion":2,"appliedGeneration":0}`, false},
 		{"다른 버전", `{"contractVersion":3,"appliedGeneration":4}`, true},
+		{"옛 버전", `{"contractVersion":1,"appliedGeneration":4}`, true},
 		{"상태 field", `{"contractVersion":2,"appliedGeneration":4,"ready":true}`, false},
 		{"null", `{"contractVersion":2,"appliedGeneration":4,"selfResumed":null}`, false},
 		{"trailing", `{"contractVersion":2,"appliedGeneration":4}{}`, false},
