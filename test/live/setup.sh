@@ -186,7 +186,7 @@ fi
 # 값이 있는 키의 이름만 출력한다.
 KEYS=$("${KCTL[@]}" get secret "$MANAGER_SECRET" -n "$NAMESPACE" -o go-template='{{range $k, $v := .data}}{{if $v}}{{$k}} {{end}}{{end}}') || die "$MANAGER_SECRET 조회 실패"
 for k in discovery_username discovery_password admin_username admin_password stats_username stats_password; do
-  case " $KEYS " in *" $k "*) ;; *) die "$MANAGER_SECRET 에 $k 가 없거나 비어 있다" ;; esac
+  case " $KEYS " in *" $k "*) ;; *) die "$MANAGER_SECRET 에 $k 가 없거나 비어 있다" "kubectl --context $MK_PROFILE -n $NAMESPACE delete secret $MANAGER_SECRET 후 다시 setup" ;; esac
 done
 ok "$MANAGER_SECRET 필수 키 6개 확인"
 if "${KCTL[@]}" get secret "$USERLIST_SECRET" -n "$NAMESPACE" >/dev/null 2>&1; then

@@ -48,7 +48,7 @@ type actor struct {
 	firstSeen      map[string]time.Time
 	firstSeenGen   int64
 	firstSeenAt    time.Time // firstSeenGen 의 관측 시각. slot 이 다시 만들어져 번호가 겹쳐도 다른 generation 으로 본다
-	readerRecovery map[string]bool
+	readerRecovery map[control.PgBouncerGroup]map[string]bool
 
 	// tickStart 는 진행 중인 tick 이 시작한 시각(UnixNano)이다. tick 밖이면 0 이다. /healthz 가 다른 goroutine 에서 읽는다.
 	tickStart atomic.Int64

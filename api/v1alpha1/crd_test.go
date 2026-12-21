@@ -205,6 +205,9 @@ func TestCRDIsAcceptedByAPIServerValidation(t *testing.T) {
 		{"noZoneMatch without zone", func(spec map[string]interface{}) {
 			child(t, spec, "pgbouncer")["additionalReaders"] = map[string]interface{}{"a": map[string]interface{}{"noZoneMatch": "anyZone"}}
 		}, "noZoneMatch requires zone"},
+		{"noZoneMatch with empty zone", func(spec map[string]interface{}) {
+			child(t, spec, "pgbouncer")["additionalReaders"] = map[string]interface{}{"a": map[string]interface{}{"zone": "", "noZoneMatch": "anyZone"}}
+		}, "noZoneMatch requires zone"},
 		{"noHealthyReader none", func(spec map[string]interface{}) {
 			ensure(spec, "topologyPolicy")["noHealthyReader"] = "none"
 		}, "spec.topologyPolicy.noHealthyReader"},

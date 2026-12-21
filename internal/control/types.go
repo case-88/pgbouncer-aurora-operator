@@ -351,8 +351,10 @@ type Snapshot struct {
 	// 재시작하면 이 map 이 비므로 모든 멤버의 처음 본 시각이 재시작 시각이 된다. 그래도 안전하다 —
 	// 그때 RDS 회차를 한 번 당기게 되고, 그 뒤에는 정상으로 돌아온다.
 	FirstSeen map[string]time.Time
-	// ReaderRecovery는 전멸 때 게시한 주소를 복구 성공으로 오인하지 않도록 구분한다.
-	ReaderRecovery map[string]bool
+	// ReaderRecovery 는 그룹별로, healthy reader 가 하나도 없던 tick 의 후보 host 다. 이 host 는 그 그룹의 게시 목록에
+	// 들어가 있어도 recovered 가 확정될 때까지 healthy 로 세지 않는다. 소유자는 runtime 이고 Manager 프로세스의
+	// 기억이다 — 재시작하면 비어, 목록 안 reader 를 unhealthy 확정 전까지 healthy 로 본다.
+	ReaderRecovery map[PgBouncerGroup]map[string]bool
 	// Metadata 는 Blue/Green metadata 함수 결과다. 기능이 꺼져 있거나 아직 없으면 nil.
 	Metadata *observation.Metadata
 	// RDS 는 RDS cache 사본이다. 등록 번호가 이번 tick 의 값과 다른 결과는 runtime 이 넣지 않는다.
@@ -930,8 +932,8 @@ type Decision struct {
 	Gate            Gate
 	// NextTick 은 다음 판단까지 기다릴 시간이다. runtime 은 이유를 해석하지 않고 그대로 예약한다.
 	NextTick time.Duration
-	// ReaderRecovery는 다음 tick까지 복구 판정을 기다릴 source reader 주소다.
-	ReaderRecovery map[string]bool
+	// ReaderRecovery 는 다음 tick 의 Snapshot.ReaderRecovery 다.
+	ReaderRecovery map[PgBouncerGroup]map[string]bool
 	// Approval 은 latch 처리다.
 	Approval ApprovalAction
 }

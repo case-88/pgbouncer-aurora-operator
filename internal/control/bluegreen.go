@@ -536,6 +536,9 @@ func canonicalHandover(t Tick, groups []PgBouncerGroup, d *Decision) (hosts map[
 		}
 		sort.Strings(names)
 		if len(names) == 0 {
+			if g != defaultReaderGroup {
+				continue // 추가 그룹에는 writer 를 넣지 않는다. 현행 게시에 두고 전환이 끝난 뒤 평상시 경로가 고른다
+			}
 			names = []string{writerName}
 		}
 		hosts[g] = names
@@ -603,7 +606,8 @@ func handoverStalled(t Tick, c *Cursor) string {
 // source current 의 writer 가 표준 이름이면 source current 의 역할을 쓴다 — 전환 중 blue 안의 failover 를 따른다.
 // 아니면(source cluster endpoint 가 이미 green 을 가리켜 임시 이름이나 -oldN 이 나온다) SourceStart 의 역할을 쓴다.
 // health 를 묻지 않는다 — blue 가 아직 읽기 전용이어도 실패한 green 을 계속 가리키는 것보다 낫다.
-// reader 그룹은 그룹 멤버 선택을 지난 표준 이름만 넣고, 비면 writer 이름 하나다. SourceStart 가 없으면 nil 이다.
+// reader 그룹은 그룹 멤버 선택을 지난 표준 이름만 넣는다. 비면 기본 그룹은 writer 이름 하나이고, 추가 그룹은 map 에
+// 넣지 않아 현행 게시에 둔다. SourceStart 가 없으면 nil 이다.
 func blueHosts(t Tick, groups []PgBouncerGroup) map[PgBouncerGroup][]string {
 	start := t.Cursor.BlueGreen.SourceStart
 	if start == nil || start.Writer == "" {
@@ -639,6 +643,9 @@ func blueHosts(t Tick, groups []PgBouncerGroup) map[PgBouncerGroup][]string {
 		}
 		sort.Strings(names)
 		if len(names) == 0 {
+			if g != defaultReaderGroup {
+				continue
+			}
 			names = []string{writer}
 		}
 		out[g] = names

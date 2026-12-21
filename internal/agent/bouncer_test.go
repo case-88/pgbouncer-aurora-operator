@@ -595,6 +595,42 @@ func TestDialAfterRestartUsesSavedCredential(t *testing.T) {
 	}
 }
 
+// admin-accepted 의 자격까지 거절되면 디스크 userlist 의 자격을 써 본다. Agent 가 디스크를 p2 로 바꾸고 RELOAD 전에
+// PgBouncer 가 다시 떠 p2 를 읽었고, 그 뒤 Secret 이 p3 으로 바뀐 채 Agent 가 재시작한 경우다.
+func TestDialAfterRestartTriesDiskWhenSavedCredentialIsRejected(t *testing.T) {
+	dir := t.TempDir()
+	userlist := filepath.Join(dir, "userlist.txt")
+	write := func(pw string) {
+		t.Helper()
+		if err := os.WriteFile(userlist, []byte(`"pgba_admin" "`+pw+`"`+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dial := func(b *fakeBouncer, pw string) error {
+		t.Helper()
+		d := &SocketDialer{Dir: b.dir, Port: b.port, Userlist: userlist, Timeout: time.Second,
+			Secrets: func() (Secrets, error) { return Secrets{AdminUser: "pgba_admin", AdminPassword: pw}, nil }}
+		a, err := d.Dial(context.Background())
+		if err == nil {
+			a.Close()
+		}
+		return err
+	}
+	write("p1")
+	if err := dial(startBouncer(t, userlist), "p1"); err != nil {
+		t.Fatalf("dial before the rotations: %v", err)
+	}
+	write("p2")
+	restarted := startBouncer(t, userlist) // 다시 뜬 PgBouncer 는 디스크의 p2 만 받는다. admin-accepted 는 p1 이다
+	if err := dial(restarted, "p3"); err != nil {
+		t.Fatalf("a restarted agent did not try the disk userlist after the saved credential was rejected: %v", err)
+	}
+	saved, err := os.ReadFile(filepath.Join(dir, "admin-accepted"))
+	if err != nil || !strings.Contains(string(saved), `"p2"`) {
+		t.Fatalf("the credential that worked was not saved: %q %v", saved, err)
+	}
+}
+
 // admin-accepted 를 쓰지 못해도 Dial 은 성공한다. 그 파일은 재시작 뒤의 복구 수단일 뿐이다.
 func TestDialSucceedsWhenAcceptedCredentialCannotBeSaved(t *testing.T) {
 	dir := t.TempDir()

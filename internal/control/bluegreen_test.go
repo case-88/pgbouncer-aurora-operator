@@ -1289,7 +1289,8 @@ func TestBlueGreenSlowGroupHoldsTheStep(t *testing.T) {
 	}
 }
 
-// reader 그룹 하나만 인계 증거가 실패하면 그 그룹은 writer 표준 이름으로, 나머지는 자기 reader 이름으로 간다(5.11b:918, D-108).
+// reader 그룹 하나만 인계 증거가 실패하면 나머지는 자기 reader 이름으로 간다. 추가 그룹인 그 그룹은 writer 이름을 받지
+// 않고 게시해 둔 target IP 에 남는다(D-108).
 func TestBlueGreenOneGroupHandoverFails(t *testing.T) {
 	e := newBG()
 	e.w.readers = append(e.w.readers, "orders-4")
@@ -1307,11 +1308,33 @@ func TestBlueGreenOneGroupHandoverFails(t *testing.T) {
 	if phaseOf(d) != "Settle/Started" {
 		t.Fatalf("settle: %s", phaseOf(d))
 	}
-	if a := d.Publish[analytics]; len(a.Hosts) != 1 || a.Hosts[0] != host(e.w.writer) {
-		t.Fatalf("the failing group must fall back to the writer name: %+v", a)
+	if a := d.Publish[analytics]; len(a.Hosts) != 1 || a.Hosts[0] != greenIP(2) {
+		t.Fatalf("the failing additional group must stay on its target IP: %+v", a)
 	}
 	if r := d.Publish[defaultReaderGroup]; len(r.Hosts) != 1 || r.Hosts[0] != host("orders-2") {
 		t.Fatalf("the other group keeps its handed-over reader names: %+v", r)
+	}
+}
+
+// 전환 중 표준 이름 좌표는 인계가 보인 뒤에 새로 답하기 시작한다. 그 이름을 복구 대기로 남기면 전환이 끝난 다음 tick 에
+// 방금 게시한 reader 가 목록 밖으로 읽혀 기본 그룹이 writer 로 뒤집힌다.
+func TestBlueGreenLeavesNoReaderRecovery(t *testing.T) {
+	e := newBG()
+	twoWayToResumeDone(t, e)
+	e.handedOver = true
+	s := e.snapshot()
+	for k, p := range s.Probes {
+		if k.Lane == observation.LaneSource && k.Coordinate.Kind == observation.CoordinateName && k.Member != e.w.writer {
+			p.Level = observation.Level{Reachable: true, Count: 1, Since: s.Now}
+			s.Probes[k] = p
+		}
+	}
+	d := Decide(s)
+	if phaseOf(d) != "Settle/Started" {
+		t.Fatalf("setup: %s", phaseOf(d))
+	}
+	if len(d.ReaderRecovery) != 0 {
+		t.Fatalf("names published by the handover wait for recovery: %v", d.ReaderRecovery)
 	}
 }
 

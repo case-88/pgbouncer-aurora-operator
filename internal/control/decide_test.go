@@ -3,6 +3,7 @@ package control
 import (
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,7 +35,7 @@ type world struct {
 	acked          map[PgBouncerGroup]int64
 	transition     *Cursor
 	rds            *observation.RDS
-	readerRecovery map[string]bool
+	readerRecovery map[PgBouncerGroup]map[string]bool
 	noHealthy      NoHealthyReader
 }
 
@@ -420,8 +421,13 @@ func TestReaderFallbackRequiresSingleWriter(t *testing.T) {
 	src.LatestAttempt = observation.Attempt{ObservedAt: w.now, Err: "timeout"}
 	s.Discovery[observation.LaneSource] = src
 	wantPublish(t, Decide(s), defaultReaderGroup, 5, "orders-1")
+	// reader 가 건강해 목록을 바꿀 근거가 있어도 writer 가 하나로 확정되지 않으면 게시하지 않는다.
+	w.readers = []string{"orders-2"}
+	w.health["orders-2"] = up(true)
+	wantPublish(t, Decide(w.snapshot()), defaultReaderGroup, 5, "orders-2")
 	for _, count := range []int{0, 2} {
-		src.Current.Topology.WriterCount = count
+		s := w.snapshot()
+		s.Discovery[observation.LaneSource].Current.Topology.WriterCount = count
 		if _, ok := Decide(s).Publish[defaultReaderGroup]; ok {
 			t.Fatalf("ambiguous discovery with %d writers changed the reader list", count)
 		}
@@ -455,6 +461,118 @@ func TestNoHealthyReaderPointsToWriter(t *testing.T) {
 	w.health["orders-1"] = up(true)
 	w.published[defaultReaderGroup] = pubf(4, "orders-2")
 	wantPublish(t, Decide(w.snapshot()), defaultReaderGroup, 5, "orders-2", "orders-3")
+}
+
+// writer fallback 을 게시한 뒤에는 writer 의 상태를 모르거나 probe 가 한 번 실패한 것만으로 죽은 reader 목록으로 옮기지 않는다.
+func TestWriterFallbackHoldsUntilWriterIsConfirmedDown(t *testing.T) {
+	down := probeState{steadySince: t0.Add(-time.Minute)}
+	fallback := func() *world {
+		w := stableWorld()
+		w.health["orders-2"], w.health["orders-3"] = down, down
+		w.published[defaultReaderGroup], w.acked[defaultReaderGroup] = pubf(5, "orders-1"), 5
+		return w
+	}
+	// Manager 재시작 직후에는 probe 결과가 하나도 없다.
+	w := fallback()
+	w.health = nil
+	wantPublish(t, Decide(w.snapshot()), defaultReaderGroup, 5, "orders-1")
+	// writer probe 만 없다.
+	w = fallback()
+	delete(w.health, "orders-1")
+	wantPublish(t, Decide(w.snapshot()), defaultReaderGroup, 5, "orders-1")
+	// writer probe 가 방금 한 번 실패했다.
+	w.health["orders-1"] = probeState{steadySince: w.now}
+	wantPublish(t, Decide(w.snapshot()), defaultReaderGroup, 5, "orders-1")
+	// unhealthy 가 확정되면 reader 전부로 내려간다.
+	w.health["orders-1"] = down
+	wantPublish(t, Decide(w.snapshot()), defaultReaderGroup, 6, "orders-2", "orders-3")
+
+	// reader 목록을 게시 중이면 방향이 반대다. writer 를 모르면 현행을 두고, 닿지 않으면 reader 전부를 게시한다.
+	w = stableWorld()
+	w.health["orders-2"], w.health["orders-3"] = down, down
+	w.published[defaultReaderGroup] = pubf(4, "orders-2")
+	delete(w.health, "orders-1")
+	if p, ok := Decide(w.snapshot()).Publish[defaultReaderGroup]; ok {
+		t.Fatalf("unknown writer health changed the reader list: %+v", p)
+	}
+	w.health["orders-1"] = probeState{steadySince: w.now}
+	wantPublish(t, Decide(w.snapshot()), defaultReaderGroup, 5, "orders-2", "orders-3")
+}
+
+// 한 그룹이 전멸해 후보 전부를 게시해도, 다른 그룹이 목록 안에서 쓰던 같은 reader 의 판정은 바뀌지 않는다.
+func TestReaderRecoveryIsPerGroup(t *testing.T) {
+	w := stableWorld()
+	w.groups = append(w.groups, ReaderGroupOptions{Name: "analytics"})
+	w.published[analyticsGroup], w.acked[analyticsGroup] = pubf(1, "orders-3"), 1
+	w.health["orders-3"] = probeState{steadySince: t0.Add(-time.Minute)}
+	delete(w.health, "orders-2") // 기본 그룹에서는 목록 안이라 healthy 이고, analytics 에서는 목록 밖이라 아니다
+	d := Decide(w.snapshot())
+	wantPublish(t, d, defaultReaderGroup, 5, "orders-2")
+	wantPublish(t, d, analyticsGroup, 2, "orders-2", "orders-3")
+	w.commit(d, true, time.Second)
+
+	// 첫 성공 하나로는 analytics 목록이 그 한 대로 줄지 않는다. 기본 그룹은 그대로다.
+	w.health["orders-2"] = probeState{reachable: true, readOnly: true, steadySince: w.now}
+	d = Decide(w.snapshot())
+	wantPublish(t, d, defaultReaderGroup, 5, "orders-2")
+	wantPublish(t, d, analyticsGroup, 2, "orders-2", "orders-3")
+	w.health["orders-2"] = up(true)
+	wantPublish(t, Decide(w.snapshot()), analyticsGroup, 3, "orders-2")
+}
+
+// 그룹 조건을 통과한 reader 가 없어지면 현행 목록의 host 가 닿아도 그 그룹을 Service 에서 뺀다.
+func TestUnmatchedGroupLeavesService(t *testing.T) {
+	w := stableWorld()
+	w.groups = append(w.groups, ReaderGroupOptions{Name: "analytics", Include: []string{"orders-9"}})
+	w.published[analyticsGroup], w.acked[analyticsGroup] = pubf(1, "orders-3"), 1
+	d := Decide(w.snapshot())
+	if _, ok := d.Publish[analyticsGroup]; ok || d.Traffic[analyticsGroup] || !d.Traffic[defaultReaderGroup] {
+		t.Fatalf("a group no reader matches stayed in service: publish=%+v traffic=%v", d.Publish[analyticsGroup], d.Traffic)
+	}
+	if why := d.Status.Report.Groups[analyticsGroup.String()].TrafficReason; !strings.Contains(why, "no reader matches") {
+		t.Fatalf("traffic reason = %q", why)
+	}
+	// 남은 reader 그룹이 그것뿐이면 읽기를 전부 끊지 않는다(D-93).
+	w.groups = w.groups[1:]
+	if !Decide(w.snapshot()).Traffic[analyticsGroup] {
+		t.Fatal("the only reader group was taken out of service")
+	}
+}
+
+// writer fallback 을 게시 중이던 기본 그룹은 failover 창 안에서도 새 writer 를 따라간다. 이전 writer 하나만 남은 목록을
+// 창이 닫힐 때까지 두면 그동안 읽기가 전부 실패한다.
+func TestWriterFallbackFollowsFailoverInsideWindow(t *testing.T) {
+	w := stableWorld()
+	down := probeState{steadySince: t0.Add(-time.Minute)}
+	w.published[defaultReaderGroup], w.acked[defaultReaderGroup] = pubf(5, "orders-1"), 5
+	w.writer, w.readers = "orders-2", []string{"orders-1", "orders-3"}
+	w.health["orders-1"], w.health["orders-2"], w.health["orders-3"] = down, up(false), down
+	for range 3 {
+		d := Decide(w.snapshot())
+		if p, ok := d.Publish[defaultReaderGroup]; ok && sameHosts(p.Hosts, []string{host("orders-2")}) {
+			if !d.Status.Transition.Active() {
+				t.Fatal("the list moved only after the window closed")
+			}
+			return
+		}
+		w.commit(d, true, time.Second)
+	}
+	t.Fatal("the default group kept pointing at the old writer inside the window")
+}
+
+// 마지막 discovery 가 실패한 tick 에는 writer 창을 열 수 없다. 그 전의 성공값이 다른 writer 를 가리켜도 reader 쪽만 옮기지 않는다.
+func TestStaleWriterChangeKeepsReaders(t *testing.T) {
+	w := stableWorld()
+	w.writer, w.readers = "orders-2", []string{"orders-1", "orders-3"}
+	w.health["orders-1"], w.health["orders-2"] = up(true), up(false)
+	s := w.snapshot()
+	src := s.Discovery[observation.LaneSource]
+	src.LatestAttempt = observation.Attempt{ObservedAt: w.now, Err: "timeout"}
+	s.Discovery[observation.LaneSource] = src
+	d := Decide(s)
+	if p, ok := d.Publish[defaultReaderGroup]; ok || d.Status.Transition.Active() {
+		t.Fatalf("a failed round moved the readers without a writer window: %+v", p)
+	}
 }
 
 func TestNoZoneMatchPolicy(t *testing.T) {

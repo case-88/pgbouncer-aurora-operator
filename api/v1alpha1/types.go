@@ -313,7 +313,7 @@ type ReaderSpec struct {
 }
 
 // AdditionalReaderSpec 은 추가 reader 그룹 하나다. PgBouncer 설정은 받지 않는다.
-// +kubebuilder:validation:XValidation:rule="!has(self.noZoneMatch) || has(self.zone)",message="noZoneMatch requires zone"
+// +kubebuilder:validation:XValidation:rule="!has(self.noZoneMatch) || (has(self.zone) && size(self.zone) > 0)",message="noZoneMatch requires zone"
 type AdditionalReaderSpec struct {
 	// WorkloadOverrideSpec 의 항목이 이 항목 아래 key 로 나온다.
 	WorkloadOverrideSpec `json:",inline"`

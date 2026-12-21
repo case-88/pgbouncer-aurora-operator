@@ -341,15 +341,23 @@ func TestLatestDeploymentWins(t *testing.T) {
 	}
 }
 
-// waitPending 은 가짜 시계에 걸린 대기 타이머 수가 n 이 될 때까지 기다린다. Run 이 타이머를 걸기 전에 Advance 하면 그 회차를 놓친다.
-func waitPending(t *testing.T, c *clocktest.FakeClock, n int) {
-	t.Helper()
+// pendingBecomes 는 가짜 시계에 걸린 대기 타이머 수가 n 이 될 때까지 기다린다. 5초 안에 되지 않으면 false 다.
+func pendingBecomes(c *clocktest.FakeClock, n int) bool {
 	deadline := time.Now().Add(5 * time.Second)
 	for c.Pending() != n {
 		if time.Now().After(deadline) {
-			t.Fatalf("pending timers = %d, want %d", c.Pending(), n)
+			return false
 		}
 		time.Sleep(time.Millisecond)
+	}
+	return true
+}
+
+// waitPending 은 대기 타이머 수가 n 이 되지 않으면 테스트를 끝낸다. Run 이 타이머를 걸기 전에 Advance 하면 그 회차를 놓친다.
+func waitPending(t *testing.T, c *clocktest.FakeClock, n int) {
+	t.Helper()
+	if !pendingBecomes(c, n) {
+		t.Fatalf("pending timers = %d, want %d", c.Pending(), n)
 	}
 }
 
@@ -389,8 +397,11 @@ func TestRunSchedule(t *testing.T) {
 	w.mu.Lock()
 	w.wanted[crA] = t0.Add(5 * time.Second)
 	w.signal()
-	waitPending(t, c, 0)
+	stopped := pendingBecomes(c, 0)
 	w.mu.Unlock()
+	if !stopped { // 잠금을 쥔 채 Fatal 하면 defer 가 이 잠금을 기다리는 Run 의 종료를 기다려 테스트가 멈춘다
+		t.Fatalf("pending timers = %d, want 0", c.Pending())
+	}
 	waitPending(t, c, 1)
 	if _, n := s.last(crA); n != 1 {
 		t.Fatalf("a future bound must not start a round now: rounds=%d", n)

@@ -76,8 +76,9 @@ func (d *SocketDialer) Dial(ctx context.Context) (Admin, error) {
 		return nil, err // 서버가 자격을 본 것이 아니다. 다른 자격으로 다시 열 이유가 없다
 	}
 	d.mu.Lock()
-	prev := d.accepted
+	mem := d.accepted
 	d.mu.Unlock()
+	prev := mem
 	if prev == (adminCred{}) {
 		// 이 프로세스에서 통한 자격이 아직 없다. 앞선 프로세스가 남긴 자격을 먼저 보고, 없거나 방금 거절된 자격과 같으면
 		// 디스크 userlist 에서 같은 사용자의 password 를 찾는다.
@@ -89,8 +90,16 @@ func (d *SocketDialer) Dial(ctx context.Context) (Admin, error) {
 	if prev == (adminCred{}) || prev == cur {
 		return nil, err
 	}
-	if a, perr := d.connect(ctx, prev); perr == nil {
-		d.rememberUnknown(prev)
+	a, perr := d.connect(ctx, prev)
+	if perr != nil && isPgError(perr) {
+		// 기억하거나 남겨 둔 자격도 거절됐다. 그 뒤에 PgBouncer 가 다시 떠 디스크 userlist 를 읽었을 수 있다.
+		if disk := diskCred(d.Userlist, cur.user); disk != (adminCred{}) && disk != cur && disk != prev {
+			prev = disk
+			a, perr = d.connect(ctx, prev)
+		}
+	}
+	if perr == nil {
+		d.rememberIf(mem, prev)
 		return a, nil
 	}
 	return nil, err
@@ -104,12 +113,12 @@ func (d *SocketDialer) remember(c adminCred) {
 	d.mu.Unlock()
 }
 
-// rememberUnknown 은 통한 자격을 아직 모를 때만 c 를 기억한다. 옛 자격으로 다시 붙은 Dial 이 쓴다. 기억이 이미 있으면
-// 그것이 바로 이 옛 자격이거나, 이 연결을 여는 사이 다른 goroutine 의 RELOAD 가 끝나 Reloaded 가 적은 새 자격이다.
-// 어느 쪽이든 덮어쓰지 않는다 — 덮어쓰면 PgBouncer 가 더는 받지 않는 자격으로 기억이 되돌아간다.
-func (d *SocketDialer) rememberUnknown(c adminCred) {
+// rememberIf 는 기억이 was 그대로일 때만 c 를 기억한다. 옛 자격으로 다시 붙은 Dial 이 쓰고, was 는 그 Dial 이 시작할 때
+// 읽은 기억이다(없었으면 zero). 기억이 그 사이 바뀌었으면 이 연결을 여는 동안 다른 goroutine 의 RELOAD 가 끝나
+// Reloaded 가 새 자격을 적은 것이다. 덮어쓰면 PgBouncer 가 더는 받지 않는 자격으로 기억이 되돌아간다.
+func (d *SocketDialer) rememberIf(was, c adminCred) {
 	d.mu.Lock()
-	if d.accepted == (adminCred{}) {
+	if d.accepted == was {
 		d.accepted = c
 		d.saveAcceptedLocked()
 	}

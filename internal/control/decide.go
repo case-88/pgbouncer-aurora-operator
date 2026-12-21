@@ -22,20 +22,6 @@ func Decide(s Snapshot) Decision {
 
 	// 1·2단계: monitor 주기를 고르고 Evidence 를 만든다(refine 안에서 monitorEvery 가 주기를 고른다).
 	ev := refine(s)
-	// 전멸 시에는 health를 통과하지 않은 reader도 게시한다. 다음 tick에 게시 여부만
-	// 보면 첫 성공 하나로 목록이 다시 한 대로 줄어드므로 복구 임계값까지 구분한다.
-	if !ev.KubernetesKnown || ev.WriterState != WriterPresent {
-		d.ReaderRecovery = s.ReaderRecovery
-	} else {
-		for _, id := range ev.SourceCurrent.Topology.Readers {
-			if host := ev.Endpoints[id]; host != "" && !ev.Health[id].Healthy {
-				if d.ReaderRecovery == nil {
-					d.ReaderRecovery = make(map[string]bool)
-				}
-				d.ReaderRecovery[host] = true
-			}
-		}
-	}
 	t := Tick{
 		Now: s.Now, ContractVersion: s.ContractVersion, Options: s.Options, Timing: s.Timing,
 		Cursor: s.Transition, Collect: s.Collect, Evidence: ev,
@@ -47,6 +33,7 @@ func Decide(s Snapshot) Decision {
 	bundle := prepareBundle(t)
 	t.Collect.BlueGreen = bundle
 	cursor, closedWhy := topology(s, t, groups, &d)
+	d.ReaderRecovery = readerRecovery(s, t, cursor)
 	if z := zoneRefresh(t); !z.IsZero() && (d.RefreshRDS.IsZero() || z.Before(d.RefreshRDS)) {
 		d.RefreshRDS = z
 	}
@@ -220,11 +207,17 @@ func topology(s Snapshot, t Tick, groups []PgBouncerGroup, d *Decision) (*Cursor
 	if c := openWriterChange(t, d); c != nil {
 		return c, ""
 	}
-	for g, p := range readerPublications(t, groups) {
-		d.Publish[g] = *p
+	// 마지막 회차가 실패한 tick 에는 writer 창을 열 수 없다. 그 전의 성공값이 게시된 writer 와 다른 writer 를 가리키면
+	// reader 목록도 그대로 둔다 — 창 없이 reader 쪽만 옮기지 않는다.
+	wcur := ev.Published[writerGroup]
+	writerMoved := wcur != nil && !wcur.Broken && len(wcur.Hosts) > 0 && wcur.Hosts[0] != ev.Endpoints[ev.Writer]
+	if ev.DiscoveryLive || !writerMoved {
+		for g, p := range readerPublications(t, groups) {
+			d.Publish[g] = *p
+		}
 	}
 	// port 를 모르는 tick(source current 가 없는 회차)에는 writer 를 다시 쓰지 않는다. port 0 게시는 codec 이 거부한다.
-	if cur := ev.Published[writerGroup]; cur != nil && !cur.Broken && len(cur.Hosts) > 0 && ev.Port != 0 {
+	if wcur != nil && !wcur.Broken && len(wcur.Hosts) > 0 && ev.Port != 0 {
 		d.Publish[writerGroup] = writerPublication(t)
 	}
 	return prev, ""
@@ -353,6 +346,8 @@ func report(s Snapshot, ev Evidence, groups []PgBouncerGroup, gs GateState, verd
 				gr.TrafficReason = "waiting for the excluded reader pods to acknowledge the current configuration"
 			case allBad:
 				gr.TrafficReason = "no eligible reader group is reachable; keeping this group in service"
+			case ev.unmatched[g]:
+				gr.TrafficReason = "no reader matches the group's zone, include and exclude settings"
 			case !ev.Traffic[g]:
 				gr.TrafficReason = "no reachable host in the published list"
 			default:

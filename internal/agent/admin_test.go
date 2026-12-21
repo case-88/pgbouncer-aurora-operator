@@ -205,12 +205,12 @@ func TestFallbackDialDoesNotOverwriteReloadedCredential(t *testing.T) {
 	old := adminCred{user: "pgba_admin", password: "old-pw"}
 	loaded := adminCred{user: "pgba_admin", password: "new-pw"}
 	d := &SocketDialer{}
-	d.rememberUnknown(old)
+	d.rememberIf(adminCred{}, old)
 	if d.accepted != old {
 		t.Fatal("a credential found on disk and accepted must be remembered when none is known yet")
 	}
 	d.remember(loaded) // RELOAD 가 끝나 Reloaded 가 디스크의 새 자격을 적었다
-	d.rememberUnknown(old)
+	d.rememberIf(adminCred{}, old)
 	if d.accepted != loaded {
 		t.Fatal("a fallback dial put back a credential PgBouncer no longer accepts")
 	}

@@ -140,6 +140,11 @@ type Evidence struct {
 	Traffic map[PgBouncerGroup]bool
 	// writer가 남은 추가 그룹은 다른 그룹이 모두 불통이어도 다시 열지 않는다.
 	writerBlocked map[PgBouncerGroup]bool
+	// unmatched 는 그룹 조건(zone·include·exclude)을 통과한 reader 가 확실히 없는 추가 그룹이다. 현행 목록의 host 가
+	// 닿더라도 그 그룹이 받기로 한 reader 가 아니므로 Traffic 을 끈다.
+	unmatched map[PgBouncerGroup]bool
+	// readerRecovery 는 Snapshot.ReaderRecovery 그대로다.
+	readerRecovery map[PgBouncerGroup]map[string]bool
 
 	// ── RDS·metadata
 	// RDSSuccess 는 마지막 성공 회차다. 없으면 nil 이고, "배포가 없다" 가 아니라 "이번 tick 에 RDS 사실을 쓸 수 없다" 다.
@@ -181,16 +186,17 @@ func monitorEvery(s Snapshot) time.Duration {
 // refine 은 Snapshot 을 한 번 읽어 Evidence 를 만든다(§5.11 2단계). Snapshot 의 어떤 값도 고치지 않는다.
 func refine(s Snapshot) Evidence {
 	ev := Evidence{
-		Now:       s.Now,
-		FirstSeen: s.FirstSeen,
-		Metadata:  s.Metadata,
+		Now:            s.Now,
+		FirstSeen:      s.FirstSeen,
+		Metadata:       s.Metadata,
+		readerRecovery: s.ReaderRecovery,
 	}
 	refineSource(s, &ev)
 	refineKubernetes(s, &ev)
 	refineHealth(s, &ev)
 	refineTarget(s, &ev)
-	refineTraffic(s, &ev)
 	refineRDS(s, &ev)
+	refineTraffic(s, &ev)
 	refineMetadata(s, &ev)
 	return ev
 }
@@ -309,14 +315,18 @@ func refineKubernetes(s Snapshot, ev *Evidence) {
 }
 
 // publishedHosts 는 reader·writer 그룹을 가리지 않은 현재 게시 host 집합이다. 방향 있는 health gate 의 기본 기준이다.
+// 복구 임계값을 기다리는 host 는 그 그룹의 목록에서 세지 않는다.
 func publishedHosts(ev *Evidence) map[string]bool {
 	out := map[string]bool{}
-	for _, p := range ev.Published {
+	for g, p := range ev.Published {
 		if p == nil || p.Broken {
 			continue
 		}
+		pending := ev.readerRecovery[g]
 		for _, h := range p.Hosts {
-			out[h] = true
+			if !pending[h] {
+				out[h] = true
+			}
 		}
 	}
 	return out
@@ -362,11 +372,7 @@ func refineHealth(s Snapshot, ev *Evidence) {
 	case ev.SourceCurrent != nil:
 		ips = ev.SourceCurrent.MemberIPs
 	}
-	inList := publishedHosts(ev)
-	for host := range s.ReaderRecovery {
-		delete(inList, host)
-	}
-	ev.Health = laneHealth(s, observation.LaneSource, ev.Members, ev.Endpoints, ips, inList)
+	ev.Health = laneHealth(s, observation.LaneSource, ev.Members, ev.Endpoints, ips, publishedHosts(ev))
 }
 
 // laneHealth 는 lane 하나의 member 별 정제 결과다. 이름 좌표는 endpoints[id], IP 좌표는 ips[그 이름] 과 맞는 probe 만
@@ -627,10 +633,24 @@ func refineTraffic(s Snapshot, ev *Evidence) {
 			bgNames = map[string]bool{}
 		}
 	}
+	// 그룹 조건은 writer 가 확정된 평상시에만 묻는다. 전환 중에는 green 의 임시 이름이 include·exclude 와 어긋난다.
+	matchable := bgNames == nil && ev.WriterState == WriterPresent
+	var sel Tick
+	if matchable {
+		sel = Tick{Options: s.Options, Evidence: *ev}
+	}
 	ev.Traffic = make(map[PgBouncerGroup]bool, len(s.Options.ReaderGroups))
 	for _, rg := range s.Options.ReaderGroups {
 		g := PgBouncerGroup{Role: RoleReader, Name: rg.Name}
 		on := false
+		if matchable && g != defaultReaderGroup {
+			if ids, ok := selectMembers(sel, g); ok && len(ids) == 0 {
+				if ev.unmatched == nil {
+					ev.unmatched = make(map[PgBouncerGroup]bool)
+				}
+				ev.unmatched[g] = true
+			}
+		}
 		if p := ev.Published[g]; p != nil && !p.Broken {
 			for _, h := range p.Hosts {
 				if bgNames != nil && (bgNames[h] || isIPHost(h)) {
@@ -653,7 +673,7 @@ func refineTraffic(s Snapshot, ev *Evidence) {
 				}
 			}
 		}
-		ev.Traffic[g] = on
+		ev.Traffic[g] = on && !ev.unmatched[g]
 	}
 }
 
