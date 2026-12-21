@@ -15,6 +15,7 @@ import (
 	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema"
 	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema/cel"
 	structuraldefaulting "k8s.io/apiextensions-apiserver/pkg/apiserver/schema/defaulting"
+	structuralpruning "k8s.io/apiextensions-apiserver/pkg/apiserver/schema/pruning"
 	apiservervalidation "k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	celconfig "k8s.io/apiserver/pkg/apis/cel"
@@ -132,6 +133,15 @@ func TestCRDIsAcceptedByAPIServerValidation(t *testing.T) {
 	if d := pgb.Properties["affinity"].Properties["nodeAffinity"].Description; d != "" {
 		t.Errorf("kubernetes sub-field description survived trim: %q", d)
 	}
+	for _, name := range []string{"podSecurityContext", "securityContext"} {
+		f := pgb.Properties[name]
+		if f.Description == "" {
+			t.Errorf("%s 의 한 줄 설명이 지워졌다", name)
+		}
+		if d := f.Properties["seccompProfile"].Description; d != "" {
+			t.Errorf("%s.seccompProfile description survived trim: %q", name, d)
+		}
+	}
 
 	// 1차 설계의 예시 CR 은 그대로 통과한다
 	example := loadCRFile(t, exampleCRPath)
@@ -207,6 +217,12 @@ func TestCRDIsAcceptedByAPIServerValidation(t *testing.T) {
 				"maxUnavailable": 1,
 			}
 		}, "mutually exclusive"},
+		{"pdb neither", func(spec map[string]interface{}) {
+			child(t, spec, "pgbouncer")["podDisruptionBudget"] = map[string]interface{}{}
+		}, "one of minAvailable or maxUnavailable is required"},
+		{"reader pdb policy only", func(spec map[string]interface{}) {
+			child(t, child(t, spec, "pgbouncer"), "reader")["podDisruptionBudget"] = map[string]interface{}{"unhealthyPodEvictionPolicy": "AlwaysAllow"}
+		}, "one of minAvailable or maxUnavailable is required"},
 		{"imagePullPolicy Sometimes", func(spec map[string]interface{}) {
 			child(t, spec, "agent")["imagePullPolicy"] = "Sometimes"
 		}, "spec.agent.imagePullPolicy"},
@@ -231,6 +247,40 @@ func TestCRDIsAcceptedByAPIServerValidation(t *testing.T) {
 		{"clusterName 64 chars", func(spec map[string]interface{}) {
 			child(t, spec, "discovery")["clusterName"] = "a" + strings.Repeat("b", 63)
 		}, "spec.discovery.clusterName"},
+		{"additionalReaders key 64 chars", func(spec map[string]interface{}) {
+			child(t, spec, "pgbouncer")["additionalReaders"] = map[string]interface{}{strings.Repeat("a", 64): map[string]interface{}{}}
+		}, "additionalReaders keys must be RFC 1123 labels"},
+		{"sessionAffinityConfig without ClientIP", func(spec map[string]interface{}) {
+			ensure(spec, "services", "writer")["sessionAffinityConfig"] = map[string]interface{}{
+				"clientIP": map[string]interface{}{"timeoutSeconds": int64(600)},
+			}
+		}, "sessionAffinityConfig requires sessionAffinity ClientIP"},
+		{"sessionAffinityConfig timeoutSeconds 0", func(spec map[string]interface{}) {
+			writer := ensure(spec, "services", "writer")
+			writer["sessionAffinity"] = "ClientIP"
+			writer["sessionAffinityConfig"] = map[string]interface{}{
+				"clientIP": map[string]interface{}{"timeoutSeconds": int64(0)},
+			}
+		}, "sessionAffinityConfig.clientIP.timeoutSeconds must be 1..86400"},
+		{"sessionAffinityConfig timeoutSeconds 86401", func(spec map[string]interface{}) {
+			writer := ensure(spec, "services", "writer")
+			writer["sessionAffinity"] = "ClientIP"
+			writer["sessionAffinityConfig"] = map[string]interface{}{
+				"clientIP": map[string]interface{}{"timeoutSeconds": int64(86401)},
+			}
+		}, "sessionAffinityConfig.clientIP.timeoutSeconds must be 1..86400"},
+		{"writer service sessionAffinity Sticky", func(spec map[string]interface{}) {
+			ensure(spec, "services", "writer")["sessionAffinity"] = "Sticky"
+		}, "spec.services.writer.sessionAffinity: Unsupported value"},
+		{"writer service externalTrafficPolicy Zone", func(spec map[string]interface{}) {
+			ensure(spec, "services", "writer")["externalTrafficPolicy"] = "Zone"
+		}, "spec.services.writer.externalTrafficPolicy: Unsupported value"},
+		{"reader service internalTrafficPolicy Zone", func(spec map[string]interface{}) {
+			ensure(spec, "services", "reader")["internalTrafficPolicy"] = "Zone"
+		}, "spec.services.reader.internalTrafficPolicy: Unsupported value"},
+		{"writer service healthCheckNodePort 70000", func(spec map[string]interface{}) {
+			ensure(spec, "services", "writer")["healthCheckNodePort"] = int64(70000)
+		}, "spec.services.writer.healthCheckNodePort"},
 	}
 	// Duration 일곱은 단위 없는 값·잘못된 표기·0·음수를 저장 전에 거부한다.
 	// switchResumeTimeout 음수는 selfResumeAfter 관계 규칙을 통과하므로 필드 규칙이 따로 막아야 한다.
@@ -270,6 +320,38 @@ func TestCRDIsAcceptedByAPIServerValidation(t *testing.T) {
 			}
 			t.Errorf("%q 를 기대했지만 오류가 없다: %v", tc.want, errs)
 		})
+	}
+}
+
+// ephemeral volume 의 volumeClaimTemplate.metadata 에 적은 label·annotation 은 저장 전 pruning 뒤에도 남는다.
+func TestCRDKeepsEphemeralVolumeClaimTemplateMetadata(t *testing.T) {
+	_, structural := schemaOf(t, readCRD(t))
+
+	metadata := map[string]interface{}{
+		"labels":      map[string]interface{}{"team": "db"},
+		"annotations": map[string]interface{}{"note": "scratch"},
+	}
+	obj := loadCR(t, minimalCR)
+	child(t, child(t, obj, "spec"), "pgbouncer")["volumes"] = []interface{}{
+		map[string]interface{}{
+			"name": "scratch",
+			"ephemeral": map[string]interface{}{
+				"volumeClaimTemplate": map[string]interface{}{
+					"metadata": metadata,
+					"spec": map[string]interface{}{
+						"accessModes": []interface{}{"ReadWriteOnce"},
+						"resources":   map[string]interface{}{"requests": map[string]interface{}{"storage": "1Gi"}},
+					},
+				},
+			},
+		},
+	}
+	structuralpruning.Prune(obj, structural, true)
+
+	for _, key := range []string{"labels", "annotations"} {
+		if _, ok := metadata[key]; !ok {
+			t.Errorf("volumeClaimTemplate.metadata.%s 가 pruning 으로 지워졌다: %v", key, metadata)
+		}
 	}
 }
 

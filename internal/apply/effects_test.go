@@ -222,7 +222,8 @@ func TestTrafficPatchIsConditional(t *testing.T) {
 func TestDeleteGroupOnlyWhenSpecDropsIt(t *testing.T) {
 	ctx := context.Background()
 	cr := createCR(t)
-	cr.Spec.PgBouncer.AdditionalReaders = map[string]v1alpha1.AdditionalReaderSpec{"analytics": {}}
+	cr.Spec.PgBouncer.AdditionalReaders = map[string]v1alpha1.AdditionalReaderSpec{
+		"analytics": {WorkloadOverrideSpec: v1alpha1.WorkloadOverrideSpec{PodDisruptionBudget: &policyPDB}}}
 	in, rejects := Merge(cr)
 	if len(rejects) > 0 {
 		t.Fatal(rejects)
@@ -238,7 +239,8 @@ func TestDeleteGroupOnlyWhenSpecDropsIt(t *testing.T) {
 		return k8s.Get(ctx, client.ObjectKey{Namespace: cr.Namespace, Name: n}, obj) == nil
 	}
 	cmName := contract.ConfigMapName(cr.Name, analyticsG.String())
-	if !exists(&appsv1.Deployment{}, name) || !exists(&corev1.Service{}, name) || !exists(&corev1.ConfigMap{}, cmName) {
+	if !exists(&appsv1.Deployment{}, name) || !exists(&corev1.Service{}, name) ||
+		!exists(&policyv1.PodDisruptionBudget{}, name) || !exists(&corev1.ConfigMap{}, cmName) {
 		t.Fatal("analytics group was not created")
 	}
 	// 같은 spec 의 다음 tick 은 아무것도 지우지 않는다 — 관측 실패는 삭제 근거가 아니다.
@@ -338,7 +340,9 @@ func TestCutoverAddsWithoutOverwriteAndRemovesOldKeys(t *testing.T) {
 	_ = k8s.Get(ctx, client.ObjectKeyFromObject(cm), &got)
 	t.Logf("after remove data=%v annotations=%v", keysOfMap(got.Data), keysOfMap(got.Annotations))
 	if _, ok := got.Data[oldKey]; ok || got.Data["unrelated"] != "x" || got.Data[contract.CurrentKey] == "" ||
-		got.Annotations["keep"] != "me" || got.Annotations[PublishedAtAnnotation(oldKey)] != "" {
+		got.Annotations["keep"] != "me" ||
+		got.Annotations[PublishedAtAnnotation(oldKey)] != "" || got.Annotations[SHAAnnotation(oldKey)] != "" ||
+		got.Annotations[PublishedAtAnnotation(contract.CurrentKey)] == "" || got.Annotations[SHAAnnotation(contract.CurrentKey)] == "" {
 		t.Fatalf("after remove: %v %v", got.Data, got.Annotations)
 	}
 }
@@ -435,5 +439,80 @@ func TestReclaimNeverDeletesRecreatedPod(t *testing.T) {
 	t.Logf("after reclaim err=%v deletionTimestamp=%v", err, got.DeletionTimestamp)
 	if err == nil && got.DeletionTimestamp == nil {
 		t.Fatal("the observed pod must be deleted")
+	}
+}
+
+// Deployment 와 ConfigMap 이 이미 없어도, 남은 Service·PDB 의 label 로 사라진 그룹을 찾아 지운다.
+func TestDeleteGroupFindsLeftoverServiceAndPDB(t *testing.T) {
+	ctx := context.Background()
+	cr := createCR(t)
+	cr.Spec.PgBouncer.AdditionalReaders = map[string]v1alpha1.AdditionalReaderSpec{
+		"analytics": {WorkloadOverrideSpec: v1alpha1.WorkloadOverrideSpec{PodDisruptionBudget: &policyPDB}}}
+	in, rejects := Merge(cr)
+	if len(rejects) > 0 {
+		t.Fatal(rejects)
+	}
+	e := Executor{Client: k8s, Clock: clocktest.New(time.Now())}
+	converge(t, e, in, writerG, readerG, analyticsG)
+	key := client.ObjectKey{Namespace: cr.Namespace, Name: cr.Name + "-reader-analytics"}
+	var dep appsv1.Deployment
+	if err := k8s.Get(ctx, key, &dep); err != nil {
+		t.Fatal(err)
+	}
+	for _, obj := range []client.Object{&corev1.Service{}, &policyv1.PodDisruptionBudget{}} {
+		if err := k8s.Get(ctx, key, obj); err != nil {
+			t.Fatalf("%T was not created: %v", obj, err)
+		}
+	}
+	// 게시 전이라 ConfigMap 은 없다. Deployment 까지 밖에서 지워지면 그룹을 가리키는 것은 Service·PDB 뿐이다.
+	if err := k8s.Delete(ctx, &dep); err != nil {
+		t.Fatal(err)
+	}
+	cr.Spec.PgBouncer.AdditionalReaders = nil
+	in, _ = Merge(cr)
+	converge(t, e, in)
+	for _, obj := range []client.Object{&corev1.Service{}, &policyv1.PodDisruptionBudget{}} {
+		if err := k8s.Get(ctx, key, obj); !apierrors.IsNotFound(err) {
+			t.Fatalf("%T of the dropped group must be deleted: %v", obj, err)
+		}
+	}
+}
+
+// 회수는 Get 으로 UID 를 확인한 뒤 Delete 한다. 그 사이에 같은 이름의 새 Pod 가 생기면 Delete 에 실은 UID precondition 이
+// 막아야 한다. Delete 가 API server 에 닿기 직전에 Pod 를 바꿔치기해 그 경합을 만든다.
+func TestReclaimPreconditionGuardsPodRecreatedAfterGet(t *testing.T) {
+	ctx := context.Background()
+	cr := createCR(t)
+	in, _ := Merge(cr)
+	mk := func() *corev1.Pod {
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "orders-reader-abc-1", Namespace: cr.Namespace},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "x"}}}}
+		if err := k8s.Create(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	old := mk()
+	var fresh *corev1.Pod
+	racing := interceptor.Funcs{Delete: func(ctx context.Context, c client.WithWatch, o client.Object, opts ...client.DeleteOption) error {
+		if fresh == nil {
+			if err := c.Delete(ctx, old.DeepCopy(), client.GracePeriodSeconds(0)); err != nil {
+				return err
+			}
+			fresh = mk()
+		}
+		return c.Delete(ctx, o, opts...)
+	}}
+	e := Executor{Client: interceptor.NewClient(k8s, racing), Clock: clocktest.New(time.Now())}
+	if err := e.Effects(ctx, in, control.Decision{Reclaim: []control.PodRef{{Name: old.Name, UID: string(old.UID)}}}, nil, nil); err != nil {
+		t.Fatalf("a refused precondition must not fail the tick: %v", err)
+	}
+	if fresh == nil {
+		t.Fatal("reclaim never reached Delete")
+	}
+	var got corev1.Pod
+	if err := k8s.Get(ctx, client.ObjectKeyFromObject(fresh), &got); err != nil || got.UID != fresh.UID || got.DeletionTimestamp != nil {
+		t.Fatalf("the pod recreated between Get and Delete must survive: err=%v uid=%s want=%s deletionTimestamp=%v",
+			err, got.UID, fresh.UID, got.DeletionTimestamp)
 	}
 }

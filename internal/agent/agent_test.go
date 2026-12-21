@@ -592,13 +592,24 @@ func TestRunInit(t *testing.T) {
 		go func() { done <- RunInit(context.Background(), env, k, p, nopLog{}) }()
 		foreign := good
 		foreign.Group = "writer"
-		k.send(nil)
-		k.send(map[string]string{contract.CurrentKey: "{broken"})
-		k.send(map[string]string{contract.CurrentKey: string(encode(t, foreign)), "desired.v9.json": "{}"})
+		// latestBox 는 최신 게시물만 남긴다. 입력마다 그 사유가 state annotation 에 실릴 때까지 기다려야 셋 모두 처리된다.
+		for _, step := range []struct {
+			data   map[string]string
+			reason string
+		}{
+			{nil, "no desired published"},
+			{map[string]string{contract.CurrentKey: "{broken"}, "desired is not readable"},
+			{map[string]string{contract.CurrentKey: string(encode(t, foreign)), "desired.v9.json": "{}"}, "desired is for another identity"},
+		} {
+			k.send(step.data)
+			eventually(t, 2*time.Second, "init waiting reason: "+step.reason, func() bool {
+				return strings.Contains(k.annotation(contract.AnnotationState), step.reason)
+			})
+		}
 		select {
 		case err := <-done:
 			t.Fatalf("init ended early: %v", err)
-		case <-time.After(100 * time.Millisecond):
+		default:
 		}
 		if _, err := os.Stat(p.Marker); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal("marker written for an unusable desired")
@@ -638,13 +649,23 @@ func TestRunInit(t *testing.T) {
 		octal, padded := good, good
 		octal.Settings = map[string]string{"listen_port": "06432", "unix_socket_dir": "/var/run/pgbouncer"}
 		padded.Settings = map[string]string{"listen_port": "6432", "unix_socket_dir": "/var/run/pgbouncer "}
-		for _, d := range []contract.Desired{octal, padded} {
-			k.send(map[string]string{contract.CurrentKey: string(encode(t, d))})
-			select {
-			case err := <-done:
-				t.Fatalf("init accepted settings %v: %v", d.Settings, err)
-			case <-time.After(100 * time.Millisecond):
-			}
+		// 입력마다 거절 사유(그 입력의 좌표가 적힌 문구)가 state annotation 에 실릴 때까지 기다린다. annotation 은 JSON 이라 따옴표가 \" 다.
+		for _, step := range []struct {
+			d      contract.Desired
+			reason string
+		}{
+			{octal, `listen_port=\"06432\"`},
+			{padded, `unix_socket_dir=\"/var/run/pgbouncer \"`},
+		} {
+			k.send(map[string]string{contract.CurrentKey: string(encode(t, step.d))})
+			eventually(t, 2*time.Second, "init refusing "+step.reason, func() bool {
+				return strings.Contains(k.annotation(contract.AnnotationState), step.reason)
+			})
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("init accepted unusable socket coordinates: %v", err)
+		default:
 		}
 		if _, err := os.Stat(p.Marker); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal("marker written for unusable socket coordinates")
@@ -760,37 +781,40 @@ func TestPauseRetryKeepsSelfResumeClock(t *testing.T) {
 	}
 }
 
-// 파일을 바꾼 뒤 RELOAD 가 실패하면, 재시도에서 파일이 그대로여도 RELOAD 를 생략하지 않는다.
+// 파일을 바꾼 뒤 RELOAD 가 실패하면, 재시도에서 파일이 그대로여도 RELOAD 를 생략하지 않는다. 그 사이 Agent 가 재시작해도 같다.
 func TestReloadOwedAfterFailure(t *testing.T) {
-	f := newFixture(t, nil) // Ack 없는 새 Pod: marker 가 같은 세대면 RELOAD 생략 조건이 선다
-	d := desired(1, contract.ApplyReload)
-	if err := WriteMarker(f.paths.Marker, Marker{ContractVersion: d.ContractVersion, DesiredGeneration: d.DesiredGeneration}); err != nil {
-		t.Fatal(err)
-	}
-	f.restart(t)
-	fail := true
-	f.dial.exec = func(_ context.Context, _ int, sql string) error {
-		if sql == "RELOAD" && fail {
-			return &pgconn.PgError{Severity: "ERROR", Message: "config file has errors"}
-		}
-		return nil
-	}
-	ctx := context.Background()
-	if out := f.app.Apply(ctx, encode(t, d)); out != OutcomeFailed {
-		t.Fatalf("outcome %s", out)
-	}
-	fail = false
-	n := len(f.rec.all())
-	if out := f.app.Apply(ctx, encode(t, d)); out != OutcomeAcked {
-		t.Fatalf("retry outcome %s", out)
-	}
-	if !strings.Contains(strings.Join(f.rec.all()[n:], ","), "RELOAD") {
-		t.Fatalf("the retry must not skip the owed reload: %v", f.rec.all()[n:])
-	}
-	// Agent 가 재시작해도(새 Applier, 메모리 상태 없음) 지워진 marker 때문에 RELOAD 를 생략하지 않는다.
-	m, err := ReadMarker(f.app.Paths.Marker)
-	if err != nil || m.ContractVersion != 0 || m.DesiredGeneration != 0 {
-		t.Fatalf("marker after rewrite = %+v %v", m, err)
+	for name, restart := range map[string]bool{"retry in the same process": false, "retry after an agent restart": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, nil) // Ack 없는 새 Pod: marker 가 같은 세대면 RELOAD 생략 조건이 선다
+			d := desired(1, contract.ApplyReload)
+			if err := WriteMarker(f.paths.Marker, Marker{ContractVersion: d.ContractVersion, DesiredGeneration: d.DesiredGeneration}); err != nil {
+				t.Fatal(err)
+			}
+			f.restart(t)
+			fail := true
+			f.dial.exec = func(_ context.Context, _ int, sql string) error {
+				if sql == "RELOAD" && fail {
+					return &pgconn.PgError{Severity: "ERROR", Message: "config file has errors"}
+				}
+				return nil
+			}
+			ctx := context.Background()
+			if out := f.app.Apply(ctx, encode(t, d)); out != OutcomeFailed {
+				t.Fatalf("outcome %s", out)
+			}
+			if restart {
+				// 새 Applier 는 메모리의 reloadOwed 를 모른다. 파일을 바꾸기 전에 지운 marker 만이 RELOAD 가 남았음을 알린다.
+				f.restart(t)
+			}
+			fail = false
+			n := len(f.rec.all())
+			if out := f.app.Apply(ctx, encode(t, d)); out != OutcomeAcked {
+				t.Fatalf("retry outcome %s", out)
+			}
+			if !strings.Contains(strings.Join(f.rec.all()[n:], ","), "RELOAD") {
+				t.Fatalf("the retry must not skip the owed reload: %v", f.rec.all()[n:])
+			}
+		})
 	}
 }
 
@@ -1054,23 +1078,30 @@ func withDB(d contract.Desired) contract.Desired {
 	return d
 }
 
-// marker 의 렌더 세대는 파일을 바꾸기 전에 지운다. 바꾸는 도중에 멈춰도 재시작한 Agent 가 RELOAD 를 건너뛰지 않는다.
+// marker 의 렌더 세대는 어느 파일을 바꾸기보다도 먼저 지운다. 바꾸는 도중에 멈춰도 재시작한 Agent 가 RELOAD 를 건너뛰지 않는다.
 func TestMarkerClearedBeforeFilesReplaced(t *testing.T) {
-	f := newFixture(t, nil)
-	d := desired(4, contract.ApplyReload)
-	if err := WriteMarker(f.paths.Marker, Marker{ContractVersion: d.ContractVersion, DesiredGeneration: d.DesiredGeneration, SocketDir: "/s", ListenPort: 6432}); err != nil {
-		t.Fatal(err)
-	}
-	f.restart(t)
-	if err := os.Mkdir(f.paths.Userlist, 0o755); err != nil { // 두 번째 파일 쓰기가 실패한다
-		t.Fatal(err)
-	}
-	if out := f.app.Apply(context.Background(), encode(t, d)); out != OutcomeFailed {
-		t.Fatalf("outcome = %s", out)
-	}
-	m, err := ReadMarker(f.paths.Marker)
-	if err != nil || m != (Marker{SocketDir: "/s", ListenPort: 6432}) {
-		t.Fatalf("marker after a partial replace = %+v %v", m, err)
+	for name, blocked := range map[string]func(Paths) string{
+		"first write (pgbouncer.ini) fails": func(p Paths) string { return p.INI },
+		"second write (userlist.txt) fails": func(p Paths) string { return p.Userlist },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, nil)
+			d := desired(4, contract.ApplyReload)
+			if err := WriteMarker(f.paths.Marker, Marker{ContractVersion: d.ContractVersion, DesiredGeneration: d.DesiredGeneration, SocketDir: "/s", ListenPort: 6432}); err != nil {
+				t.Fatal(err)
+			}
+			f.restart(t)
+			if err := os.Mkdir(blocked(f.paths), 0o755); err != nil { // 이 경로가 디렉터리라 그 파일 쓰기(rename)가 실패한다
+				t.Fatal(err)
+			}
+			if out := f.app.Apply(context.Background(), encode(t, d)); out != OutcomeFailed {
+				t.Fatalf("outcome = %s", out)
+			}
+			m, err := ReadMarker(f.paths.Marker)
+			if err != nil || m != (Marker{SocketDir: "/s", ListenPort: 6432}) {
+				t.Fatalf("marker after a failed replace = %+v %v", m, err)
+			}
+		})
 	}
 }
 
@@ -1297,22 +1328,32 @@ func TestRunInitRetriesRenderFailure(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
+	// 두 실패는 문구가 다르다: 첫째는 "password 가 둘이다", 둘째는 "1번째 줄이 … 형식이 아니다".
+	const firstReason, secondReason = "password 가 둘이다", "1번째 줄"
+	renderFailures := func() []string {
+		var out []string
+		for _, m := range log.all() {
+			if strings.HasPrefix(m, "init waiting: render failed") {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
 	waitFor("render failure in the state annotation", func() bool {
 		return strings.Contains(k.annotation(contract.AnnotationState), "render failed") &&
-			strings.Contains(k.annotation(contract.AnnotationState), "password")
+			strings.Contains(k.annotation(contract.AnnotationState), firstReason)
 	})
 
 	writeSecret(t, p.UserSecretDir, contract.SecretKeyUserlist, "pgba_admin other-pw\n") // 다른 이유로 실패한다
 	send()
-	waitFor("the changed reason logged again", func() bool {
-		n := 0
-		for _, m := range log.all() {
-			if strings.HasPrefix(m, "init waiting: render failed") {
-				n++
-			}
-		}
-		return n == 2
+	waitFor("the changed reason in the state annotation", func() bool {
+		st := k.annotation(contract.AnnotationState)
+		return strings.Contains(st, secondReason) && !strings.Contains(st, firstReason)
 	})
+	// 로그는 annotation 보다 먼저 남는다. 사유마다 한 줄씩, 바뀐 사유의 문구로 남아야 한다.
+	if got := renderFailures(); len(got) != 2 || !strings.Contains(got[0], firstReason) || !strings.Contains(got[1], secondReason) {
+		t.Fatalf("render failure logs = %q", got)
+	}
 
 	writeSecret(t, p.UserSecretDir, contract.SecretKeyUserlist, `"app_user" "pw"`+"\n") // 고쳤다. 새 게시는 없다
 	select {
@@ -1325,5 +1366,224 @@ func TestRunInitRetriesRenderFailure(t *testing.T) {
 	}
 	if st := k.annotation(contract.AnnotationState); strings.Contains(st, "initWaiting") {
 		t.Fatalf("init finished but the state annotation still has its waiting reason: %s", st)
+	}
+	if got := renderFailures(); len(got) != 2 {
+		t.Fatalf("a reason that did not change was logged again: %q", got)
+	}
+}
+
+// 정리 RESUME 이 "이미 해제됨" 으로 돌아오면 pause 는 이미 풀려 있다. 실패로 적지 않고 자가 해제 측정을 지운다.
+func TestCleanupResumeAlreadyResumedClearsPause(t *testing.T) {
+	f := newFixture(t, &contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 1})
+	f.dial.exec = func(_ context.Context, _ int, sql string) error {
+		switch sql {
+		case "RELOAD":
+			return &pgconn.PgError{Severity: "ERROR", Message: "config file has errors"}
+		case "RESUME":
+			return &pgconn.PgError{Severity: "ERROR", Message: "pooler is not paused/suspended"}
+		}
+		return nil
+	}
+	if out := f.app.Apply(context.Background(), encode(t, desired(2, contract.ApplyPauseReloadResume))); out != OutcomeFailed {
+		t.Fatalf("outcome = %s", out)
+	}
+	if got := strings.Join(sqls(f.rec.all()), ","); got != "SHOW VERSION,PAUSE,RELOAD,RESUME" {
+		t.Fatalf("order = %s", got)
+	}
+	if !f.disp.pausedSince.IsZero() {
+		t.Fatal("an already-resumed cleanup RESUME left the self-resume measurement running")
+	}
+	if msgs := strings.Join(f.state.bestEffortErrors, "\n"); strings.Contains(msgs, "cleanup RESUME") {
+		t.Fatalf("an already-resumed cleanup RESUME was recorded as a failure: %s", msgs)
+	}
+}
+
+// Ack 를 읽는 일(bindAck)이 자가 RESUME 을 보내는 사이에 끝나도, 그 자가 해제는 읽은 Ack 세대의 selfResumed 로 남는다.
+func TestBindAckDuringSelfResumeKeepsRecord(t *testing.T) {
+	f := newFixture(t, &contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 2})
+	now := time.Unix(1000, 0)
+	f.disp.Clock = func() time.Time { return now }
+	f.disp.OnSelfResume = f.app.MarkSelfResumed // CurrentAck 는 비워 둔다. Ack 를 아직 읽지 못한 Run 과 같다
+	f.dial.rows = func(sql string) []map[string]string {
+		if sql == "SHOW STATE" {
+			return []map[string]string{{"key": "active", "value": "yes"}, {"key": "paused", "value": "yes"}}
+		}
+		return nil
+	}
+	f.dial.exec = func(_ context.Context, _ int, sql string) error {
+		if sql == "RESUME" {
+			f.disp.bindAck(f.app.Current()) // RESUME 이 PgBouncer 에 가 있는 사이 Run 이 Ack 를 읽었다
+		}
+		return nil
+	}
+	ctx := context.Background()
+	f.disp.tick(ctx) // 세대를 모르는 pause 를 발견한다
+	now = now.Add(time.Minute)
+	f.disp.tick(ctx) // 자가 RESUME
+	if n := strings.Count(strings.Join(sqls(f.rec.all()), ","), "RESUME"); n != 1 {
+		t.Fatalf("RESUME count = %d", n)
+	}
+	f.disp.publish(ctx)
+	if a, _ := f.app.Current(); !a.SelfResumed {
+		t.Fatal("selfResumed lost when the ack was bound while the self RESUME was in flight")
+	}
+}
+
+// 앞 세대의 자가 해제 기록을 아직 쓰지 못했는데 다음 세대의 자가 해제가 일어나도, 두 기록 모두 남는다.
+func TestSelfResumeRecordSurvivesLaterSelfResume(t *testing.T) {
+	f := newFixture(t, &contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 2})
+	now := time.Unix(1000, 0)
+	f.disp.Clock = func() time.Time { return now }
+	f.disp.OnSelfResume, f.disp.CurrentAck = f.app.MarkSelfResumed, f.app.Current
+	f.dial.rows = func(sql string) []map[string]string {
+		if sql == "SHOW STATE" {
+			return []map[string]string{{"key": "active", "value": "yes"}, {"key": "paused", "value": "yes"}}
+		}
+		return nil
+	}
+	ctx := context.Background()
+	f.disp.notePause(now, contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 2})
+	now = now.Add(time.Minute)
+	f.disp.tick(ctx) // 2세대의 자가 RESUME
+	f.acks.err = errors.New("apiserver unavailable")
+	f.disp.publish(ctx) // 기록하지 못했다
+	f.disp.notePause(now, contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 3})
+	now = now.Add(time.Minute)
+	f.disp.tick(ctx) // 3세대의 자가 RESUME. Ack 는 아직 2세대다
+	if n := strings.Count(strings.Join(sqls(f.rec.all()), ","), "RESUME"); n != 2 {
+		t.Fatalf("RESUME count = %d", n)
+	}
+	f.acks.err = nil
+	f.disp.publish(ctx)
+	if a, _ := f.app.Current(); a.AppliedGeneration != 2 || !a.SelfResumed {
+		t.Fatalf("the earlier generation's selfResumed was lost: %+v", a)
+	}
+	if out := f.app.Apply(ctx, encode(t, desired(3, contract.ApplyReload))); out != OutcomeAcked {
+		t.Fatalf("gen3 outcome = %s", out)
+	}
+	if a, _ := f.app.Current(); a.AppliedGeneration != 3 || !a.SelfResumed {
+		t.Fatalf("the later generation's selfResumed was lost: %+v", a)
+	}
+}
+
+// cancelOnPatchKube 는 첫 state annotation 쓰기 안에서 fire 를 한 번 부른다.
+type cancelOnPatchKube struct {
+	*fakeKube
+	once sync.Once
+	fire func()
+}
+
+func (k *cancelOnPatchKube) PatchPodAnnotations(ctx context.Context, namespace, pod string, set map[string]string) error {
+	k.once.Do(k.fire)
+	return k.fakeKube.PatchPodAnnotations(ctx, namespace, pod, set)
+}
+
+// ctx 가 끝난 뒤에는 유효한 게시물이 와 있어도 렌더를 시작하지 않고 ctx.Err() 를 돌려준다.
+// select 는 준비된 갈래 가운데 하나를 무작위로 고르므로 여러 번 돌려 본다.
+func TestRunInitDoesNotRenderAfterCancel(t *testing.T) {
+	env := Env{Namespace: "db", PodName: "p", Group: "writer", Role: "writer", ConfigMap: "example-writer"}
+	good := desired(5, contract.ApplyReload)
+	good.Settings = map[string]string{"listen_port": "6432", "unix_socket_dir": "/var/run/pgbouncer"}
+	for i := 0; i < 20; i++ {
+		p := testPaths(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		k := &cancelOnPatchKube{fakeKube: &fakeKube{ready: make(chan struct{})}}
+		// "no desired published" 사유를 쓰는 동안 유효한 게시물이 오고 ctx 가 끝난다. 다음 select 에는 둘 다 준비돼 있다.
+		k.fire = func() {
+			k.send(map[string]string{contract.CurrentKey: string(encode(t, good))})
+			cancel()
+		}
+		done := make(chan error, 1)
+		go func() { done <- RunInit(ctx, env, k, p, nopLog{}) }()
+		k.send(nil)
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("run %d: err = %v, want context.Canceled", i, err)
+		}
+		if _, err := os.Stat(p.Marker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("run %d: init rendered after its context ended", i)
+		}
+		cancel()
+	}
+}
+
+// 끊긴 재사용 연결에서 실패해 새 연결로 다시 보낸 자가 RESUME 이 "이미 해제됨" 을 받으면, 첫 RESUME 이 PgBouncer 에서
+// 실행되고 응답만 잃었을 수 있다. 자가 해제로 기록한다.
+func TestSelfResumeAlreadyResumedAfterRetryIsRecorded(t *testing.T) {
+	f := newFixture(t, &contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 2})
+	now := time.Unix(1000, 0)
+	f.disp.Clock = func() time.Time { return now }
+	f.disp.OnSelfResume, f.disp.CurrentAck = f.app.MarkSelfResumed, f.app.Current
+	f.dial.rows = func(sql string) []map[string]string {
+		if sql == "SHOW STATE" {
+			return []map[string]string{{"key": "active", "value": "yes"}, {"key": "paused", "value": "yes"}}
+		}
+		return nil
+	}
+	resumes := 0
+	f.dial.exec = func(_ context.Context, _ int, sql string) error {
+		if sql != "RESUME" {
+			return nil
+		}
+		resumes++
+		if resumes == 1 {
+			return errors.New("conn closed") // PgBouncer 는 실행했고 응답만 잃었다
+		}
+		return &pgconn.PgError{Severity: "ERROR", Message: "pooler is not paused/suspended"}
+	}
+	ctx := context.Background()
+	if err := f.disp.B.exec(ctx, "RELOAD"); err != nil { // B 를 이미 열려 있던 연결로 만든다
+		t.Fatal(err)
+	}
+	f.disp.tick(ctx)
+	now = now.Add(time.Minute)
+	f.disp.tick(ctx)
+	if resumes != 2 {
+		t.Fatalf("RESUME sent %d times, want the lost attempt and one resend", resumes)
+	}
+	if !f.disp.pausedSince.IsZero() {
+		t.Fatal("the measurement kept running after the pause was released")
+	}
+	f.disp.publish(ctx)
+	if a, _ := f.app.Current(); !a.SelfResumed {
+		t.Fatal("selfResumed lost when the resent self RESUME found the pause already released")
+	}
+}
+
+// 자가 RESUME 이 첫 시도에서 곧바로 "이미 해제됨" 을 받으면 다른 경로가 먼저 푼 것이다. 측정만 지우고 selfResumed 는 남기지 않는다.
+func TestSelfResumeAlreadyResumedOnFirstAttemptIsNotRecorded(t *testing.T) {
+	f := newFixture(t, &contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 2})
+	now := time.Unix(1000, 0)
+	f.disp.Clock = func() time.Time { return now }
+	f.disp.OnSelfResume, f.disp.CurrentAck = f.app.MarkSelfResumed, f.app.Current
+	f.dial.rows = func(sql string) []map[string]string {
+		if sql == "SHOW STATE" {
+			return []map[string]string{{"key": "active", "value": "yes"}, {"key": "paused", "value": "yes"}}
+		}
+		return nil
+	}
+	resumes := 0
+	f.dial.exec = func(_ context.Context, _ int, sql string) error {
+		if sql != "RESUME" {
+			return nil
+		}
+		resumes++
+		return &pgconn.PgError{Severity: "ERROR", Message: "pooler is not paused/suspended"}
+	}
+	ctx := context.Background()
+	if err := f.disp.B.exec(ctx, "RELOAD"); err != nil { // 이미 열려 있던 연결이어도 첫 시도의 답이면 기록하지 않는다
+		t.Fatal(err)
+	}
+	f.disp.tick(ctx)
+	now = now.Add(time.Minute)
+	f.disp.tick(ctx)
+	if resumes != 1 {
+		t.Fatalf("RESUME sent %d times", resumes)
+	}
+	if !f.disp.pausedSince.IsZero() {
+		t.Fatal("the measurement kept running after the pause was found released")
+	}
+	f.disp.publish(ctx)
+	if a, _ := f.app.Current(); a.SelfResumed {
+		t.Fatal("selfResumed recorded for a pause that another path released")
 	}
 }

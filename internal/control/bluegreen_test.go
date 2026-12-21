@@ -289,6 +289,9 @@ func (e *bgEnv) snapshot() Snapshot {
 		}
 		probe(observation.LaneSource, id, observation.CoordinateIP, blueIP(i), id, ident, ro)
 		if e.nameUnknown {
+			// world.snapshot 이 만든 이름 좌표 probe 를 지운다. 남겨 두면 좌표가 Known=true 로 읽힌다.
+			delete(s.Probes, observation.ProbeKey{Lane: observation.LaneSource, Member: id,
+				Coordinate: observation.Coordinate{Kind: observation.CoordinateName, Address: host(id)}})
 			continue
 		}
 		if e.handedOver && i < len(e.green) && !e.badName[i] {
@@ -489,13 +492,28 @@ func TestBlueGreenFailureResumesFirst(t *testing.T) {
 func TestBlueGreenConfirmTimeoutRestoresTLS(t *testing.T) {
 	e := newBG()
 	e.step(t, true)
+	want := map[PgBouncerGroup][]string{
+		writerGroup:        {host("orders-1")},
+		defaultReaderGroup: {host("orders-2"), host("orders-3")},
+	}
+	for g := range want {
+		if p := e.w.published[g]; p.ServerTLSMode != TLSRequire {
+			t.Fatalf("setup: %s must be prepared with TLS require: %+v", g, p)
+		}
+	}
 	e.status = observation.SwitchInitiated
 	e.step(t, true)
 	e.w.now = e.w.now.Add(3 * time.Minute)
 	d := e.step(t, false)
 	c := d.Status.Transition
-	if c.Exit != ExitTimeout || !c.EndedAt.IsZero() || d.Publish[writerGroup].ServerTLSMode != "" || d.Publish[writerGroup].Hosts[0] != host("orders-1") {
-		t.Fatalf("timeout cancel tick: exit=%q publish=%+v", c.Exit, d.Publish[writerGroup])
+	if c.Exit != ExitTimeout || !c.EndedAt.IsZero() {
+		t.Fatalf("timeout cancel tick: exit=%q ended=%v", c.Exit, !c.EndedAt.IsZero())
+	}
+	for g, hosts := range want {
+		p, ok := d.Publish[g]
+		if !ok || p.ServerTLSMode != "" || !reflect.DeepEqual(p.Hosts, hosts) {
+			t.Fatalf("timeout cancel tick: %s must return to the user TLS on the same hosts: published=%v %+v", g, ok, p)
+		}
 	}
 	d = e.step(t, false)
 	c = d.Status.Transition
@@ -544,7 +562,8 @@ func TestObservationPlanNormal(t *testing.T) {
 	t.Logf("plan source=%+v monitor=%+v phase=%s", p.Source.Writer, p.Monitor, p.Phase)
 	if p.Phase != observation.PhaseNormal || p.Source.Writer.Host != "orders.cluster-"+testDomain ||
 		p.Source.Reader.Host != "orders.cluster-ro-"+testDomain || p.Source.Mode != observation.ModeNormal ||
-		p.Source.Every != 3*time.Second || p.Monitor.Every != 10*time.Second || p.Monitor.MissingThreshold != 3 || p.Target != nil {
+		p.Source.Every != 3*time.Second || p.Monitor.Every != 10*time.Second || p.Monitor.MissingThreshold != 3 ||
+		p.Monitor.MissingAfter != 30*time.Second || p.Target != nil {
 		t.Fatalf("normal plan = %+v", p)
 	}
 }
@@ -616,16 +635,17 @@ func TestBlueGreenHoldsWithoutKubernetes(t *testing.T) {
 	e := newBG()
 	twoWayToSwitchDone(t, e)
 	e.greenWritable = true
-	before := e.w.transition
+	// snapshot 은 e.w.transition 포인터를 그대로 싣는다. Decide 가 그 값을 고쳐도 드러나도록 깊은 사본과 견준다.
+	before := copyCursor(e.w.transition)
 	s := e.snapshot()
 	s.Kubernetes = nil
 	d := Decide(s)
-	c := d.Status.Transition
-	if c.Phase != before.Phase || c.Step != before.Step {
-		t.Fatalf("cursor moved without kubernetes facts: %s/%s -> %s/%s", before.Phase, before.Step, c.Phase, c.Step)
+	if c := d.Status.Transition; !reflect.DeepEqual(c, before) {
+		t.Fatalf("cursor changed without kubernetes facts:\n got %+v payload=%+v\nwant %+v payload=%+v",
+			c, c.BlueGreen, before, before.BlueGreen)
 	}
-	if len(c.BlueGreen.Published) != len(before.BlueGreen.Published) {
-		t.Fatalf("no receipt may be made without kubernetes facts: %+v", c.BlueGreen.Published)
+	if !reflect.DeepEqual(e.w.transition, before) {
+		t.Fatalf("Decide changed the snapshot cursor: %+v payload=%+v", e.w.transition, e.w.transition.BlueGreen)
 	}
 }
 
@@ -1739,5 +1759,115 @@ func TestBlueGreenSwitchModeMatrix(t *testing.T) {
 				t.Fatalf("oneShot=%v resumeObligation=%v for %s", b.OneShot, b.ResumeObligation, tc.writer)
 			}
 		})
+	}
+}
+
+// writer 행이 둘로 보이는 회차(WriterCount!=1)의 writer 행도 member 다. 그 행에 green 임시 이름이 남아 있으면
+// Settle 을 끝내지 않는다(D-130).
+func TestBlueGreenSettleWaitsForConflictingWriterRowRename(t *testing.T) {
+	e := newBG()
+	twoWayToResumeDone(t, e)
+	e.handedOver = true
+	if d := e.step(t, true); phaseOf(d) != "Settle/Started" {
+		t.Fatalf("setup: %s", phaseOf(d))
+	}
+	e.status = observation.SwitchCompleted
+	s := e.snapshot()
+	src := s.Discovery[observation.LaneSource]
+	cur := *src.Current
+	top := cur.Topology
+	top.Writer, top.WriterCount = "", 2
+	top.Endpoints = map[string]string{"orders-1-green": host("orders-1-green")}
+	for id, h := range cur.Topology.Endpoints {
+		top.Endpoints[id] = h
+	}
+	cur.Topology = top
+	src.Current = &cur
+	s.Discovery[observation.LaneSource] = src
+	if d := Decide(s); phaseOf(d) != "Settle/Started" {
+		t.Fatalf("a writer row with a temporary name must hold Settle: %s", phaseOf(d))
+	}
+	if d := e.step(t, true); phaseOf(d) != "Settle/Done" {
+		t.Fatalf("only start names left: %s", phaseOf(d))
+	}
+}
+
+// report 의 Health 는 target lane 을 관측하는 동안 target key 도 싣는다. 배포가 없으면 target key 가 없다.
+func TestReportIncludesTargetLaneHealth(t *testing.T) {
+	if h, ok := Decide(stableWorld().snapshot()).Status.Report.Health[observation.LaneTarget]; ok {
+		t.Fatalf("no target lane without a blue/green deployment: %v", h)
+	}
+	e := newBG()
+	d := e.step(t, true)
+	want := map[string]HealthLabel{"orders-1-green": HealthHealthy, "orders-2-green": HealthHealthy}
+	if got := d.Status.Report.Health[observation.LaneTarget]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("target lane health = %v, want %v", got, want)
+	}
+	if len(d.Status.Report.Health[observation.LaneSource]) != 3 {
+		t.Fatalf("source lane health = %v", d.Status.Report.Health[observation.LaneSource])
+	}
+}
+
+// 되돌림의 blue Receipt 는 port 까지 지금의 source port 와 같을 때만 재사용한다. port 가 달라졌으면 새로 게시하고,
+// 그 게시가 내구화되기 전에는 끝내지 않는다(7.2).
+func TestBlueGreenRollbackFollowsSourcePort(t *testing.T) {
+	e := newBG()
+	twoWayToSwitchDone(t, e)
+	e.status = observation.SwitchFailed
+	e.step(t, false)      // RESUME 만 게시한다
+	d := e.step(t, false) // blue 이름을 port 5432 로 게시하고 Receipt 를 남긴다
+	if w := d.Publish[writerGroup]; w.Hosts[0] != host("orders-1") || w.Port != 5432 {
+		t.Fatalf("setup: rollback publish = %+v", w)
+	}
+	s := e.snapshot()
+	src := s.Discovery[observation.LaneSource]
+	cur := *src.Current
+	cur.Topology.Port = 6432
+	src.Current = &cur
+	s.Discovery[observation.LaneSource] = src
+	d = Decide(s)
+	if w := d.Publish[writerGroup]; w.Port != 6432 || !d.Status.Transition.EndedAt.IsZero() {
+		t.Fatalf("rollback must republish with the current source port before it ends: writer=%+v ended=%v",
+			w, !d.Status.Transition.EndedAt.IsZero())
+	}
+}
+
+// 1차 점프 때 좌표를 만들지 못한 reader 그룹은 뒤에 좌표가 생겨도 target IP 를 게시하지 않는다. blue 게시에 남아
+// 단계 대기에 끼지 않고, Settle 의 표준 이름 게시에서 함께 돌아온다(D-105).
+func TestBlueGreenGroupWithoutCoordinateAtSwitchStaysOnBlue(t *testing.T) {
+	e := newBG()
+	e.ipUnknown = map[int]bool{1: true} // green reader 의 IP 좌표 결과가 아직 없다
+	e.step(t, true)
+	e.status = observation.SwitchInitiated
+	e.step(t, true)
+	e.status, e.blueLocked = observation.SwitchInProgress, true
+	d := e.step(t, true)
+	if _, ok := d.Status.Transition.BlueGreen.TargetIPPublished[defaultReaderGroup]; ok || phaseOf(d) != "Switch/Started" {
+		t.Fatalf("setup: the reader group must have no target coordinate at the switch: %s", phaseOf(d))
+	}
+	if d = e.step(t, true); phaseOf(d) != "Switch/Done" {
+		t.Fatalf("setup: %s", phaseOf(d))
+	}
+	e.ipUnknown, e.greenWritable = nil, true // 좌표가 뒤늦게 생겼다
+	blue := []string{host("orders-2"), host("orders-3")}
+	for _, want := range []string{"Resume/Started", "Resume/Done"} {
+		d = e.step(t, true)
+		if phaseOf(d) != want {
+			t.Fatalf("%s, want %s", phaseOf(d), want)
+		}
+		if _, ok := d.Status.Transition.BlueGreen.TargetIPPublished[defaultReaderGroup]; ok {
+			t.Fatalf("%s: a late target-IP receipt was made for the reader group", want)
+		}
+		if p, ok := d.Publish[defaultReaderGroup]; ok {
+			t.Fatalf("%s: the reader group must stay as published: %+v", want, p)
+		}
+		if got := e.w.published[defaultReaderGroup].Hosts; !reflect.DeepEqual(got, blue) {
+			t.Fatalf("%s: reader key = %v, want the blue names %v", want, got, blue)
+		}
+	}
+	e.handedOver = true
+	d = e.step(t, true)
+	if r := d.Publish[defaultReaderGroup]; phaseOf(d) != "Settle/Started" || !reflect.DeepEqual(r.Hosts, []string{host("orders-2")}) || r.ServerTLSMode != "" {
+		t.Fatalf("settle must bring the reader group back on canonical names: %s %+v", phaseOf(d), r)
 	}
 }

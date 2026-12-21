@@ -423,18 +423,12 @@ type Options struct {
 	// PodReclaimTimeout 은 max(Pod 생성 시각, 현행 key 게시 시각) 부터 재는 회수 유예다.
 	PodReclaimTimeout time.Duration
 
-	// UserServerTLSMode 는 병합된 설정의 server_tls_sslmode 다. 사용자가 적지 않았으면 빈 값이고,
-	// 전환이 끝날 때 이 값(빈 값 포함)으로 되돌린다.
-	UserServerTLSMode string
-
-	// ── spec.pgbouncer · spec.services.reader. reader 그룹의 집합과 각 그룹의 조건이다.
+	// ── spec.pgbouncer. reader 그룹의 집합과 각 그룹의 조건이다.
 	// ReaderGroups 는 reader 그룹 전부다. spec 에서 사라진 그룹은 여기 없고, 그러면 그 그룹의 자원을 지운다(D-91).
 	ReaderGroups []ReaderGroupOptions
 	// ZoneNodeLabel 은 spec.pgbouncer.zoneNodeLabel 이다. 기본값은 DefaultZoneNodeLabel 이고 사용자가 바꿀 수 있다.
 	// zone 을 쓴 그룹의 nodeAffinity 가 이 label key 로 합성된다.
 	ZoneNodeLabel string
-	// ReaderTrafficDistribution 은 spec.services.reader.trafficDistribution 이다. 허용 값은 TrafficPreferSameZone 하나다(D-95).
-	ReaderTrafficDistribution string
 }
 
 // ReaderGroupOptions 는 reader 그룹 하나의 사실이다. 신원은 {Role: RoleReader, Name: Name} 이다.
@@ -442,8 +436,8 @@ type Options struct {
 // Spec 접미사는 CRD 타입에만 쓴다.
 // 그룹 집합은 이 목록만으로 결정하고, 관측 결과로 그룹을 만들거나 지우지 않는다(D-91).
 // 이 slice 의 순서는 뜻이 없다 — 도는 코드는 언제나 CutoverOrder·SortedGroups 로 순서를 다시 만든다.
-// WorkloadSpec override(replicas·nodeSelector·affinity·tolerations·PDB 등)는 판단에 쓰이지 않으므로 여기 없다.
-// apply 가 CR spec 에서 직접 읽는다.
+// WorkloadSpec override(replicas·nodeSelector·affinity·tolerations·PDB 등)와 대표 Service 편입 여부(inReaderService)는
+// 판단에 쓰이지 않으므로 여기 없다. apply 가 CR spec 에서 직접 읽는다.
 type ReaderGroupOptions struct {
 	// Name 은 additionalReaders 의 키다. 기본 reader 그룹은 빈 값이다.
 	Name string
@@ -457,9 +451,6 @@ type ReaderGroupOptions struct {
 	// Exclude 는 언제나 차집합으로 뺀다. 알 수 없는 인스턴스 이름은 Warning event 와 로그로만 알리고
 	// 거부하지 않는다(D-96) — 오타 하나로 failover 까지 막지 않는다.
 	Exclude []string
-	// InReaderService 는 대표 Service(<cr>-reader)에 편입할지다. 추가 그룹은 spec 기본값 false, 기본 reader 그룹은 언제나 true 다(§5.3).
-	// 편입 그룹이 하나도 없으면 대표 Service 를 만들지 않는다(D-98).
-	InReaderService bool
 }
 
 // Timing 은 Manager option 중 control 이 보는 값이다. 이름과 기본값은 operations.md 가 소유한다.
@@ -534,19 +525,13 @@ type GroupFacts struct {
 }
 
 // ConfigMapFacts 는 ConfigMap 하나의 Contract key 별 사실이다.
-// 현행 key 만 해석하고, 다른 Contract key 는 존재와 게시 시각만 읽는다.
+// 현행 key 만 해석하고, 다른 Contract key 는 존재만 읽는다.
 type ConfigMapFacts struct {
 	// Current 는 현행 Contract key 의 사실이다. 그 key 가 없으면 nil.
 	Current *PublishedFacts
-	// Retained 는 현행이 아닌 Contract key 다. cutover 중 보존하는 opaque payload 이므로
-	// 현행 형식으로 해석하지 않는다. 타입이 그 금지를 강제한다 — 내용 field 가 없다.
-	Retained map[int32]RetainedKeyFacts
-}
-
-// RetainedKeyFacts 는 옛 Contract key 에서 읽는 전부다.
-type RetainedKeyFacts struct {
-	// PublishedAt 은 그 key 의 게시 시각이다. 모르면 zero.
-	PublishedAt time.Time
+	// Retained 는 현행이 아닌 Contract key 의 버전 집합이다. cutover 중 보존하는 opaque payload 이므로
+	// 현행 형식으로 해석하지 않는다. 타입이 그 금지를 강제한다 — 값이 없다.
+	Retained map[int32]struct{}
 }
 
 // PublishedFacts 는 현행 Contract key 에 실제로 게시된 사실이다.
@@ -580,16 +565,13 @@ type DeploymentFacts struct {
 	// image·pullPolicy·command·args·env·volumeMounts·resources 를 담고 Desired 내용은 담지 않는다.
 	// 이 값이 바뀌면 template 이 바뀌어 Deployment 가 Pod 를 교체한다. 없으면 빈 값이다.
 	AgentConfigHash string
-	// Replicas 는 원하는 수, 아래 셋은 갱신·Ready·사용 가능 수다.
-	Replicas          int32
-	UpdatedReplicas   int32
-	ReadyReplicas     int32
-	AvailableReplicas int32
+	// Replicas 는 원하는 수, 아래 둘은 갱신·Ready 수다.
+	Replicas        int32
+	UpdatedReplicas int32
+	ReadyReplicas   int32
 	// Generation·ObservedGeneration 은 controller 가 현재 template 을 봤는지다. 이것만으로 rollout 완료를 판단하지 않는다.
 	Generation         int64
 	ObservedGeneration int64
-	// LatestRevision 은 현재 template 의 pod-template-hash 다. Pod 가 이 revision 소속인지로 옛 Pod 를 찾는다.
-	LatestRevision string
 	// OldRevisionDesired 는 옛 ReplicaSet 들의 desired replica 합이다. 0 이어야 옛 key 를 지울 수 있다.
 	OldRevisionDesired int32
 	// ImagePullFailing 은 ImagePullBackOff·ErrImagePull 이 보이는지다. 그 그룹에서 멈추고 완료로 표시하지 않는다.
@@ -608,8 +590,6 @@ type PodFacts struct {
 	// Deleting 은 deletionTimestamp 가 있는지다. 삭제 중인 Pod 는 serving 집합에서 빼고, Agent 교체의
 	// "옛 image Pod 가 없다" 판정에도 세지 않는다 — 종료 중인 Pod 는 다시 부팅하지 않는다(§5.11c 5.2).
 	Deleting bool
-	// Revision 은 이 Pod 의 pod-template-hash 다.
-	Revision string
 	// AgentImage 는 이 Pod 가 실제로 실행 중인 Agent image 다.
 	AgentImage string
 	AckState   AckState
@@ -943,7 +923,8 @@ type Decision struct {
 	// RefreshRDS 는 "이 시각 뒤에 시작한 RDS 회차가 필요하다" 는 요청이다. zero 면 요청이 없다.
 	RefreshRDS time.Time
 	// HoldGroupCreate 는 이번 tick 에 새 그룹의 객체를 만들지 말라는 뜻이다(D-97).
-	// 활성 cursor 나 Agent 교체 승인이 진행 중일 때 참이고, 기존 그룹의 관측·게시·Ack 의무는 그대로 둔다.
+	// 활성 Blue/Green cursor 나 Agent 교체 승인이 진행 중일 때 참이고, 기존 그룹의 관측·게시·Ack 의무는 그대로 둔다.
+	// writer 전환 창에서는 참이 아니다 — 그 창의 첫 게시는 Deployment 가 없는 그룹의 Ack 를 기다린다.
 	// 그룹 목록은 담지 않는다 — 새 그룹인지는 apply 가 그 그룹의 Deployment 유무로 판정한다.
 	HoldGroupCreate bool
 	Gate            Gate

@@ -22,6 +22,7 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	k8stypes "k8s.io/apimachinery/pkg/types"
@@ -115,9 +116,17 @@ func TestManagerManifestIsRestrictedAndSpread(t *testing.T) {
 				if sc == nil || sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
 					t.Errorf("container %s 가 권한 상승을 막지 않는다", c.Name)
 				}
+				// container 값이 있으면 그것이, 없으면 Pod 값이 적용된다.
+				nonRoot := pod.SecurityContext != nil && ptr.Deref(pod.SecurityContext.RunAsNonRoot, false)
+				if sc != nil && sc.RunAsNonRoot != nil {
+					nonRoot = *sc.RunAsNonRoot
+				}
+				if !nonRoot {
+					t.Errorf("container %s 에 runAsNonRoot true 가 적용되지 않는다", c.Name)
+				}
 			}
-			if pod.Affinity == nil || pod.Affinity.PodAntiAffinity == nil {
-				t.Error("두 복제본을 나누는 podAntiAffinity 가 없다")
+			if !spreadsAcrossNodes(t, pod.Affinity, o.Spec.Template.Labels) {
+				t.Error("Manager Pod 를 노드별로 나누는 podAntiAffinity 항이 없다")
 			}
 		case *policyv1.PodDisruptionBudget:
 			pdbFound = o.Spec.MinAvailable != nil && o.Spec.MinAvailable.IntValue() == 1
@@ -126,6 +135,29 @@ func TestManagerManifestIsRestrictedAndSpread(t *testing.T) {
 	if !pdbFound {
 		t.Error("minAvailable 1 인 Manager PDB 가 없다")
 	}
+}
+
+// spreadsAcrossNodes 는 podAntiAffinity 에 topologyKey 가 kubernetes.io/hostname 이고 selector 가 podLabels 를 고르는 항이 있는지다.
+func spreadsAcrossNodes(t *testing.T, affinity *corev1.Affinity, podLabels map[string]string) bool {
+	t.Helper()
+	if affinity == nil || affinity.PodAntiAffinity == nil {
+		return false
+	}
+	anti := affinity.PodAntiAffinity
+	terms := append([]corev1.PodAffinityTerm(nil), anti.RequiredDuringSchedulingIgnoredDuringExecution...)
+	for _, weighted := range anti.PreferredDuringSchedulingIgnoredDuringExecution {
+		terms = append(terms, weighted.PodAffinityTerm)
+	}
+	for _, term := range terms {
+		selector, err := metav1.LabelSelectorAsSelector(term.LabelSelector)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if term.TopologyKey == corev1.LabelHostname && selector.Matches(labels.Set(podLabels)) {
+			return true
+		}
+	}
+	return false
 }
 
 // Agent ServiceAccount의 ConfigMap watch와 자기 Pod의 annotation patch를 실제 권한으로 확인한다.

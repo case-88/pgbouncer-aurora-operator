@@ -432,20 +432,14 @@ func startNames(s *StartGeneration) map[string]bool {
 }
 
 // startNamed 는 generation 의 member hostname 이 모두 표준 이름인지다 — green 임시 이름도 -oldN 이름도 남지 않았다.
+// Endpoints 는 그 회차의 행 전부다. writer 행이 둘 이상이라 Writer 가 빈 회차의 writer 행도 여기서 본다.
 // member 가 없으면 false 다.
 func startNamed(g *observation.Generation, canonical map[string]bool) bool {
-	if g == nil {
+	if g == nil || len(g.Topology.Endpoints) == 0 {
 		return false
 	}
-	top := g.Topology
-	if top.Writer == "" && len(top.Readers) == 0 {
-		return false
-	}
-	if top.Writer != "" && !canonical[top.Endpoints[top.Writer]] {
-		return false
-	}
-	for _, id := range top.Readers {
-		if !canonical[top.Endpoints[id]] {
+	for _, h := range g.Topology.Endpoints {
+		if !canonical[h] {
 			return false
 		}
 	}
@@ -1080,23 +1074,8 @@ func bgRefreshTargetIPs(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor)
 		}
 		prev, ok := b.TargetIPPublished[g]
 		if !ok {
-			// 1차 점프 때 좌표를 만들지 못한 그룹은 좌표가 생긴 tick 에 첫 target-IP Receipt 를 남긴다(5.11b:720).
-			if _, has := b.Published[g]; has {
-				continue
-			}
-			hosts, port, ok := targetIPs(t, g, nil)
-			if !ok {
-				continue
-			}
-			m := readerMode(t.Options)
-			if g.Role == RoleWriter {
-				m = ModeReload
-			}
-			pub := numbered(t, g, Publication{Hosts: hosts, Port: port, Mode: m, ServerTLSMode: TLSRequire})
-			b.TargetIPPublished[g] = receiptOf(pub)
-			if _, held := d.Publish[g]; !held {
-				d.Publish[g] = pub
-			}
+			// 1차 점프 때 좌표를 만들지 못한 그룹은 뒤에 좌표가 생겨도 target IP 를 게시하지 않는다. blue 게시에 두고
+			// Settle 의 표준 이름 게시로 합류시킨다(D-105).
 			continue
 		}
 		if latest, _ := latestReceipt(b, g); latest.Generation != prev.Generation && latest.Mode != ModeResume {
@@ -1227,6 +1206,7 @@ func bgAbort(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Cursor {
 	if b.Published == nil {
 		b.Published = map[PgBouncerGroup]Receipt{}
 	}
+	port := int32(blueSourcePort(t))
 	done := true
 	for _, g := range groups {
 		hosts, ok := blue[g]
@@ -1234,8 +1214,8 @@ func bgAbort(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Cursor {
 			continue
 		}
 		r, have := b.Published[g]
-		if !have || !sameHosts(r.Hosts, hosts) || r.ServerTLSMode != "" || r.Mode != ModeReload {
-			pub := numbered(t, g, Publication{Hosts: hosts, Port: int32(blueSourcePort(t)), Mode: ModeReload})
+		if !have || !sameHosts(r.Hosts, hosts) || r.Port != port || r.ServerTLSMode != "" || r.Mode != ModeReload {
+			pub := numbered(t, g, Publication{Hosts: hosts, Port: port, Mode: ModeReload})
 			r = receiptOf(pub)
 			b.Published[g] = r
 			d.Publish[g] = pub

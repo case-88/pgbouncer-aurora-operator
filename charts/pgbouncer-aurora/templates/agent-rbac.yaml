@@ -5,7 +5,7 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: pgbouncer-aurora-agent
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "pgbouncer-aurora.labels" . | nindent 4 }}
 ---
@@ -13,7 +13,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: pgbouncer-aurora-agent
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "pgbouncer-aurora.labels" . | nindent 4 }}
 rules:
@@ -30,7 +30,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: pgbouncer-aurora-agent
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "pgbouncer-aurora.labels" . | nindent 4 }}
 roleRef:
@@ -40,5 +40,5 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: pgbouncer-aurora-agent
-    namespace: {{ .Release.Namespace }}
+    namespace: {{ .Release.Namespace | quote }}
 {{- end }}

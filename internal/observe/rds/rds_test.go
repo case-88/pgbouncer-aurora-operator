@@ -341,15 +341,29 @@ func TestLatestDeploymentWins(t *testing.T) {
 	}
 }
 
-// Run: 시작 즉시 한 회차, wanted 는 1ms 뒤로 앞당기고, retryAt 전에는 시작하지 않는다.
+// waitPending 은 가짜 시계에 걸린 대기 타이머 수가 n 이 될 때까지 기다린다. Run 이 타이머를 걸기 전에 Advance 하면 그 회차를 놓친다.
+func waitPending(t *testing.T, c *clocktest.FakeClock, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for c.Pending() != n {
+		if time.Now().After(deadline) {
+			t.Fatalf("pending timers = %d, want %d", c.Pending(), n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// Run: 시작 즉시 한 회차, wanted 는 1ms 뒤로 앞당긴다.
 func TestRunSchedule(t *testing.T) {
 	api, s := region(), &sink{}
 	c := clocktest.New(t0)
 	w := New(api, s, cfg(), c)
 	w.Register(crA, Registration{Cluster: "pg"})
+	<-w.wake // 등록 신호를 비운다. 남겨 두면 Run 이 첫 타이머를 한 번 다시 걸고, 그 틈의 Advance 가 타이머를 놓친다
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { w.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
 
 	waitRounds := func(n int) {
 		t.Helper()
@@ -366,16 +380,18 @@ func TestRunSchedule(t *testing.T) {
 		}
 	}
 	// 첫 회차는 등록 하한 + 1ms 에 돈다.
-	for c.Pending() == 0 {
-		time.Sleep(time.Millisecond)
-	}
+	waitPending(t, c, 1)
 	c.Advance(time.Millisecond)
 	waitRounds(1)
 	// 다음 정기 회차 전에 미래 하한 요청이 오면 즉시 돌지 않고 하한 + 1ms 에 돈다.
-	w.Refresh(crA, t0.Add(5*time.Second))
-	for c.Pending() == 0 {
-		time.Sleep(time.Millisecond)
-	}
+	// Refresh 가 남기는 하한과 신호를 잠금을 쥔 채 넣는다. Run 은 신호를 받아 정기 타이머를 멈춘 뒤 이 잠금에서 기다리므로,
+	// 타이머가 0 이 된 것을 보고 잠금을 풀면 그 뒤에 걸린 타이머는 Run 이 하한을 반영해 다시 건 것이다.
+	w.mu.Lock()
+	w.wanted[crA] = t0.Add(5 * time.Second)
+	w.signal()
+	waitPending(t, c, 0)
+	w.mu.Unlock()
+	waitPending(t, c, 1)
 	if _, n := s.last(crA); n != 1 {
 		t.Fatalf("a future bound must not start a round now: rounds=%d", n)
 	}
@@ -385,8 +401,43 @@ func TestRunSchedule(t *testing.T) {
 	if n != 2 || !r.StartedAt.Equal(t0.Add(5*time.Second+time.Millisecond)) {
 		t.Fatalf("pulled round: n=%d started at %v", n, r.StartedAt.Sub(t0))
 	}
-	cancel()
-	<-done
+}
+
+// Run: 실패한 회차 뒤에는 retryAt 전에 다시 시작하지 않는다. 채워지지 않은 wanted 도 그 하한을 넘지 못한다.
+func TestRunHoldsUntilRetryAt(t *testing.T) {
+	api, s := region(), &sink{}
+	api.failOn = "DescribeDBInstances"
+	c := clocktest.New(t0)
+	w := New(api, s, cfg(), c)
+	w.Register(crA, Registration{Cluster: "pg"})
+	<-w.wake // 등록 신호를 비운다. 남겨 두면 Run 이 첫 타이머를 한 번 다시 걸고, 그 틈의 Advance 가 타이머를 놓친다
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { w.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	// 첫 회차는 t0+1ms 에 돌아 실패한다. 등록이 남긴 wanted 는 그대로라 due 는 지금이지만, Run 은 retryAt(1초 뒤)까지 타이머를 건다.
+	waitPending(t, c, 1)
+	c.Advance(time.Millisecond)
+	waitPending(t, c, 1)
+	r, n := s.last(crA)
+	if n != 1 || r.Outcome != observation.RDSFailed || !r.StartedAt.Equal(t0.Add(time.Millisecond)) {
+		t.Fatalf("first round: n=%d outcome=%s started at %v", n, r.Outcome, r.StartedAt.Sub(t0))
+	}
+	// retryAt 1ms 전까지는 타이머가 남아 있고 회차가 늘지 않는다. 타이머 수를 먼저 읽는다 — Run 은 회차를 게시한 뒤에 다음
+	// 타이머를 걸므로, 남은 타이머가 새로 건 것이면 회차 수가 이미 늘어 있다.
+	c.Advance(time.Second - time.Millisecond)
+	pending := c.Pending()
+	if _, n := s.last(crA); pending != 1 || n != 1 {
+		t.Fatalf("a round started before retryAt: rounds=%d pending=%d", n, pending)
+	}
+	// retryAt 에 닿으면 다음 회차가 돈다.
+	c.Advance(time.Millisecond)
+	waitPending(t, c, 1)
+	r, n = s.last(crA)
+	if n != 2 || !r.StartedAt.Equal(t0.Add(time.Second+time.Millisecond)) {
+		t.Fatalf("retried round: n=%d started at %v", n, r.StartedAt.Sub(t0))
+	}
 }
 
 func TestInstanceARN(t *testing.T) {
@@ -415,5 +466,67 @@ func TestReregisterAfterUnregisterGetsNewEpoch(t *testing.T) {
 	w.Unregister(cr)
 	if e3 := w.Register(cr, reg); e3 == e1 {
 		t.Fatalf("re-registration after Unregister kept epoch %d", e1)
+	}
+}
+
+// 빈 Cluster 등록은 회차가 아무것도 묻지 않은 CR 이다. 다른 CR 의 조회가 실패한 회차에서도 Skipped 로 게시하고 하한을 지운다.
+func TestPageFailureSkipsEmptyRegistration(t *testing.T) {
+	api, s := region(), &sink{}
+	api.failOn = "DescribeDBInstances"
+	w := New(api, s, cfg(), clocktest.New(t0))
+	w.Register(crA, Registration{Cluster: "pg"})
+	w.Register(crB, Registration{})
+	w.round(context.Background())
+
+	b, n := s.last(crB)
+	t.Logf("empty registration: puts=%d outcome=%s err=%q", n, b.Outcome, b.Err)
+	if n != 1 || b.Outcome != observation.RDSSkipped || b.Err != "" {
+		t.Fatalf("empty registration in a failed round = %+v", b)
+	}
+	if _, ok := w.wanted[crB]; ok {
+		t.Fatal("an empty registration must not keep its bound after a failed round")
+	}
+	a, _ := s.last(crA)
+	if a.Outcome != observation.RDSFailed || a.Err != "DescribeDBInstances: throttled" {
+		t.Fatalf("failed round = %+v", a)
+	}
+	if _, ok := w.wanted[crA]; !ok {
+		t.Fatal("a failed round must keep the bound of the CR it asked about")
+	}
+}
+
+// Run: 미래 하한은 그 시각이 아니라 1ms 뒤에 회차를 당긴다. 하한과 같은 시각에 시작한 회차는 하한을 채우지 못한다.
+func TestRunFutureBoundStartsAfterBound(t *testing.T) {
+	api, s := region(), &sink{}
+	c := clocktest.New(t0)
+	w := New(api, s, cfg(), c)
+	w.Register(crA, Registration{Cluster: "pg"})
+	w.Refresh(crA, t0.Add(5*time.Second))
+	<-w.wake // 등록과 Refresh 의 신호를 비운다. 남겨 두면 Run 이 첫 타이머를 한 번 다시 걸고, 그 틈의 Advance 가 타이머를 놓친다
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { w.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	// 하한 시각까지 옮겨도 타이머가 남아 있고 회차가 없다. 타이머 수를 먼저 읽는다 — Run 은 회차를 게시한 뒤에 다음 타이머를
+	// 걸므로, 남은 타이머가 새로 건 것이면 회차 수가 이미 늘어 있다.
+	waitPending(t, c, 1)
+	c.Advance(5 * time.Second)
+	pending := c.Pending()
+	if _, n := s.last(crA); pending != 1 || n != 0 {
+		t.Fatalf("a round started at the bound itself: rounds=%d pending=%d", n, pending)
+	}
+	// 1ms 뒤에 돈 회차는 하한보다 뒤에 시작했으므로 하한을 지운다.
+	c.Advance(time.Millisecond)
+	waitPending(t, c, 1)
+	r, n := s.last(crA)
+	if n != 1 || r.Outcome != observation.RDSSuccess || !r.StartedAt.Equal(t0.Add(5*time.Second+time.Millisecond)) {
+		t.Fatalf("pulled round: n=%d outcome=%s started at %v", n, r.Outcome, r.StartedAt.Sub(t0))
+	}
+	w.mu.Lock()
+	_, kept := w.wanted[crA]
+	w.mu.Unlock()
+	if kept {
+		t.Fatal("a round started after the bound must clear it")
 	}
 }

@@ -56,7 +56,7 @@ func stableWorld() *world {
 		health: map[string]probeState{
 			"orders-1": up(false), "orders-2": up(true), "orders-3": up(true),
 		},
-		groups: []ReaderGroupOptions{{Name: "", InReaderService: true}},
+		groups: []ReaderGroupOptions{{Name: ""}},
 		published: map[PgBouncerGroup]*PublishedFacts{
 			writerGroup:        pubf(7, "orders-1"),
 			defaultReaderGroup: pubf(4, "orders-2", "orders-3"),
@@ -591,8 +591,8 @@ func failoverWorld() *world {
 func TestZoneReaderPromotionAndReturn(t *testing.T) {
 	w := failoverWorld()
 	w.groups = []ReaderGroupOptions{
-		{Name: "az", Zone: "zone-c", InReaderService: true},
-		{Name: "analytics", Zone: "zone-a", InReaderService: true},
+		{Name: "az", Zone: "zone-c"},
+		{Name: "analytics", Zone: "zone-a"},
 	}
 	w.rds = &observation.RDS{LastSuccess: &observation.RDSRound{
 		Outcome: observation.RDSSuccess, StartedAt: t0.Add(-time.Minute),
@@ -739,16 +739,19 @@ func TestWriterFailoverExpires(t *testing.T) {
 	d = Decide(w.snapshot())
 	done := wantCursor(t, d, PhaseSwitch, StepDone)
 
-	w.commit(d, true, 29*time.Second+900*time.Millisecond)
+	// 만료는 Switch/Done 의 Since(초 단위로 올림한 값)부터 잰다. 경계를 그 값에서 직접 만든다.
+	w.commit(d, true, 0)
+	w.now = done.Since.Add(writerChangeTimeout - 100*time.Millisecond)
 	d = Decide(w.snapshot())
 	wantCursor(t, d, PhaseSwitch, StepDone) // 29.9초: 아직 기다린다
 
-	w.commit(d, true, 1100*time.Millisecond)
+	w.commit(d, true, 0)
+	w.now = done.Since.Add(writerChangeTimeout)
 	d = Decide(w.snapshot())
 	logDecision(t, d)
-	c := wantCursor(t, d, PhaseSettle, StepStarted)
-	if c.Exit != "" || w.now.Sub(done.Since) < writerChangeTimeout {
-		t.Fatalf("expired window: exit=%q elapsed=%s", c.Exit, w.now.Sub(done.Since))
+	c := wantCursor(t, d, PhaseSettle, StepStarted) // 30초: 닫는다
+	if c.Exit != "" {
+		t.Fatalf("expired window: exit=%q", c.Exit)
 	}
 	wantPublish(t, d, defaultReaderGroup, 5, "orders-3")
 }
@@ -766,9 +769,18 @@ func TestWriterWindowDoesNotShrinkReaders(t *testing.T) {
 	w.health["orders-3"] = probeState{reachable: false, steadySince: t0.Add(-time.Hour)}
 	w.commit(d, true, 100*time.Millisecond)
 	d = Decide(w.snapshot())
-	if p, ok := d.Publish[defaultReaderGroup]; ok && len(p.Hosts) < 2 {
-		t.Fatalf("reader list shrank inside the window: %v", p.Hosts)
+	wantCursor(t, d, PhaseSwitch, StepDone)
+	if p, ok := d.Publish[defaultReaderGroup]; ok {
+		t.Fatalf("nothing to add: the current list must stay as published, got %v", p.Hosts)
 	}
+
+	// 새 건강한 reader 가 보이면 목록은 늘기만 한다. unhealthy 인 orders-3 도 현행 순서 그대로 남는다.
+	w.readers = append(w.readers, "orders-4")
+	w.health["orders-4"] = up(true)
+	w.commit(d, true, 100*time.Millisecond)
+	d = Decide(w.snapshot())
+	wantCursor(t, d, PhaseSwitch, StepDone)
+	wantPublish(t, d, defaultReaderGroup, 5, "orders-2", "orders-3", "orders-4")
 }
 
 // reader 그룹이 없는 CR 도 writer 창이 끝난다.
@@ -853,15 +865,20 @@ func TestUserTLSSettingDoesNotBumpGeneration(t *testing.T) {
 		s.Kubernetes.Groups[g] = gf
 	}
 	d := Decide(s)
-	for g, p := range d.Publish {
+	for _, g := range []PgBouncerGroup{writerGroup, defaultReaderGroup} {
+		p, ok := d.Publish[g]
+		if !ok {
+			t.Fatalf("%s: no publication; keys=%v", g, SortedGroups(d.Publish))
+		}
+		if p.ServerTLSMode != "" {
+			t.Fatalf("%s: the user setting must not travel as an override: %q", g, p.ServerTLSMode)
+		}
 		if cur := s.Kubernetes.Groups[g].ConfigMap.Current; p.Generation != cur.Generation {
 			t.Fatalf("%s: generation %d -> %d for unchanged content", g, cur.Generation, p.Generation)
 		}
 	}
-	for _, c := range d.Status.Conditions {
-		if c.Type == CondReady && !c.Status {
-			t.Fatalf("Ready = %+v", c)
-		}
+	if c := condition(d, CondReady); !c.Status {
+		t.Fatalf("Ready = %+v", c)
 	}
 	// 같은 그룹에 override(require)가 실려 있는데 사용자 설정이 verify-full 이면 되돌리는 게시가 나가야 한다.
 	g := writerGroup
@@ -1078,6 +1095,17 @@ func TestMalformedCursorClosedAsFailed(t *testing.T) {
 		"writer change without payload": {Transition: TransitionWriterChange, Phase: PhaseSwitch, Step: StepStarted},
 		"writer change at a blue/green step": {Transition: TransitionWriterChange, Phase: PhaseResume, Step: StepStarted,
 			Writer: &WriterChangePayload{NewWriter: host("orders-1")}},
+		"writer change without a writer receipt": {Transition: TransitionWriterChange, Phase: PhaseSwitch, Step: StepStarted,
+			Writer: &WriterChangePayload{NewWriter: host("orders-1")}},
+		"writer change with a writer receipt without hosts": {Transition: TransitionWriterChange, Phase: PhaseSwitch, Step: StepStarted,
+			Writer: &WriterChangePayload{NewWriter: host("orders-1"),
+				Published: map[PgBouncerGroup]Receipt{writerGroup: {ContractVersion: 1, Generation: 7, Port: 5432, Mode: ModeReload}}}},
+		"blue/green at an unknown step": {Transition: TransitionBlueGreen, Phase: PhaseSwitch, Step: "Paused",
+			BlueGreen: &BlueGreenPayload{DeploymentIdentifier: "bgd-1"}},
+		"blue/green at an unknown phase": {Transition: TransitionBlueGreen, Phase: "Verify", Step: StepStarted,
+			BlueGreen: &BlueGreenPayload{DeploymentIdentifier: "bgd-1"}},
+		"blue/green at a step the phase does not have": {Transition: TransitionBlueGreen, Phase: PhaseConfirm, Step: StepDone,
+			BlueGreen: &BlueGreenPayload{DeploymentIdentifier: "bgd-1"}},
 		"unknown kind": {Transition: "Mystery", Phase: PhaseSwitch, Step: StepStarted},
 	} {
 		w := stableWorld()
@@ -1105,5 +1133,52 @@ func TestSpecOutsideGroupIgnored(t *testing.T) {
 	}
 	if _, ok := d.Publish[legacy]; ok {
 		t.Fatal("published a group outside the spec")
+	}
+}
+
+// B 게시가 나가기 전에 writer 가 A 로 돌아와 연 새 창에는 기다릴 이전 writer 가 없다. 현행 게시가 이미 A 이므로
+// 30초 만료를 기다리지 않고 Switch/Done 다음 tick 에 Settle 로 간다(5.4·5.6).
+func TestWriterWindowAfterRevertDoesNotWaitForItself(t *testing.T) {
+	w := failoverWorld()
+	d := Decide(w.snapshot())
+	wantPublish(t, d, writerGroup, 8, "orders-2")
+	w.transition = d.Status.Transition // 게시는 아직 key 에 쓰이지 않았다
+	w.now = w.now.Add(100 * time.Millisecond)
+	w.writer, w.readers = "orders-1", []string{"orders-2", "orders-3"}
+	w.health["orders-1"], w.health["orders-2"] = up(false), up(true)
+	d = Decide(w.snapshot())
+	wantCursor(t, d, PhaseSwitch, StepStarted)
+	w.commit(d, true, 100*time.Millisecond)
+	d = Decide(w.snapshot())
+	wantCursor(t, d, PhaseSwitch, StepDone)
+	w.commit(d, true, 100*time.Millisecond)
+	d = Decide(w.snapshot())
+	wantCursor(t, d, PhaseSettle, StepStarted)
+}
+
+// 현행 key 없이 옛 Contract key 만 있는 그룹도 report 에 보존 key 를 남긴다(cutover 가 현행 key 를 더하기 전).
+func TestReportShowsRetainedKeysWithoutCurrentKey(t *testing.T) {
+	d := Decide(oldContractSnapshot())
+	want := PublishedReport{RetainedContracts: []int32{0}}
+	for _, g := range []PgBouncerGroup{writerGroup, defaultReaderGroup} {
+		if got := d.Status.Report.Published[g.String()]; !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s published report = %+v, want %+v", g, got, want)
+		}
+	}
+}
+
+// 모르는 Phase 의 활성 Blue/Green cursor 는 settle 로 투영하지 않는다(§5.11 8단계 표의 "그 밖 → normal").
+// spec 이 거부된 tick 에는 topology 가 cursor 를 건드리지 않으므로 손으로 고친 Phase 가 그대로 계획까지 온다.
+func TestPlanPhaseUnknownBlueGreenPhaseIsNotSettle(t *testing.T) {
+	s := stableWorld().snapshot()
+	s.CR.SpecRejected = []string{"spec.pgbouncer.config: invalid"}
+	s.Transition = &Cursor{Transition: TransitionBlueGreen, Phase: "Verify", Step: StepStarted, Since: t0, OpenedAt: t0,
+		BlueGreen: &BlueGreenPayload{DeploymentIdentifier: "bgd-1"}}
+	d := Decide(s)
+	if !d.Status.Transition.Active() {
+		t.Fatal("fixture: a rejected spec must leave the cursor as it is")
+	}
+	if d.Observation.Phase != observation.PhaseNormal {
+		t.Fatalf("plan phase = %s, want %s", d.Observation.Phase, observation.PhaseNormal)
 	}
 }

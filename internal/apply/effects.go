@@ -83,7 +83,7 @@ func (e Executor) deleteGroups(ctx context.Context, in RenderInput) error {
 		for _, o := range items() {
 			g, err := control.ParseGroup(o.GetLabels()[LabelGroup])
 			if err != nil {
-				continue // 대표 reader Service 처럼 그룹 label 이 없는 객체다
+				continue // 우리 그룹 표기가 아닌 label 값이다
 			}
 			if _, ok := in.Groups[g]; !ok {
 				gone[g] = true
@@ -93,11 +93,19 @@ func (e Executor) deleteGroups(ctx context.Context, in RenderInput) error {
 	}
 	var deps appsv1.DeploymentList
 	var cms corev1.ConfigMapList
+	var svcs corev1.ServiceList
+	var pdbs policyv1.PodDisruptionBudgetList
 	if err := collect(&deps, func() []metav1.Object { return objects(deps.Items) }); err != nil {
 		return fmt.Errorf("list deployments: %w", err)
 	}
 	if err := collect(&cms, func() []metav1.Object { return objects(cms.Items) }); err != nil {
 		return fmt.Errorf("list configmaps: %w", err)
+	}
+	if err := collect(&svcs, func() []metav1.Object { return objects(svcs.Items) }); err != nil {
+		return fmt.Errorf("list services: %w", err)
+	}
+	if err := collect(&pdbs, func() []metav1.Object { return objects(pdbs.Items) }); err != nil {
+		return fmt.Errorf("list pdbs: %w", err)
 	}
 	for _, g := range control.SortedGroups(gone) {
 		name := control.GroupName(in.CR.Name, g)

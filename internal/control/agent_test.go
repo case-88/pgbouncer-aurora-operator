@@ -1,8 +1,11 @@
 package control
 
 import (
+	"reflect"
 	"testing"
 	"time"
+
+	"github.com/case-88/pgbouncer-aurora-operator/internal/observation"
 )
 
 // agentSnapshot 은 안정 상태에서 모든 그룹이 oldImage 로 수렴한 Snapshot 이다.
@@ -21,7 +24,7 @@ func agentSnapshot(policy UpgradePolicy) Snapshot {
 // setImage 는 그룹이 image 로 rollout 을 끝낸 상태로 만든다.
 func setImage(gf *GroupFacts, image string) {
 	gf.Deployment = &DeploymentFacts{AgentImage: image, AgentInitImage: image,
-		Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1, Generation: 2, ObservedGeneration: 2}
+		Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, Generation: 2, ObservedGeneration: 2}
 	for i := range gf.Pods {
 		gf.Pods[i].AgentImage = image
 	}
@@ -256,7 +259,18 @@ func TestReclaimUsesLaterOfPodAndPublishTime(t *testing.T) {
 
 // Contract 불일치 + 승인 없음: gate 가 닫히고 topology cursor 는 그 자리에 머문다.
 func TestContractMismatchWithoutApprovalFreezes(t *testing.T) {
+	// 기다릴 이전 writer 가 없는 Switch/Done 창이다. 불일치가 없으면 이 tick 에 Settle/Started 로 넘어간다.
+	cursor := &Cursor{Transition: TransitionWriterChange, Phase: PhaseSwitch, Step: StepDone, Since: t0, OpenedAt: t0,
+		Writer: &WriterChangePayload{NewWriter: host("orders-1"), Published: map[PgBouncerGroup]Receipt{
+			writerGroup: {ContractVersion: 1, Generation: 7, Hosts: []string{host("orders-1")}, Port: 5432,
+				Mode: ModeReload, ConvergedGeneration: 7},
+		}}}
 	s := agentSnapshot(UpgradeSmart)
+	s.Transition = copyCursor(cursor)
+	if c := Decide(s).Status.Transition; c.Phase != PhaseSettle || c.Step != StepStarted {
+		t.Fatalf("fixture: without a mismatch the window must move to Settle/Started, got %s/%s", c.Phase, c.Step)
+	}
+
 	for g, gf := range s.Kubernetes.Groups {
 		gf.Pods[0].AckState = AckVersion
 		s.Kubernetes.Groups[g] = gf
@@ -264,6 +278,9 @@ func TestContractMismatchWithoutApprovalFreezes(t *testing.T) {
 	d := Decide(s)
 	if d.Gate.State != GateClosed || len(d.Publish) != 0 || len(d.AgentImage) != 0 || d.Reclaim != nil || d.Workload {
 		t.Fatalf("gate=%v publish=%v images=%v", d.Gate, d.Publish, d.AgentImage)
+	}
+	if c := d.Status.Transition; !reflect.DeepEqual(c, cursor) {
+		t.Fatalf("cursor moved under a contract mismatch:\n got %+v\nwant %+v", c, cursor)
 	}
 }
 
@@ -274,7 +291,7 @@ func TestCleanCutoverOneStepPerTick(t *testing.T) {
 	// 모든 Pod 가 옛 Contract 를 Ack 하고, 현행(새) key 는 없고, 옛 key 만 남아 있다.
 	for g, gf := range s.Kubernetes.Groups {
 		gf.Pods[0].AckState = AckVersion
-		gf.ConfigMap = &ConfigMapFacts{Retained: map[int32]RetainedKeyFacts{0: {PublishedAt: t0}}}
+		gf.ConfigMap = &ConfigMapFacts{Retained: map[int32]struct{}{0: {}}}
 		s.Kubernetes.Groups[g] = gf
 	}
 	s.Approval = edge("start")
@@ -364,9 +381,20 @@ func TestCutoverKeepsExistingCurrentKey(t *testing.T) {
 		if pub.Generation != 5 {
 			t.Fatalf("%s: cutover must keep the existing key generation, got %d", g, pub.Generation)
 		}
-		if _, add := d.Cutover[g]; add && d.Cutover[g].AddCurrentKey {
-			t.Fatalf("%s: an existing key must not be added again", g)
-		}
+	}
+	// 고정 내용이 커밋된 다음 tick 부터 그룹 단계가 돈다. runtime 은 현행 key 가 고정 내용과 같다고 본다.
+	// 이미 있는 key 를 다시 더하지 않고 첫 그룹의 image 단계로 간다.
+	s = next(s, d)
+	for g, gf := range s.Kubernetes.Groups {
+		gf.CutoverMatchesCurrent = true
+		s.Kubernetes.Groups[g] = gf
+	}
+	d = Decide(s)
+	if len(d.Cutover) != 0 {
+		t.Fatalf("an existing key must not be added again: %v", d.Cutover)
+	}
+	if len(d.AgentImage) != 1 || d.AgentImage[defaultReaderGroup] != "agent:1.5.0" {
+		t.Fatalf("cutover must move on to the image step: images=%v reasons=%v", d.AgentImage, d.Gate.Reasons)
 	}
 }
 
@@ -388,7 +416,7 @@ func oldContractSnapshot() Snapshot {
 	s := agentSnapshot(UpgradeRollout)
 	for g, gf := range s.Kubernetes.Groups {
 		gf.Pods[0].AckState = AckVersion
-		gf.ConfigMap = &ConfigMapFacts{Retained: map[int32]RetainedKeyFacts{0: {PublishedAt: t0}}}
+		gf.ConfigMap = &ConfigMapFacts{Retained: map[int32]struct{}{0: {}}}
 		s.Kubernetes.Groups[g] = gf
 	}
 	return s
@@ -588,5 +616,114 @@ func TestReplacementIgnoresTerminatingOldPod(t *testing.T) {
 	d := Decide(s)
 	if r := d.Status.Collect.AgentRollout; r != nil || len(d.AgentImage) != 0 {
 		t.Fatalf("rollout=%+v images=%v", r, d.AgentImage)
+	}
+}
+
+// cutover 목표의 reader 목록도 Fresh 근거로만 고정한다. 마지막 discovery 회차가 실패한 tick 에는 과거 성공 회차의
+// 목록으로 새 key 를 고정하지 않고 기다린다(6.4).
+func TestCutoverDesiredWaitsForLiveDiscovery(t *testing.T) {
+	s := agentSnapshot(UpgradeRollout)
+	// 기본 reader 그룹만 옛 Contract 다: 현행 key 가 없고 옛 key 만 남았다. writer 그룹은 현행 key 가 있다.
+	s.Kubernetes.Groups[defaultReaderGroup] = oldContractSnapshot().Kubernetes.Groups[defaultReaderGroup]
+	s.Approval = edge("start")
+	s = next(s, Decide(s))
+
+	live := s.Discovery[observation.LaneSource]
+	failed := live
+	failed.LatestAttempt = observation.Attempt{ObservedAt: s.Now, Err: "timeout"}
+	s.Discovery[observation.LaneSource] = failed
+	d := Decide(s)
+	if r := d.Status.Collect.AgentRollout; r == nil || len(r.CutoverDesired) != 0 || !hasReason(d, "cutover desired has no fresh evidence") {
+		t.Fatalf("a failed discovery round must not fix the cutover desired: %+v reasons=%v", r, d.Gate.Reasons)
+	}
+
+	s.Discovery[observation.LaneSource] = live
+	d = Decide(s)
+	r := d.Status.Collect.AgentRollout
+	if r == nil || !reflect.DeepEqual(r.CutoverDesired[defaultReaderGroup].Hosts, []string{host("orders-2"), host("orders-3")}) {
+		t.Fatalf("a live discovery round fixes the reader list: %+v reasons=%v", r, d.Gate.Reasons)
+	}
+}
+
+// cutover 는 목표 image 와 Ack 수렴만으로 끝난다. cutover 중 spec.agent 구성이 바뀌어 image 를 뺀 Agent 구성이
+// Deployment 와 달라도(AgentConfigDrift) 그 그룹에 머물지 않는다 — cutover 범위의 gate 에서는 image patch 밖에 낼 수
+// 없어 그 차이를 고칠 효과가 없다. 구성 차이는 cutover 가 끝나 gate 가 열린 뒤 평상시 workload 수렴이 맞춘다.
+func TestCutoverFinishesDespiteAgentConfigDrift(t *testing.T) {
+	s := agentSnapshot(UpgradeRollout)
+	desired := map[PgBouncerGroup]Publication{}
+	for g, gf := range s.Kubernetes.Groups {
+		setImage(&gf, "agent:1.5.0")
+		gf.CutoverMatchesCurrent = true
+		s.Kubernetes.Groups[g] = gf
+		p := gf.ConfigMap.Current
+		desired[g] = Publication{ContractVersion: 1, Generation: p.Generation, Hosts: p.Hosts, Port: p.Port, Mode: p.Mode}
+	}
+	// 기본 reader 그룹: image 는 이미 목표이고 Ack 도 수렴했다. 옛 key 가 남아 있고 Agent 구성 요약만 spec 과 다르다.
+	gf := s.Kubernetes.Groups[defaultReaderGroup]
+	gf.Deployment.AgentConfigHash, gf.SpecAgentConfigHash = "hash-at-approval", "hash-of-current-spec"
+	gf.ConfigMap.Retained = map[int32]struct{}{0: {}}
+	s.Kubernetes.Groups[defaultReaderGroup] = gf
+	s.Collect.AgentApproval = &AgentApproval{ID: "start", Outcome: ApprovalApproved}
+	s.Collect.AgentRollout = &AgentRollout{ApprovalID: "start", Policy: UpgradeRollout, Image: "agent:1.5.0",
+		TargetContract: 1, CutoverDesired: desired}
+	if !refine(s).AgentConfigDrift[defaultReaderGroup] {
+		t.Fatal("fixture: the reader group must have an agent config drift")
+	}
+
+	// 옛 key 정리로 넘어간다. image 가 이미 목표인 그룹에 image patch 를 되풀이하지 않는다.
+	d := Decide(s)
+	if a := d.Cutover[defaultReaderGroup]; !a.RemoveOldKeys || len(d.AgentImage) != 0 || d.Gate.State != GateAgentCutoverOnly {
+		t.Fatalf("drift must not hold the cutover at the image step: cutover=%v images=%v gate=%s reasons=%v",
+			d.Cutover, d.AgentImage, d.Gate.State, d.Gate.Reasons)
+	}
+	s = next(s, d)
+	gf = s.Kubernetes.Groups[defaultReaderGroup]
+	gf.ConfigMap.Retained = nil
+	s.Kubernetes.Groups[defaultReaderGroup] = gf
+
+	// 옛 key 가 사라지면 cutover 가 끝난다. drift 는 그대로 남아 있다.
+	d = Decide(s)
+	if d.Status.Collect.AgentRollout != nil || d.Gate.State != GateAgentCutoverOnly || len(d.AgentImage) != 0 || len(d.Cutover) != 0 {
+		t.Fatalf("cutover must finish: rollout=%+v gate=%s images=%v cutover=%v reasons=%v",
+			d.Status.Collect.AgentRollout, d.Gate.State, d.AgentImage, d.Cutover, d.Gate.Reasons)
+	}
+
+	// 다음 tick 에 gate 가 열리고 workload 수렴이 허용된다. 남은 구성 차이는 이 수렴이 맞춘다.
+	s = next(s, d)
+	d = Decide(s)
+	if d.Gate.State != GateOpen || !d.Workload || !refine(s).AgentConfigDrift[defaultReaderGroup] {
+		t.Fatalf("after the cutover the gate must open for the workload convergence: gate=%s workload=%v reasons=%v",
+			d.Gate.State, d.Workload, d.Gate.Reasons)
+	}
+}
+
+// Contract 가 같은 일반 교체는 image 를 뺀 Agent 구성까지 맞아야 그 그룹을 끝난 것으로 본다. 구성 차이가 남은
+// 그룹에는 image 를 계속 내고(gate 가 열려 있어 workload 수렴이 template 을 고친다), smart 는 다음 그룹으로 가지 않는다.
+func TestReplacementWaitsForAgentConfigDrift(t *testing.T) {
+	s := agentSnapshot(UpgradeSmart)
+	for g, gf := range s.Kubernetes.Groups {
+		setImage(&gf, "agent:1.5.0")
+		s.Kubernetes.Groups[g] = gf
+	}
+	gf := s.Kubernetes.Groups[defaultReaderGroup]
+	gf.Deployment.AgentConfigHash, gf.SpecAgentConfigHash = "hash-at-approval", "hash-of-current-spec"
+	s.Kubernetes.Groups[defaultReaderGroup] = gf
+	s.Collect.AgentApproval = &AgentApproval{ID: "cron-1", Outcome: ApprovalApproved}
+	s.Collect.AgentRollout = &AgentRollout{ApprovalID: "cron-1", Policy: UpgradeSmart, Image: "agent:1.5.0", TargetContract: 1}
+	d := Decide(s)
+	if d.Status.Collect.AgentRollout == nil || len(d.AgentImage) != 1 || d.AgentImage[defaultReaderGroup] != "agent:1.5.0" ||
+		d.Gate.State != GateOpen || !d.Workload {
+		t.Fatalf("a drifted group is not converged: rollout=%+v images=%v gate=%s workload=%v",
+			d.Status.Collect.AgentRollout, d.AgentImage, d.Gate.State, d.Workload)
+	}
+
+	// workload 수렴이 template 을 고쳐 요약이 같아지면 교체가 끝난다.
+	s = next(s, d)
+	gf = s.Kubernetes.Groups[defaultReaderGroup]
+	gf.Deployment.AgentConfigHash = gf.SpecAgentConfigHash
+	s.Kubernetes.Groups[defaultReaderGroup] = gf
+	d = Decide(s)
+	if d.Status.Collect.AgentRollout != nil || len(d.AgentImage) != 0 {
+		t.Fatalf("replacement must finish once the drift is gone: rollout=%+v images=%v", d.Status.Collect.AgentRollout, d.AgentImage)
 	}
 }

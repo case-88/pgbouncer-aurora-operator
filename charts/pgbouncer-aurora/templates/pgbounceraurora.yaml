@@ -1,8 +1,8 @@
 apiVersion: pgbouncer-aurora.io/v1alpha1
 kind: PgBouncerAurora
 metadata:
-  name: {{ include "pgbouncer-aurora.name" . }}
-  namespace: {{ .Release.Namespace }}
+  name: {{ include "pgbouncer-aurora.name" . | quote }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "pgbouncer-aurora.labels" . | nindent 4 }}
     {{- with .Values.labels }}
@@ -14,8 +14,8 @@ metadata:
   {{- end }}
 spec:
   secrets:
-    manager: {{ include "pgbouncer-aurora.managerSecretName" . }}
+    manager: {{ include "pgbouncer-aurora.managerSecretName" . | quote }}
     {{- if ne .Values.secrets.user.source "none" }}
-    user: {{ include "pgbouncer-aurora.userSecretName" . }}
+    user: {{ include "pgbouncer-aurora.userSecretName" . | quote }}
     {{- end }}
   {{- toYaml .Values.spec | nindent 2 }}

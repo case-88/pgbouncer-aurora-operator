@@ -269,7 +269,8 @@ func waitPending(t *testing.T, c *clocktest.FakeClock) {
 	}
 }
 
-// 잠든 사이 등록이 지워지면 예정 시각이 와도 edge 를 보내지 않는다.
+// 잠든 사이 항목의 예정이 바뀌거나 등록이 지워지면 옛 예정의 timer 가 깨워도 edge 를 보내지 않는다.
+// fire 는 timer 가 깨운 Run 이 부르는 동기 함수라 직접 불러 확인한다.
 func TestSchedulerFireRechecksEntry(t *testing.T) {
 	clock := clocktest.New(time.Date(2026, 8, 31, 2, 0, 0, 0, time.UTC))
 	e := newEdges()
@@ -278,18 +279,60 @@ func TestSchedulerFireRechecksEntry(t *testing.T) {
 	if err := s.Set(key, "0 3 * * *", "cron:2026-08-30T03:00:00Z"); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { _ = s.Run(ctx) }()
-	waitPending(t, clock)
-	// Run 이 깨기 전에 fire 가 보는 항목을 바꾼다(같은 key 의 다른 예정).
-	s.mu.Lock()
-	s.entries[key].next = time.Date(2026, 8, 31, 4, 0, 0, 0, time.UTC)
-	s.mu.Unlock()
-	clock.Advance(time.Hour)
-	time.Sleep(50 * time.Millisecond)
-	if ids := e.ids(); len(ids) != 0 {
+	stale := time.Date(2026, 8, 31, 3, 0, 0, 0, time.UTC)
+	// 양성 대조: 항목의 예정과 같은 시각이면 전달하고 다음 예정(09-01 03:00)으로 넘어간다.
+	s.fire(key, stale)
+	if ids := e.ids(); len(ids) != 1 || ids[0] != "cron:2026-08-31T03:00:00Z" {
+		t.Fatalf("a timer matching the entry must deliver its edge: %v", ids)
+	}
+	next := s.entries[key].next
+	if got := next.Format(time.RFC3339); got != "2026-09-01T03:00:00Z" {
+		t.Fatalf("next = %s", got)
+	}
+	// 같은 key 의 예정이 달라졌다. 옛 예정(08-31 03:00)의 timer 는 버린다.
+	s.fire(key, stale)
+	if ids := e.ids(); len(ids) != 1 {
 		t.Fatalf("a stale timer delivered %v", ids)
+	}
+	// 등록이 지워졌다. 그 예정의 timer 도 버린다.
+	s.Remove(key)
+	s.fire(key, next)
+	if ids := e.ids(); len(ids) != 1 {
+		t.Fatalf("a removed entry delivered %v", ids)
+	}
+}
+
+// 깨어난 시각이 예정을 여러 번 넘겼으면(시계 점프·늦은 깨움) 지난 예정마다 전달하지 않고 가장 최근 것 하나만 전달한다.
+func TestSchedulerRunDeliversOnlyLatestPastOccurrence(t *testing.T) {
+	clock := clocktest.New(time.Date(2026, 8, 31, 2, 0, 30, 0, time.UTC))
+	e := newEdges()
+	s := NewScheduler(clock, e.deliver)
+	key := observation.CRKey{Namespace: "db", Name: "orders"}
+	if err := s.Set(key, "* * * * *", "cron:2026-08-31T02:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	waitPending(t, clock)
+	// 02:01 의 timer 가 깨울 때 시계는 02:10:30 이다. 02:01~02:10 의 예정 열 개가 지났다.
+	clock.Advance(10 * time.Minute)
+	select {
+	case <-e.ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no edge after the clock jump")
+	}
+	// Run 이 다음 timer 를 걸었으면 지난 예정 처리를 끝낸 것이다.
+	waitPending(t, clock)
+	if ids := e.ids(); len(ids) != 1 || ids[0] != "cron:2026-08-31T02:10:00Z" {
+		t.Fatalf("edges after the clock jump = %v, want only cron:2026-08-31T02:10:00Z", ids)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := s.entries[key].next.Format(time.RFC3339); got != "2026-08-31T02:11:00Z" {
+		t.Fatalf("next = %s", got)
 	}
 }
 
@@ -298,10 +341,32 @@ func TestNewerThanProcessed(t *testing.T) {
 	for id, want := range map[string]bool{
 		"": true, "garbage": true, "cron:2026-08-31T03:00:00Z": false, "cron:2026-08-30T03:00:00Z": true,
 		"startup:2026-08-31T05:00:00Z": false, "startup:2026-08-31T02:00:00Z": true,
+		// startup ID 는 초 아래까지 적는다. 읽지 못하면 "처리한 것이 없다" 로 보아 true 가 된다.
+		"startup:2026-08-31T03:00:00.5Z": false, "startup:2026-08-31T02:59:59.999999999Z": true,
 	} {
 		if got := newerThanProcessed(at, id); got != want {
 			t.Errorf("newerThanProcessed(%q) = %v, want %v", id, got, want)
 		}
+	}
+}
+
+// startup ID 는 리더 수명마다 달라야 한다. 같은 초에 시작한 두 리더 수명의 ID 가 같으면 뒤 리더의 edge 가 판정되지 않는다.
+func TestStartupEventIDDiffersWithinTheSameSecond(t *testing.T) {
+	first := time.Date(2026, 3, 1, 0, 0, 0, 100_000_000, time.UTC)
+	second := time.Date(2026, 3, 1, 0, 0, 0, 900_000_000, time.UTC)
+	a, b := startupEventID(first), startupEventID(second)
+	if a != "startup:2026-03-01T00:00:00.1Z" || b != "startup:2026-03-01T00:00:00.9Z" {
+		t.Fatalf("startup ids = %q, %q", a, b)
+	}
+	// 정각이면 초 아래를 적지 않는다. UTC 가 아닌 시각도 UTC 로 적는다.
+	seoul := time.FixedZone("KST", 9*60*60)
+	if got := startupEventID(time.Date(2026, 3, 1, 9, 0, 0, 0, seoul)); got != "startup:2026-03-01T00:00:00Z" {
+		t.Fatalf("startup id on the second = %q", got)
+	}
+	// Scheduler 는 이 ID 를 처리한 시각으로 읽는다. 두 시작 시각 사이의 예정은 앞 ID 보다 새롭고 뒤 ID 보다는 새롭지 않다.
+	between := time.Date(2026, 3, 1, 0, 0, 0, 500_000_000, time.UTC)
+	if !newerThanProcessed(between, a) || newerThanProcessed(between, b) {
+		t.Fatalf("newerThanProcessed(%v) = %v for %q, %v for %q", between, newerThanProcessed(between, a), a, newerThanProcessed(between, b), b)
 	}
 }
 
@@ -316,6 +381,25 @@ func TestLatchKeepsNewestAndConsumesOnlyItsID(t *testing.T) {
 	a.consumeLatch("cron:2")
 	if a.latched() != nil {
 		t.Fatal("latch not consumed")
+	}
+}
+
+// Scheduler 의 Set 과 fire 는 잠금 밖에서 전달하므로 옛 예정의 edge 가 새 예정의 edge 보다 늦게 도착할 수 있다.
+// 늦게 온 옛 edge 는 이미 든 새 edge 를 덮지 못한다.
+func TestLatchKeepsLaterOccurrenceWhenOlderEdgeArrivesLate(t *testing.T) {
+	a := newActor(&Manager{}, observation.CRKey{Name: "x"})
+	newer := time.Date(2026, 8, 31, 3, 0, 0, 0, time.UTC)
+	older := newer.Add(-24 * time.Hour)
+	a.setLatch(control.ApprovalEvent{ID: cronEventID(newer), Source: SourceCron, OccurredAt: newer})
+	a.setLatch(control.ApprovalEvent{ID: cronEventID(older), Source: SourceCron, OccurredAt: older})
+	if l := a.latched(); l == nil || l.ID != "cron:2026-08-31T03:00:00Z" {
+		t.Fatalf("latch after an older edge arrived late = %+v, want cron:2026-08-31T03:00:00Z", l)
+	}
+	// 더 늦은 예정의 edge 는 그대로 덮는다.
+	latest := newer.Add(24 * time.Hour)
+	a.setLatch(control.ApprovalEvent{ID: cronEventID(latest), Source: SourceCron, OccurredAt: latest})
+	if l := a.latched(); l == nil || l.ID != "cron:2026-09-01T03:00:00Z" {
+		t.Fatalf("latch after a later edge = %+v, want cron:2026-09-01T03:00:00Z", l)
 	}
 }
 

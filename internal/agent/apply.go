@@ -304,7 +304,7 @@ func (a *Applier) render(d contract.Desired) (Files, error) {
 // 파일을 바꾼 뒤 지우기 전에 Agent 가 죽으면, 재시작한 Agent 가 "파일 그대로 + marker 일치" 로 RELOAD 를 건너뛴다.
 // 지운 marker 는 "이 Pod 의 파일은 init 의 렌더가 아니다" 라는 내구 표시다(socket 좌표는 그대로 둔다).
 func (a *Applier) replaceFiles(files Files) error {
-	if sameFile(a.Paths.INI, files.INI) && sameFile(a.Paths.Userlist, files.Userlist) {
+	if sameFile(a.Paths.INI, files.INI, fileMode) && sameFile(a.Paths.Userlist, files.Userlist, fileMode) {
 		return nil
 	}
 	if a.Marker.ContractVersion != 0 || a.Marker.DesiredGeneration != 0 {
@@ -407,12 +407,13 @@ func (a *Applier) pause(ctx context.Context, tuple contract.Ack) bool {
 }
 
 // cleanupResume 은 PAUSE 를 보낸 세대가 실패할 때 B 로 RESUME 을 보낸다. A 를 닫는 것만으로는 pause 가 풀리지 않는다.
-// 정리의 성패는 실패의 뜻을 바꾸지 않는다.
+// 정리의 성패는 실패의 뜻을 바꾸지 않는다. 정확한 "이미 해제됨" 은 정리할 pause 가 없다는 답이므로 실패로 적지 않고
+// 측정을 지운다(자가 해제 감시·종료 경로와 같다).
 func (a *Applier) cleanupResume(ctx context.Context, pauseSent bool) {
 	if !pauseSent {
 		return
 	}
-	if err := a.B.exec(ctx, "RESUME"); err != nil {
+	if err := a.B.exec(ctx, "RESUME"); err != nil && !alreadyResumed(err) {
 		a.state().bestEffortError("cleanup RESUME: " + err.Error())
 		return
 	}

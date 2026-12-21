@@ -89,7 +89,7 @@ func planPhase(c *Cursor, bundle *BlueGreenCollect) observation.Phase {
 				return observation.PhaseSettle
 			}
 			return observation.PhaseSwitch
-		default:
+		case PhaseSettle:
 			return observation.PhaseSettle
 		}
 	}

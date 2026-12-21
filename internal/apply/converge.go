@@ -439,7 +439,7 @@ func serviceEqual(cur, want *corev1.Service) bool {
 	return c.ExternalTrafficPolicy == w.ExternalTrafficPolicy &&
 		equality.Semantic.DeepEqual(c.InternalTrafficPolicy, w.InternalTrafficPolicy) &&
 		c.SessionAffinity == w.SessionAffinity &&
-		(w.SessionAffinityConfig == nil || equality.Semantic.DeepEqual(c.SessionAffinityConfig, w.SessionAffinityConfig)) &&
+		equality.Semantic.DeepEqual(c.SessionAffinityConfig, w.SessionAffinityConfig) &&
 		c.HealthCheckNodePort == w.HealthCheckNodePort &&
 		equality.Semantic.DeepEqual(c.LoadBalancerClass, w.LoadBalancerClass) &&
 		equality.Semantic.DeepEqual(c.LoadBalancerSourceRanges, w.LoadBalancerSourceRanges) &&

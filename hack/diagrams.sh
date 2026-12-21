@@ -23,15 +23,16 @@ require_tool() {
   [ "$have" = "$WANT" ] || { echo "structurizr $have 가 설치돼 있다. 이 저장소는 $WANT 로 고정한다" >&2; exit 2; }
 }
 
-# $1 = 출력 디렉터리. DSL → JSON → view 별 <view>.mmd
+# $1 = 출력 디렉터리. DSL → JSON → view 별 <view>.mmd. 임시 디렉터리에 전부 만든 뒤에만 $1 의 .mmd 를 바꾼다.
 export_to() {
   local dir=$1 tmp
   tmp=$(mktemp -d)
+  trap "rm -rf '$tmp'" EXIT
   structurizr export -workspace "$DSL" -format json -output "$tmp" >/dev/null
+  python3 hack/diagrams.py "$tmp"/*.json "$tmp/mmd" >/dev/null
   mkdir -p "$dir"
   rm -f "$dir"/*.mmd
-  python3 hack/diagrams.py "$tmp"/*.json "$dir" >/dev/null
-  rm -rf "$tmp"
+  mv "$tmp"/mmd/*.mmd "$dir"/
 }
 
 export_all() {
@@ -76,9 +77,10 @@ check() {
     doc=$docs
     if ! awk -v t="$target" '
           $0 == ("<!-- diagram: " t " -->") { want = 1; next }
-          want == 1 && /^```mermaid/       { want = 2; next }
-          want == 2 && /^```/              { exit }
+          want == 1                        { if ($0 != "```mermaid") exit 1; want = 2; next }
+          want == 2 && /^```/              { want = 3; exit }
           want == 2                        { print }
+          END                              { if (want != 3) exit 1 }
         ' "$doc" | diff -q - "$f" >/dev/null; then
       echo "MISMATCH  $doc  <->  $f  (export 결과를 블록에 다시 붙여라)"; fail=1
     fi

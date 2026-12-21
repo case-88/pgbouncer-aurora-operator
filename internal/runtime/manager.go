@@ -177,7 +177,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	}
 	// startup edge 는 리더가 시작할 때 이미 있던 CR 중 upgradeWindow 가 빈 것에만 준다. ID 는 리더 시작 시각이라
 	// 같은 리더 수명에서 두 번 생기지 않는다. cron 이 있는 CR 은 Scheduler 가 놓친 edge 를 복원한다.
-	startup := control.ApprovalEvent{ID: SourceStartup + ":" + m.startedAt.UTC().Format(time.RFC3339), Source: SourceStartup, OccurredAt: m.startedAt}
+	startup := control.ApprovalEvent{ID: startupEventID(m.startedAt), Source: SourceStartup, OccurredAt: m.startedAt}
 	for i := range list.Items {
 		key := observation.CRKey{Namespace: list.Items[i].Namespace, Name: list.Items[i].Name}
 		if list.Items[i].Spec.Agent.UpgradeWindow == "" {
@@ -289,3 +289,9 @@ const (
 	SourceCron    = "cron"
 	SourceStartup = "startup"
 )
+
+// startupEventID 는 "startup:<UTC RFC3339Nano>" 다. 초 아래까지 적어 같은 초에 시작한 두 리더 수명의 ID 가 갈린다 —
+// 초 단위로 자르면 뒤 리더의 startup edge 가 앞 리더가 커밋한 승인과 같은 ID 라 판정되지 않는다.
+func startupEventID(at time.Time) string {
+	return SourceStartup + ":" + at.UTC().Format(time.RFC3339Nano)
+}

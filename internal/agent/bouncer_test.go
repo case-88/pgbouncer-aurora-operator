@@ -548,3 +548,69 @@ func TestDialFallsBackToLoadedPassword(t *testing.T) {
 	}
 	a.Close()
 }
+
+// Agent 가 재시작하면 메모리의 "마지막으로 통한 자격" 이 사라진다. 디스크 userlist 가 이미 새 자격으로 바뀌었고 PgBouncer 는
+// 아직 RELOAD 하지 않았으면 옛 자격은 Secret 에도 디스크 userlist 에도 없다. 앞선 프로세스가 admin-accepted 에 남긴
+// 자격으로 붙는다. admin 사용자 이름까지 바뀌었어도 같다.
+func TestDialAfterRestartUsesSavedCredential(t *testing.T) {
+	for name, rotated := range map[string]Secrets{
+		"password rotated":   {AdminUser: "pgba_admin", AdminPassword: "new-pw"},
+		"admin user renamed": {AdminUser: "pgba_admin2", AdminPassword: "new-pw"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			userlist := filepath.Join(dir, "userlist.txt")
+			if err := os.WriteFile(userlist, []byte(`"pgba_admin" "old-pw"`+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			b := startBouncer(t, userlist)
+			secret := Secrets{AdminUser: "pgba_admin", AdminPassword: "old-pw"}
+			// 프로세스마다 새 SocketDialer 다. 메모리의 기억은 이어지지 않는다.
+			process := func() *SocketDialer {
+				return &SocketDialer{Dir: b.dir, Port: b.port, Userlist: userlist, Timeout: time.Second,
+					Secrets: func() (Secrets, error) { return secret, nil }}
+			}
+			a, err := process().Dial(context.Background())
+			if err != nil {
+				t.Fatalf("dial before the rotation: %v", err)
+			}
+			a.Close()
+			st, err := os.Stat(filepath.Join(dir, "admin-accepted"))
+			if err != nil || st.Mode().Perm() != 0o600 {
+				t.Fatalf("the accepted credential was not saved as a 0600 file: %v %v", st, err)
+			}
+
+			// Secret 이 바뀌었고 Agent 가 디스크 userlist 를 바꾼 뒤 RELOAD 전에 죽었다. PgBouncer 는 옛 자격만 받는다.
+			secret = rotated
+			line := quoteUserlist(rotated.AdminUser) + " " + quoteUserlist(rotated.AdminPassword) + "\n"
+			if err := os.WriteFile(userlist, []byte(line), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			a, err = process().Dial(context.Background())
+			if err != nil {
+				t.Fatalf("a restarted agent lost the admin console: %v", err)
+			}
+			a.Close()
+		})
+	}
+}
+
+// admin-accepted 를 쓰지 못해도 Dial 은 성공한다. 그 파일은 재시작 뒤의 복구 수단일 뿐이다.
+func TestDialSucceedsWhenAcceptedCredentialCannotBeSaved(t *testing.T) {
+	dir := t.TempDir()
+	userlist := filepath.Join(dir, "userlist.txt")
+	if err := os.WriteFile(userlist, []byte(`"pgba_admin" "old-pw"`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "admin-accepted"), 0o755); err != nil { // 그 자리가 디렉터리라 쓰기(rename)가 실패한다
+		t.Fatal(err)
+	}
+	b := startBouncer(t, userlist)
+	d := &SocketDialer{Dir: b.dir, Port: b.port, Userlist: userlist, Timeout: time.Second,
+		Secrets: func() (Secrets, error) { return Secrets{AdminUser: "pgba_admin", AdminPassword: "old-pw"}, nil }}
+	a, err := d.Dial(context.Background())
+	if err != nil {
+		t.Fatalf("dial failed because the accepted credential could not be saved: %v", err)
+	}
+	a.Close()
+}

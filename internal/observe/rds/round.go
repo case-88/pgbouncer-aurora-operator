@@ -53,12 +53,13 @@ func (w *Worker) round(ctx context.Context) {
 		}
 		r := observation.RDSRound{Registration: m.epoch, StartedAt: started, ObservedAt: observed, Duration: observed.Sub(started)}
 		switch {
+		case m.reg.Cluster == "":
+			// 물을 대상이 없는 등록이다. 다른 CR 의 조회가 실패한 회차에서도 이 CR 에는 아무것도 묻지 않았으므로 실패보다 먼저 가른다.
+			// 하한을 남겨 두면 Run 이 매 반복 즉시 회차를 당긴다.
+			r.Outcome = observation.RDSSkipped
+			delete(w.wanted, cr)
 		case err != nil:
 			r.Outcome, r.Err = observation.RDSFailed, err.Error()
-		case m.reg.Cluster == "":
-			r.Outcome = observation.RDSSkipped
-			// 물을 대상이 없는 등록이다. 하한을 남겨 두면 Run 이 매 반복 즉시 회차를 당긴다.
-			delete(w.wanted, cr)
 		default:
 			r.Outcome = observation.RDSSuccess
 			pic.fill(&r, m.reg)

@@ -128,6 +128,18 @@ func TestEmulatorRDSRounds(t *testing.T) {
 		TargetDBInstanceIdentifier: aws.String(name + "-2")}); err != nil {
 		t.Fatal(err)
 	}
+	waitFor(t, "failover completed", func() (bool, error) {
+		out, err := client.DescribeDBClusters(ctx, &awsrds.DescribeDBClustersInput{DBClusterIdentifier: aws.String(name)})
+		if err != nil {
+			return false, err
+		}
+		for _, m := range out.DBClusters[0].DBClusterMembers {
+			if aws.ToBool(m.IsClusterWriter) {
+				return aws.ToString(m.DBInstanceIdentifier) == name+"-2", nil
+			}
+		}
+		return false, nil
+	})
 	r = oneRound(t, api, cr, Registration{Cluster: name, BlueGreenEnabled: true})
 	if writerOf(r.Cluster) != name+"-2" {
 		t.Fatalf("after failover writer = %q", writerOf(r.Cluster))
@@ -170,9 +182,9 @@ func TestEmulatorRDSRounds(t *testing.T) {
 		return aws.ToString(out.BlueGreenDeployments[0].Status) == "SWITCHOVER_COMPLETED", nil
 	})
 	r = oneRound(t, api, cr, Registration{Cluster: name, BlueGreenEnabled: true})
-	t.Logf("after switchover: cluster=%s arn=%s writer=%s members=%d bluegreen exists=%v id=%q status=%s",
-		r.Cluster.Identifier, r.Cluster.ARN, writerOf(r.Cluster), len(r.Cluster.Members), r.BlueGreen.Exists, r.BlueGreen.DeploymentIdentifier, r.BlueGreen.Status)
 	if r.Cluster == nil || r.Cluster.Identifier != name {
 		t.Fatalf("the production name must still resolve to a cluster: %+v", r.Cluster)
 	}
+	t.Logf("after switchover: cluster=%s arn=%s writer=%s members=%d bluegreen exists=%v id=%q status=%s",
+		r.Cluster.Identifier, r.Cluster.ARN, writerOf(r.Cluster), len(r.Cluster.Members), r.BlueGreen.Exists, r.BlueGreen.DeploymentIdentifier, r.BlueGreen.Status)
 }

@@ -487,8 +487,9 @@ func confirmedWriter(ev Evidence) (string, bool) {
 func newWriterWindow(t Tick, d *Decision, host string) *Cursor {
 	ev := t.Evidence
 	cur := ev.Published[writerGroup]
+	// 현행 게시가 이미 host 면 기다릴 이전 writer 가 없다(게시 전에 writer 가 원래 host 로 돌아온 창이다).
 	var old string
-	if cur != nil && len(cur.Hosts) > 0 {
+	if cur != nil && len(cur.Hosts) > 0 && cur.Hosts[0] != host {
 		old = cur.Hosts[0]
 	}
 	wpub := numbered(t, writerGroup, Publication{

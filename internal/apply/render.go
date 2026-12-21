@@ -364,6 +364,17 @@ func defaultServiceSpec(s *corev1.ServiceSpec) {
 	if s.SessionAffinity == "" {
 		s.SessionAffinity = corev1.ServiceAffinityNone
 	}
+	// sessionAffinityConfig 도 서버 규칙(SetDefaults_Service)대로 채운다. None 이면 지우고, ClientIP 인데
+	// timeoutSeconds 가 없으면 기본 10800 초를 넣는다.
+	switch s.SessionAffinity {
+	case corev1.ServiceAffinityNone:
+		s.SessionAffinityConfig = nil
+	case corev1.ServiceAffinityClientIP:
+		if c := s.SessionAffinityConfig; c == nil || c.ClientIP == nil || c.ClientIP.TimeoutSeconds == nil {
+			s.SessionAffinityConfig = &corev1.SessionAffinityConfig{ClientIP: &corev1.ClientIPConfig{
+				TimeoutSeconds: ptr.To(corev1.DefaultClientIPServiceAffinitySeconds)}}
+		}
+	}
 	if s.InternalTrafficPolicy == nil {
 		s.InternalTrafficPolicy = ptr.To(corev1.ServiceInternalTrafficPolicyCluster)
 	}

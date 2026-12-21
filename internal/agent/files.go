@@ -47,7 +47,12 @@ const fileMode = 0o644
 // WriteAtomic 은 파일 바이트와 mode 가 모두 같으면 쓰지 않고, 다르면 같은 디렉터리의 임시 파일을
 // 거쳐 통째로 바꾼다. 반쯤 쓰인 파일이 최종 경로에 보이는 순간은 없다.
 func WriteAtomic(path string, data []byte) (changed bool, err error) {
-	if sameFile(path, data) {
+	return writeAtomic(path, data, fileMode)
+}
+
+// writeAtomic 은 WriteAtomic 의 몸통이다. 파일의 mode 를 호출자가 정한다.
+func writeAtomic(path string, data []byte, mode os.FileMode) (changed bool, err error) {
+	if sameFile(path, data, mode) {
 		return false, nil
 	}
 
@@ -72,7 +77,7 @@ func WriteAtomic(path string, data []byte) (changed bool, err error) {
 		return false, err
 	}
 	// chmod 는 rename 전이다. rename 뒤에 하면 그 사이에 PgBouncer 가 0600 파일을 읽는다.
-	if err := os.Chmod(tmpName, fileMode); err != nil {
+	if err := os.Chmod(tmpName, mode); err != nil {
 		return false, err
 	}
 	if err := os.Rename(tmpName, path); err != nil {
@@ -81,10 +86,10 @@ func WriteAtomic(path string, data []byte) (changed bool, err error) {
 	return true, nil
 }
 
-// sameFile 은 path 의 바이트와 mode 가 WriteAtomic 이 쓸 것과 모두 같은지다. 읽지 못하면 다르다고 본다.
-func sameFile(path string, data []byte) bool {
+// sameFile 은 path 의 바이트와 mode 가 writeAtomic 이 쓸 것과 모두 같은지다. 읽지 못하면 다르다고 본다.
+func sameFile(path string, data []byte, mode os.FileMode) bool {
 	st, err := os.Stat(path)
-	if err != nil || st.Mode().Perm() != fileMode {
+	if err != nil || st.Mode().Perm() != mode {
 		return false
 	}
 	cur, err := os.ReadFile(path)

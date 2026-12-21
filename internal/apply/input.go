@@ -9,6 +9,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
@@ -60,7 +61,6 @@ const (
 	defaultSwitchTimeout       = 2 * time.Minute
 	defaultSwitchResumeTimeout = 30 * time.Second
 	defaultPodReclaimTimeout   = 5 * time.Minute
-	maxResourceNameLength      = 63
 )
 
 // operatorLabelKeys 는 사용자가 지정할 수 없는 label key 다. pgbouncer-aurora.io/ 접두사 전체도 operator 소유다.
@@ -96,7 +96,7 @@ func Merge(cr *v1alpha1.PgBouncerAurora) (RenderInput, []string) {
 	}
 
 	// 공통 workload 의 검증은 한 번만 한다. 그룹마다 반복하면 같은 줄이 여러 번 나온다.
-	checkWorkload(&rj, "spec.pgbouncer", &pb.WorkloadSpec)
+	checkWorkload(&rj, "spec.pgbouncer", &pb.WorkloadSpec, spec.Secrets.User)
 
 	roleConfigs := map[control.Role]pgbouncer.Config{}
 	roleBase := func(role control.Role) (pgbouncer.Config, v1alpha1.WorkloadOverrideSpec, string) {
@@ -142,17 +142,20 @@ func Merge(cr *v1alpha1.PgBouncerAurora) (RenderInput, []string) {
 			gi.Service = *spec.Services.Reader.DeepCopy()
 			gi.InReaderService = true // 기본 reader 그룹은 대표 Service 자리 그 자체다
 		}
+		namePath := "metadata.name"
 		if item != nil {
 			prefix := "spec.pgbouncer.additionalReaders." + g.Name
+			namePath = prefix
 			checkOverride(&rj, prefix, &item.WorkloadOverrideSpec)
 			applyOverride(&w, item.WorkloadOverrideSpec.DeepCopy())
 			if item.Zone != nil {
 				gi.Zone = *item.Zone
 			}
 			gi.InReaderService = item.InReaderService
-			if name := control.GroupName(cr.Name, g); len(name) > maxResourceNameLength {
-				rj.add(prefix, fmt.Sprintf("resource name %q exceeds %d characters", name, maxResourceNameLength))
-			}
+		}
+		// 그룹 이름은 Service 이름이 된다. API server 는 Service 이름을 DNS-1035 label 로만 받는다(63자 이하, 점 없음).
+		if name := control.GroupName(cr.Name, g); len(validation.IsDNS1035Label(name)) > 0 {
+			rj.add(namePath, fmt.Sprintf("resource name %q is not a DNS-1035 label of at most %d characters", name, validation.DNS1035LabelMaxLength))
 		}
 		gi.Workload = w
 		checkMountOverlap(&rj, &w, gi.SocketDir)
@@ -285,7 +288,7 @@ func mergeMap(base, over map[string]string) map[string]string {
 }
 
 // checkWorkload 는 공통 WorkloadSpec 에만 있는 field(volumes·sidecars·mount·strategy)와 override 와 겹치는 field 를 본다.
-func checkWorkload(rj *rejects, prefix string, w *v1alpha1.WorkloadSpec) {
+func checkWorkload(rj *rejects, prefix string, w *v1alpha1.WorkloadSpec, userSecret string) {
 	checkMetadata(rj, prefix, w.DeploymentMetadata, w.PodMetadata)
 	if w.Replicas != nil && *w.Replicas < 1 {
 		rj.add(prefix+".replicas", "must be at least 1")
@@ -297,7 +300,8 @@ func checkWorkload(rj *rejects, prefix string, w *v1alpha1.WorkloadSpec) {
 
 	defined := make(map[string]bool, len(w.Volumes)+len(reservedVolumes))
 	for _, v := range reservedVolumes {
-		defined[v] = true
+		// user-secret volume 은 spec.secrets.user 가 있을 때만 렌더한다. 이름은 예약이지만 없는 volume 은 mount 할 수 없다.
+		defined[v] = v != contract.VolumeUserSecret || userSecret != ""
 	}
 	for _, v := range w.Volumes {
 		if isReserved(reservedVolumes, v.Name) {
@@ -369,6 +373,9 @@ func checkPDB(rj *rejects, p string, pdb *v1alpha1.PodDisruptionBudgetSpec) {
 	if pdb.MinAvailable != nil && pdb.MaxUnavailable != nil {
 		rj.add(p, "minAvailable and maxUnavailable are mutually exclusive")
 	}
+	if pdb.MinAvailable == nil && pdb.MaxUnavailable == nil {
+		rj.add(p, "one of minAvailable or maxUnavailable is required")
+	}
 	if pol := pdb.UnhealthyPodEvictionPolicy; pol != nil &&
 		*pol != policyv1.IfHealthyBudget && *pol != policyv1.AlwaysAllow {
 		rj.add(p+".unhealthyPodEvictionPolicy", "unknown value "+string(*pol))
@@ -404,8 +411,10 @@ func checkMountOverlap(rj *rejects, w *v1alpha1.WorkloadSpec, socketDir string) 
 }
 
 func pathsOverlap(a, b string) bool {
-	a, b = path.Clean(a), path.Clean(b)
-	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+	// 끝에 "/" 를 붙여 견준다. 루트는 path.Clean 뒤에도 "/" 라서 한 번 떼고 붙여야 "//" 가 되지 않는다.
+	a = strings.TrimSuffix(path.Clean(a), "/") + "/"
+	b = strings.TrimSuffix(path.Clean(b), "/") + "/"
+	return strings.HasPrefix(a, b) || strings.HasPrefix(b, a)
 }
 
 func isReserved(list []string, name string) bool {
@@ -417,8 +426,9 @@ func isReserved(list []string, name string) bool {
 	return false
 }
 
-// checkService 는 Service type 과 맞지 않는 field 조합을 본다. type 이 비면 ClusterIP 다.
+// checkService 는 operator 소유 label 과 Service type 에 맞지 않는 field 조합을 본다. type 이 비면 ClusterIP 다.
 func checkService(rj *rejects, prefix string, s *v1alpha1.ServiceSpec) {
+	checkLabels(rj, prefix+".labels", s.Labels)
 	t := s.Type
 	if t == "" {
 		t = corev1.ServiceTypeClusterIP
@@ -431,10 +441,11 @@ func checkService(rj *rejects, prefix string, s *v1alpha1.ServiceSpec) {
 	if s.ExternalTrafficPolicy != "" && !exposed {
 		rj.add(prefix+".externalTrafficPolicy", "requires type NodePort or LoadBalancer")
 	}
+	// API server 는 healthCheckNodePort 를 type LoadBalancer 이고 externalTrafficPolicy 가 Local 일 때만 받는다.
+	if s.HealthCheckNodePort != nil && (!lb || s.ExternalTrafficPolicy != corev1.ServiceExternalTrafficPolicyLocal) {
+		rj.add(prefix+".healthCheckNodePort", "requires type LoadBalancer and externalTrafficPolicy Local")
+	}
 	if !lb {
-		if s.HealthCheckNodePort != nil {
-			rj.add(prefix+".healthCheckNodePort", "requires type LoadBalancer")
-		}
 		if s.LoadBalancerClass != nil {
 			rj.add(prefix+".loadBalancerClass", "requires type LoadBalancer")
 		}
@@ -490,15 +501,8 @@ func SpecFacts(in RenderInput) control.Options {
 	if o.UpgradePolicy == "" {
 		o.UpgradePolicy = control.UpgradeRollout
 	}
-	if td := s.Services.Reader.TrafficDistribution; td != nil {
-		o.ReaderTrafficDistribution = *td
-	}
-	if gi, ok := in.Groups[control.PgBouncerGroup{Role: control.RoleWriter}]; ok {
-		o.UserServerTLSMode = gi.Config.Settings["server_tls_sslmode"]
-	}
 	for _, g := range control.RoleGroups(groupKeys(in.Groups), control.RoleReader) {
-		gi := in.Groups[g]
-		rg := control.ReaderGroupOptions{Name: g.Name, Zone: gi.Zone, InReaderService: gi.InReaderService}
+		rg := control.ReaderGroupOptions{Name: g.Name, Zone: in.Groups[g].Zone}
 		if g.Name != "" {
 			item := s.PgBouncer.AdditionalReaders[g.Name]
 			rg.Include = cloneStrings(item.Include)

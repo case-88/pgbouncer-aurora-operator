@@ -130,7 +130,7 @@ PgBouncer is a lightweight connection pooler, not a high-availability proxy that
 
 - **Writer change:** on a failover the operator changes the writer PgBouncer's host with `RELOAD`. With `pool_mode = transaction`, a transaction already running finishes on its current server connection, which is then closed, while new transactions go to the new writer. With `dropOldWriterConnections: true`, clients still on the old writer are disconnected (`KILL_CLIENT`).
 - **Multiple PgBouncer Pods:** run at least two replicas per group so there is no window without a Pod to connect to. Deployments use the RollingUpdate strategy, and a PodDisruptionBudget (`spec.pgbouncer.podDisruptionBudget`) keeps Pods available during node maintenance.
-- **Reader outage:** when no reader is healthy, the default reader group serves from the writer unless `noHealthyReader` is `allReaders`. Additional groups never use the writer. Applications with a role check should use `targetServerType=preferSecondary` or `any` on read connections.
+- **Reader outage:** when no reader is healthy, the default reader group serves from the writer unless `noHealthyReader` is `allReaders`. Additional groups never use the writer. Applications with a role check should use `targetServerType=preferSecondary` or `any` on read connections. Aurora PostgreSQL 12.14, 13.10, 14.7, 15.2, 16.1 and later keep readers serving while the writer restarts. On older versions the readers restart with the writer, so a writer restart can move reads to the writer; set `allReaders` to avoid that.
 - **Blue/Green switchover:** when a Blue/Green deployment appears, the operator prepares for the switch. As soon as the switchover starts, every PgBouncer is pointed at the green instances; whether writes are paused and blue clients disconnected is set by `spec.topologyPolicy.bluegreen` (see Configuration). While a switchover is open, writer failovers are not followed, and Agent upgrades, Pod reclaim and new reader groups wait.
 
 If you need failover that fully preserves existing connections, consider a layer built for that purpose, such as RDS Proxy, Pgpool-II or PgCat.
@@ -512,6 +512,8 @@ During a wire-contract upgrade, the Manager keeps each group's published configu
 | `spec.secrets.manager` | `discovery_username`, `discovery_password` | The Manager queries Aurora for topology, health and Blue/Green metadata. The Agent does not mount these keys. |
 | `spec.secrets.manager` | `admin_username`, `admin_password`, `stats_username`, `stats_password` | The Agent uses these accounts for the PgBouncer console and adds them to the userlist. |
 | `spec.secrets.user` (optional) | `userlist.txt` | Application accounts for PgBouncer. Do not include the Aurora monitoring account. |
+
+Account names and passwords must not contain line breaks or NUL. A trailing newline counts, for example one left by `--from-file` on a file that ends with a newline. The Agent reports such a value as a render error and does not start PgBouncer with it.
 
 **Upgrading from v0.3.0:** Use a dedicated Aurora monitoring account for `discovery_*`. The Manager no longer falls back to `admin_*`. If either discovery key is missing or empty, a new Manager cannot start SQL observation.
 

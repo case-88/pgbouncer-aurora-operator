@@ -207,7 +207,7 @@ type PgBouncerSpec struct {
 	// AdditionalReaders 의 key 하나가 reader 그룹 하나다. 최대 4개다.
 	// key 는 RFC 1123 label 이어야 하고 writer·reader 는 쓸 수 없다.
 	// +kubebuilder:validation:MaxProperties=4
-	// +kubebuilder:validation:XValidation:rule="self.all(k, k.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$') && k != 'writer' && k != 'reader')",message="additionalReaders keys must be RFC 1123 labels and must not be writer or reader"
+	// +kubebuilder:validation:XValidation:rule="self.all(k, k.size() <= 63 && k.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$') && k != 'writer' && k != 'reader')",message="additionalReaders keys must be RFC 1123 labels and must not be writer or reader"
 	AdditionalReaders map[string]AdditionalReaderSpec `json:"additionalReaders,omitempty"`
 }
 
@@ -260,7 +260,7 @@ type WorkloadSpec struct {
 	StartupProbe *corev1.Probe `json:"startupProbe,omitempty"`
 	// VolumeMounts 는 PgBouncer container 의 추가 mount 다.
 	VolumeMounts []corev1.VolumeMount `json:"volumeMounts,omitempty"`
-	// Volumes 는 Pod 의 추가 volume 이다. 예약 이름 config·manager-secret·user-secret·socket 은 쓸 수 없다.
+	// Volumes 는 Pod 의 추가 volume 이다. 예약 이름 config·manager-secret·user-secret·socket·kube-api-access 와 projected volume 의 serviceAccountToken source 는 쓸 수 없다.
 	Volumes []corev1.Volume `json:"volumes,omitempty"`
 	// Sidecars 는 추가 container 다. 예약 이름 pgbouncer·agent·agent-init 은 쓸 수 없다.
 	Sidecars []corev1.Container `json:"sidecars,omitempty"`
@@ -347,6 +347,7 @@ type TemplateMetadataSpec struct {
 // PodDisruptionBudgetSpec 은 그룹 Deployment 하나를 보호한다.
 // minAvailable 과 maxUnavailable 은 같은 허용 중단량을 반대 방향으로 정하므로 함께 쓰지 않는다.
 // +kubebuilder:validation:XValidation:rule="!(has(self.minAvailable) && has(self.maxUnavailable))",message="minAvailable and maxUnavailable are mutually exclusive"
+// +kubebuilder:validation:XValidation:rule="has(self.minAvailable) || has(self.maxUnavailable)",message="one of minAvailable or maxUnavailable is required"
 type PodDisruptionBudgetSpec struct {
 	MinAvailable   *intstr.IntOrString `json:"minAvailable,omitempty"`
 	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
@@ -363,6 +364,9 @@ type ServicesSpec struct {
 }
 
 // ServiceSpec 은 Service 하나의 표면이다.
+// sessionAffinityConfig 는 sessionAffinity 가 ClientIP 일 때만 받는다.
+// +kubebuilder:validation:XValidation:rule="!has(self.sessionAffinityConfig) || (has(self.sessionAffinity) && self.sessionAffinity == 'ClientIP')",message="sessionAffinityConfig requires sessionAffinity ClientIP"
+// +kubebuilder:validation:XValidation:rule="!has(self.sessionAffinityConfig) || !has(self.sessionAffinityConfig.clientIP) || !has(self.sessionAffinityConfig.clientIP.timeoutSeconds) || (self.sessionAffinityConfig.clientIP.timeoutSeconds >= 1 && self.sessionAffinityConfig.clientIP.timeoutSeconds <= 86400)",message="sessionAffinityConfig.clientIP.timeoutSeconds must be 1..86400"
 type ServiceSpec struct {
 	// +kubebuilder:validation:Enum=ClusterIP;NodePort;LoadBalancer
 	// +kubebuilder:default=ClusterIP
@@ -375,18 +379,23 @@ type ServiceSpec struct {
 	Annotations map[string]string `json:"annotations,omitempty"`
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=65535
-	NodePort              *int32                               `json:"nodePort,omitempty"`
-	ExternalTrafficPolicy corev1.ServiceExternalTrafficPolicy  `json:"externalTrafficPolicy,omitempty"`
+	NodePort *int32 `json:"nodePort,omitempty"`
+	// +kubebuilder:validation:Enum=Cluster;Local
+	ExternalTrafficPolicy corev1.ServiceExternalTrafficPolicy `json:"externalTrafficPolicy,omitempty"`
+	// +kubebuilder:validation:Enum=Cluster;Local
 	InternalTrafficPolicy *corev1.ServiceInternalTrafficPolicy `json:"internalTrafficPolicy,omitempty"`
 	// TrafficDistribution 은 대표 Service 에만 뜻이 있다. PreferSameZone 만 받는다.
 	// +kubebuilder:validation:Enum=PreferSameZone
-	TrafficDistribution           *string                       `json:"trafficDistribution,omitempty"`
-	SessionAffinity               corev1.ServiceAffinity        `json:"sessionAffinity,omitempty"`
-	SessionAffinityConfig         *corev1.SessionAffinityConfig `json:"sessionAffinityConfig,omitempty"`
-	HealthCheckNodePort           *int32                        `json:"healthCheckNodePort,omitempty"`
-	LoadBalancerClass             *string                       `json:"loadBalancerClass,omitempty"`
-	LoadBalancerSourceRanges      []string                      `json:"loadBalancerSourceRanges,omitempty"`
-	AllocateLoadBalancerNodePorts *bool                         `json:"allocateLoadBalancerNodePorts,omitempty"`
+	TrafficDistribution *string `json:"trafficDistribution,omitempty"`
+	// +kubebuilder:validation:Enum=None;ClientIP
+	SessionAffinity       corev1.ServiceAffinity        `json:"sessionAffinity,omitempty"`
+	SessionAffinityConfig *corev1.SessionAffinityConfig `json:"sessionAffinityConfig,omitempty"`
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	HealthCheckNodePort           *int32   `json:"healthCheckNodePort,omitempty"`
+	LoadBalancerClass             *string  `json:"loadBalancerClass,omitempty"`
+	LoadBalancerSourceRanges      []string `json:"loadBalancerSourceRanges,omitempty"`
+	AllocateLoadBalancerNodePorts *bool    `json:"allocateLoadBalancerNodePorts,omitempty"`
 }
 
 // TopologyPolicySpec 은 topology 변화에 반응하는 정책이다.

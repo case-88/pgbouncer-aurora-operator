@@ -47,6 +47,7 @@ type actor struct {
 
 	firstSeen      map[string]time.Time
 	firstSeenGen   int64
+	firstSeenAt    time.Time // firstSeenGen 의 관측 시각. slot 이 다시 만들어져 번호가 겹쳐도 다른 generation 으로 본다
 	readerRecovery map[string]bool
 
 	// tickStart 는 진행 중인 tick 이 시작한 시각(UnixNano)이다. tick 밖이면 0 이다. /healthz 가 다른 goroutine 에서 읽는다.
@@ -63,11 +64,14 @@ func newActor(m *Manager, key observation.CRKey) *actor {
 	}
 }
 
-// setLatch 는 허가 edge 를 넣는다. 남아 있는 edge 가 있으면 새 것으로 덮는다 — 허가는 한 번 열리면 되고,
-// status 에 남을 ID 는 최신이어야 옛 edge 를 다시 만들지 않는다.
+// setLatch 는 허가 edge 를 넣는다. 남아 있는 edge 보다 OccurredAt 이 이르지 않으면 새 것으로 덮는다 — 허가는 한 번 열리면 되고,
+// status 에 남을 ID 는 최신이어야 옛 edge 를 다시 만들지 않는다. Scheduler 의 Set 과 fire 는 잠금 밖에서 전달하므로
+// 옛 예정의 edge 가 새 예정의 edge 보다 늦게 도착할 수 있다. 그 edge 는 버린다.
 func (a *actor) setLatch(ev control.ApprovalEvent) {
 	a.latchMu.Lock()
-	a.latch = &ev
+	if a.latch == nil || !ev.OccurredAt.Before(a.latch.OccurredAt) {
+		a.latch = &ev
+	}
 	a.latchMu.Unlock()
 }
 
@@ -369,13 +373,14 @@ func (a *actor) resetLifetime(ctx context.Context, uid types.UID) {
 	a.co.Start(ctx)
 	clear(a.firstSeen)
 	a.firstSeenGen = 0
+	a.firstSeenAt = time.Time{}
 	a.readerRecovery = nil
 }
 
 // updateFirstSeen 은 §5.13 4단계의 FirstSeen 규칙이다. source lane 의 live generation 이 바뀐 tick 에만 갱신한다.
 func (a *actor) updateFirstSeen(disc map[observation.Lane]observation.Discovery) {
 	src := disc[observation.LaneSource].Current
-	if src == nil || src.Source != observation.GenerationLive || src.Number == a.firstSeenGen {
+	if src == nil || src.Source != observation.GenerationLive || (src.Number == a.firstSeenGen && src.ObservedAt.Equal(a.firstSeenAt)) {
 		return
 	}
 	members := make(map[string]struct{}, len(src.Topology.Readers)+1)
@@ -395,7 +400,7 @@ func (a *actor) updateFirstSeen(disc map[observation.Lane]observation.Discovery)
 			delete(a.firstSeen, id)
 		}
 	}
-	a.firstSeenGen = src.Number
+	a.firstSeenGen, a.firstSeenAt = src.Number, src.ObservedAt
 }
 
 // credentials 는 Aurora 관측 계정만 읽는다. PgBouncer 콘솔 계정으로 대체하지 않는다.

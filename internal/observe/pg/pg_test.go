@@ -262,15 +262,17 @@ func TestMonitorRound(t *testing.T) {
 		conn       *fakeConn
 		reachable  bool
 		identity   string
+		inRecovery bool
 		readOnly   bool
 		wantErr    bool
 		wantClosed bool
 	}{
-		{"expected identity", rowsConn([]any{false, "pg-0", "off"}), true, "pg-0", false, false, false},
-		{"other identity", rowsConn([]any{true, "pg-9", "on"}), false, "pg-9", true, false, false},
+		// 두 행은 pg_is_in_recovery 와 transaction_read_only 를 서로 다르게 둔다. 같으면 두 field 가 뒤바뀌어도 통과한다.
+		{"expected identity", rowsConn([]any{false, "pg-0", "on"}), true, "pg-0", false, true, false, false},
+		{"other identity", rowsConn([]any{true, "pg-9", "off"}), false, "pg-9", true, false, false, false},
 		{"query failure", &fakeConn{query: func(context.Context, string) (Rows, error) {
 			return nil, errors.New("connection reset")
-		}}, false, "", false, true, true},
+		}}, false, "", false, false, true, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -285,8 +287,8 @@ func TestMonitorRound(t *testing.T) {
 				t.Fatalf("begins=%d results=%d", len(begins), len(res))
 			}
 			r := res[0]
-			t.Logf("reachable=%v identity=%q readOnly=%v err=%q", r.Reachable, r.Identity, r.ReadOnly, r.Err)
-			if r.Reachable != tc.reachable || r.Identity != tc.identity || r.ReadOnly != tc.readOnly || (r.Err != "") != tc.wantErr {
+			t.Logf("reachable=%v identity=%q inRecovery=%v readOnly=%v err=%q", r.Reachable, r.Identity, r.InRecovery, r.ReadOnly, r.Err)
+			if r.Reachable != tc.reachable || r.Identity != tc.identity || r.InRecovery != tc.inRecovery || r.ReadOnly != tc.readOnly || (r.Err != "") != tc.wantErr {
 				t.Fatalf("result = %+v", r)
 			}
 			if !r.StartedAt.Equal(t0) || !begins[0].Equal(t0) || !r.ObservedAt.Equal(t0) {
@@ -310,7 +312,18 @@ func TestMonitorRunOneRoundPerInterval(t *testing.T) {
 	<-sink.put
 	for i := 0; i < 2; i++ {
 		waitTimer(t, clock)
-		clock.Advance(10 * time.Second)
+		// 대기는 정확히 Every 다. 1ns 모자란 시각에는 타이머가 남아 있고 회차가 없다. Every 에 닿아야 다음 회차가 돈다.
+		clock.Advance(10*time.Second - time.Nanosecond)
+		if n := clock.Pending(); n != 1 {
+			t.Fatalf("wait timer fired before Every: pending=%d", n)
+		}
+		// 남은 타이머가 worker 가 새로 건 것일 수 있다. worker 는 결과를 게시한 뒤에 다음 타이머를 걸므로 그때는 게시가 먼저 와 있다.
+		select {
+		case <-sink.put:
+			t.Fatal("round ran before Every")
+		default:
+		}
+		clock.Advance(time.Nanosecond)
 		<-sink.put
 	}
 	r.Stop()

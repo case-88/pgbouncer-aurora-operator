@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,16 +35,24 @@ type Dialer interface {
 // 없으면 디스크의 userlist.txt 에서 같은 사용자의 password 를 찾는다 — 쓴 뒤 RELOAD 전이 아니면 PgBouncer 가 마지막으로
 // 읽은 파일이다. 그렇게 통한 자격도 기억한다 — Refresh 가 디스크를 새 password 로 바꾼 뒤 RELOAD 를 보낼 연결은
 // 그 기억으로만 열린다(디스크에는 더 이상 옛 password 가 없다).
+// 기억은 바뀔 때마다 userlist.txt 옆의 admin-accepted 파일에도 남긴다. 디스크를 바꾼 뒤 RELOAD 전에 Agent 가 재시작하면
+// 옛 자격은 Secret 에도 디스크 userlist 에도 없고, admin 사용자 이름이 바뀌었으면 디스크 userlist 에서 찾을 이름도 모른다.
+// 다시 뜬 프로세스는 그 파일의 자격을 디스크 userlist 보다 먼저 써 본다.
 type SocketDialer struct {
 	Dir      string // Marker.SocketDir
 	Port     int    // Marker.ListenPort
 	Secrets  func() (Secrets, error)
-	Userlist string        // Paths.Userlist. 통한 자격을 아직 모를 때 옛 password 를 찾는 곳
+	Userlist string        // Paths.Userlist. 통한 자격을 아직 모를 때 옛 password 를 찾는 곳. admin-accepted 도 이 디렉터리에 둔다
 	Timeout  time.Duration // Options.DialTimeout
+	Log      Logger        // admin-accepted 를 쓰지 못한 이유를 남긴다. nil 이면 남기지 않는다
 
 	mu       sync.Mutex
 	accepted adminCred // PgBouncer 가 마지막으로 받아 준 자격. zero 면 아직 모른다
 }
+
+// acceptedFile 은 마지막으로 통한 admin 자격을 남기는 파일의 이름이다. userlist.txt 와 같은 디렉터리에 두고 Agent 만 읽고 쓴다.
+// 내용은 userlist 한 줄과 같은 형식("이름" "password")이다.
+const acceptedFile, acceptedFileMode = "admin-accepted", 0o600
 
 // adminCred 는 Admin console 에 붙는 계정 하나다. 로그·오류에 싣지 않는다.
 type adminCred struct{ user, password string }
@@ -70,13 +79,18 @@ func (d *SocketDialer) Dial(ctx context.Context) (Admin, error) {
 	prev := d.accepted
 	d.mu.Unlock()
 	if prev == (adminCred{}) {
-		prev = diskCred(d.Userlist, cur.user)
+		// 이 프로세스에서 통한 자격이 아직 없다. 앞선 프로세스가 남긴 자격을 먼저 보고, 없거나 방금 거절된 자격과 같으면
+		// 디스크 userlist 에서 같은 사용자의 password 를 찾는다.
+		prev = d.savedCred()
+		if prev == (adminCred{}) || prev == cur {
+			prev = diskCred(d.Userlist, cur.user)
+		}
 	}
 	if prev == (adminCred{}) || prev == cur {
 		return nil, err
 	}
 	if a, perr := d.connect(ctx, prev); perr == nil {
-		d.remember(prev)
+		d.rememberUnknown(prev)
 		return a, nil
 	}
 	return nil, err
@@ -86,7 +100,52 @@ func (d *SocketDialer) Dial(ctx context.Context) (Admin, error) {
 func (d *SocketDialer) remember(c adminCred) {
 	d.mu.Lock()
 	d.accepted = c
+	d.saveAcceptedLocked()
 	d.mu.Unlock()
+}
+
+// rememberUnknown 은 통한 자격을 아직 모를 때만 c 를 기억한다. 옛 자격으로 다시 붙은 Dial 이 쓴다. 기억이 이미 있으면
+// 그것이 바로 이 옛 자격이거나, 이 연결을 여는 사이 다른 goroutine 의 RELOAD 가 끝나 Reloaded 가 적은 새 자격이다.
+// 어느 쪽이든 덮어쓰지 않는다 — 덮어쓰면 PgBouncer 가 더는 받지 않는 자격으로 기억이 되돌아간다.
+func (d *SocketDialer) rememberUnknown(c adminCred) {
+	d.mu.Lock()
+	if d.accepted == (adminCred{}) {
+		d.accepted = c
+		d.saveAcceptedLocked()
+	}
+	d.mu.Unlock()
+}
+
+// saveAcceptedLocked 는 기억한 자격을 admin-accepted 파일에 남긴다. d.mu 를 쥔 채 부른다 — 기억과 파일이 같은 순서로 바뀐다.
+// 내용이 그대로면 쓰지 않는다(writeAtomic). 쓰지 못해도 Dial 은 그대로 성공한다 — 이 파일은 재시작 뒤의 복구 수단일 뿐이다.
+func (d *SocketDialer) saveAcceptedLocked() {
+	if d.Userlist == "" {
+		return
+	}
+	line := quoteUserlist(d.accepted.user) + " " + quoteUserlist(d.accepted.password) + "\n"
+	if _, err := writeAtomic(d.acceptedPath(), []byte(line), acceptedFileMode); err != nil && d.Log != nil {
+		d.Log.Error("save the accepted admin credential", err)
+	}
+}
+
+// savedCred 는 admin-accepted 파일의 자격이다. 파일이 없거나 읽지 못하거나 형식이 아니면 zero 값이다.
+func (d *SocketDialer) savedCred() adminCred {
+	if d.Userlist == "" {
+		return adminCred{}
+	}
+	b, err := os.ReadFile(d.acceptedPath())
+	if err != nil {
+		return adminCred{}
+	}
+	name, password, ok := parseUserlistLine(strings.TrimSuffix(string(b), "\n"))
+	if !ok {
+		return adminCred{}
+	}
+	return adminCred{user: name, password: password}
+}
+
+func (d *SocketDialer) acceptedPath() string {
+	return filepath.Join(filepath.Dir(d.Userlist), acceptedFile)
 }
 
 // reloadObserver 는 RELOAD 성공을 알아야 하는 Dialer 다. PgBouncer 가 받는 admin 자격은 RELOAD 로 바뀐다.
