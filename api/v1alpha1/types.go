@@ -324,7 +324,8 @@ type AdditionalReaderSpec struct {
 	// Exclude 는 항상 차집합으로 뺀다.
 	Exclude []string `json:"exclude,omitempty"`
 	// NoZoneMatch 는 zone·include·exclude 를 모두 통과한 reader 가 없을 때의 처리다.
-	// exclude(기본값)는 현행 목록을 두고 traffic 게이트에 맡기고, anyZone 은 zone 조건만 빼고 다시 고른다.
+	// exclude(기본값)는 traffic 게이트로 그룹을 Service 에서 빼고, 현행 목록에 writer 가 남았으면 목록을 비운다.
+	// anyZone 은 zone 조건만 빼고 다시 고른다.
 	NoZoneMatch NoZoneMatchPolicy `json:"noZoneMatch,omitempty"`
 	// InReaderService 는 이 그룹을 대표 Service <cr>-reader 에 편입할지다.
 	// +kubebuilder:default=false
