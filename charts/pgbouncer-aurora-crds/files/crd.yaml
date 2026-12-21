@@ -680,6 +680,14 @@ spec:
                             items:
                               type: string
                             type: array
+                          noZoneMatch:
+                            description: |-
+                              NoZoneMatch 는 zone·include·exclude 를 모두 통과한 reader 가 없을 때의 처리다.
+                              exclude(기본값)는 현행 목록을 두고 traffic 게이트에 맡기고, anyZone 은 zone 조건만 빼고 다시 고른다.
+                            enum:
+                              - exclude
+                              - anyZone
+                            type: string
                           nodeSelector:
                             additionalProperties:
                               type: string
@@ -781,6 +789,9 @@ spec:
                             description: Zone 은 이 AZ 의 reader 만 담는다. 없으면 AZ 로 거르지 않는다.
                             type: string
                         type: object
+                        x-kubernetes-validations:
+                          - message: noZoneMatch requires zone
+                            rule: '!has(self.noZoneMatch) || has(self.zone)'
                       description: |-
                         AdditionalReaders 의 key 하나가 reader 그룹 하나다. 최대 4개다.
                         key 는 RFC 1123 label 이어야 하고 writer·reader 는 쓸 수 없다.
@@ -5824,6 +5835,15 @@ spec:
                       format: int32
                       minimum: 1
                       type: integer
+                    noHealthyReader:
+                      default: writer
+                      description: |-
+                        NoHealthyReader 는 기본 reader 그룹에 healthy reader 가 없을 때 writer 를 가리킬지(writer),
+                        discovery 의 reader 를 모두 가리킬지(allReaders)다. 추가 reader 그룹은 언제나 자기 reader 를 모두 가리킨다.
+                      enum:
+                        - writer
+                        - allReaders
+                      type: string
                     unhealthyAfter:
                       default: 5s
                       type: string
