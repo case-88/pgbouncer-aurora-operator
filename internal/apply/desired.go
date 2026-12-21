@@ -29,9 +29,9 @@ func Desired(in RenderInput, g control.PgBouncerGroup, pub control.Publication, 
 	d := contract.Desired{
 		ContractVersion:           pub.ContractVersion,
 		DesiredGeneration:         generation,
-		Group:                     g.String(),                          // 자원 이름·status key 와 같은 값이다(계약 7장)
-		Role:                      contract.Role(g.Role),               // 역할 의무는 역할 값이 나른다
-		BackendHosts:              append([]string(nil), pub.Hosts...), // 순서를 그대로 옮긴다
+		Group:                     g.String(),                       // 자원 이름·status key 와 같은 값이다(계약 7장)
+		Role:                      contract.Role(g.Role),            // 역할 의무는 역할 값이 나른다
+		BackendHosts:              append([]string{}, pub.Hosts...), // 순서를 그대로 옮긴다. 빈 목록도 null 이 아니라 [] 로 나간다
 		BackendPort:               pub.Port,
 		ApplyMode:                 contract.ApplyMode(pub.Mode),
 		SkipReloadAfterGeneration: pub.SkipReloadAfter,
