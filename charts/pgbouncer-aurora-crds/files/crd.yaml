@@ -793,7 +793,7 @@ spec:
                         type: object
                         x-kubernetes-validations:
                           - message: noZoneMatch requires zone
-                            rule: '!has(self.noZoneMatch) || has(self.zone)'
+                            rule: '!has(self.noZoneMatch) || (has(self.zone) && size(self.zone) > 0)'
                       description: |-
                         AdditionalReaders 의 key 하나가 reader 그룹 하나다. 최대 4개다.
                         key 는 RFC 1123 label 이어야 하고 writer·reader 는 쓸 수 없다.
