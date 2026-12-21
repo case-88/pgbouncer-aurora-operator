@@ -558,13 +558,14 @@ func TestBlueGreenUnknownRDSKeepsBundle(t *testing.T) {
 // 평상시 계획은 source cluster endpoint 와 주기·부재 임계값을 싣는다. 비어 있으면 Coordinator 가 아무것도 관측하지 않는다.
 func TestObservationPlanNormal(t *testing.T) {
 	s := stableWorld().snapshot()
-	s.Options.MissingThreshold, s.Options.MissingAfter = 3, 30*time.Second
+	// 기본값(3회, 30초)과 다른 값이어야 옵션을 그대로 옮기는지 가린다.
+	s.Options.MissingThreshold, s.Options.MissingAfter = 5, 45*time.Second
 	p := Decide(s).Observation
 	t.Logf("plan source=%+v monitor=%+v phase=%s", p.Source.Writer, p.Monitor, p.Phase)
 	if p.Phase != observation.PhaseNormal || p.Source.Writer.Host != "orders.cluster-"+testDomain ||
 		p.Source.Reader.Host != "orders.cluster-ro-"+testDomain || p.Source.Mode != observation.ModeNormal ||
-		p.Source.Every != 3*time.Second || p.Monitor.Every != 10*time.Second || p.Monitor.MissingThreshold != 3 ||
-		p.Monitor.MissingAfter != 30*time.Second || p.Target != nil {
+		p.Source.Every != 3*time.Second || p.Monitor.Every != 10*time.Second || p.Monitor.MissingThreshold != 5 ||
+		p.Monitor.MissingAfter != 45*time.Second || p.Target != nil {
 		t.Fatalf("normal plan = %+v", p)
 	}
 }
