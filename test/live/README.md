@@ -152,20 +152,14 @@ VPC 안에서 돌려야 하는 상황이 되면 같은 설정으로 EC2 한 대�
 [기록 원칙](#기록-원칙)이 지적하는 함정에 그대로 걸린다 — **fake client는 pruning을 하지
 않아서, 스키마 밖 필드를 쓰는 코드가 전부 통과하고 실제 API 서버에서만 조용히 사라진다.**
 
-준비물은 apiserver·etcd 바이너리 하나뿐이고, `Makefile`이 `controller-gen`을 고정한 방식
-그대로 `go.mod`의 tool 지시자에 한 줄 더하면 된다.
+준비물은 apiserver·etcd 바이너리 하나뿐이다. `go.mod`의 tool 지시자가 `controller-gen`과
+함께 `setup-envtest`를 고정하고, `make test`가 그 바이너리 경로를 `KUBEBUILDER_ASSETS`에
+넣어 돌린다.
 
-```
-tool sigs.k8s.io/controller-runtime/tools/setup-envtest
-```
-
-> **[결정 필요] 이 층은 아직 없고, 있어야 할 자리가 비어 있다.**
->
-> 확인해 보니 `internal/apply/apply_test.go`(596줄)와 `internal/runtime/runtime_test.go`
-> (620줄)가 **둘 다 `fake.NewClientBuilder()`로 돈다.** 저장소에서 fake client를 쓰는
-> 곳이 정확히 이 둘이다 — **바로 위에 적은 함정 위에 1,216줄이 그대로 놓여 있다.**
->
-> 전부 envtest로 옮길지, CRD 스키마를 타는 것(status 갱신·CR 쓰기)만 옮길지 정한다.
+**이 층은 이미 있다.** `internal/apply`는 `executor_test.go`의 `TestMain`이,
+`internal/runtime`은 `runtime_test.go`의 `TestMain`이 `deploy/`의 CRD를 올린 envtest API
+서버를 띄우고, k8s에 쓰는 테스트가 그 client로 돈다. 저장소에서 `fake.NewClientBuilder()`를
+쓰는 곳은 `cmd/manager/facts_test.go` 하나다.
 
 ### 4층 · observe
 
@@ -207,6 +201,9 @@ cp config.example.yaml config.yaml   # 값을 채운다 (gitignore 된다)
 ./setup.sh                           # 세운다
 ./setup.sh --teardown                # 지운다
 ```
+
+`setup.sh`는 `python3`와 PyYAML로 `config.yaml`을 읽고 매니페스트를 렌더한다. PyYAML이
+없으면 설정을 읽기 전에 멈추고 `python3 -m pip install pyyaml`을 안내한다.
 
 이것은 배포가 아니라 **테스트의 setup**이다. e2e 러너가 생기면 이 순서가 그대로 러너 안으로
 들어간다 — 지금은 셸로 된 참조 구현이다.
@@ -306,11 +303,12 @@ Blue/Green switchover는 **엔드포인트 이름을 바꿔 남의 연결을 끊
 Blue/Green 메타데이터 함수를 못 쓸 때 도는 **의심 경로**가 따로 있다. 그런데 함수가
 멀쩡히 있으면 그 경로는 **실환경에서 한 번도 안 돌아 본 채 남는다.**
 
-그래서 설정의 `metadataFunctionOverride`에 **없는 이름**을 넣어 한 번 더 돌린다.
+그래서 manager의 `--bluegreen-metadata-func` 플래그에 **없는 이름**을 넣어 한 번 더 돌린다.
+`setup.sh`는 이 플래그를 넘기지 않는다. manager Deployment의 `args`에 직접 더한다.
 
 | 값 | 무엇이 돌아가나 |
 |---|---|
-| 비움 | 실제 이름. Blue/Green 주 경로 |
+| 플래그 없음 | 실제 이름. Blue/Green 주 경로 |
 | 없는 이름 | 의심 경로 — RDS immediate과 `Suspect` 커서 |
 
 `REVOKE`로는 안 된다. `pg_catalog`의 이 함수는 `PUBLIC`에 `EXECUTE`가 있어 특정 role에서
@@ -349,10 +347,11 @@ Blue/Green 메타데이터 함수를 못 쓸 때 도는 **의심 경로**가 따
 
 **자기 자신을 가리키는 행은 lag과 timestamp가 둘 다 비어 있다.**
 
-[관측 설계 문서](../../.docs/observation-control-execution.md)는 이것을 가능성으로 적고
-discovery 쿼리에 `OR last_update_timestamp IS NULL`을 이미 넣어 두었다. **그 대비가
-실제로 필요하다는 것이 확인됐다** — 조건이 없으면 *"5분 안에 갱신된 행"* 필터가 writer를
-매번 떨어뜨린다.
+[관측 설계 문서](../../.docs/observation-control-execution.md)의 discovery 쿼리는
+*"5분 안에 갱신된 행"* 필터에 `OR last_update_timestamp IS NULL`과
+`OR session_id = 'MASTER_SESSION_ID'`를 함께 둔다. **그 대비가 실제로 필요하다는 것이
+확인됐다** — 5분 필터만 있으면 writer 행이 매번 떨어진다. writer 행은 `session_id` 조건이
+timestamp와 무관하게 남기고, NULL 조건은 timestamp가 빈 나머지 행을 남긴다.
 
 ---
 
@@ -395,7 +394,7 @@ kubebuilder 스캐폴드도 숫자를 쓴다.
 코드가 그 모델과 맞는지 봤다. 통과한다 — 같은 사람이 양쪽을 썼으니까. 프로덕션은 코드와
 싸우는 게 아니라 **모델과 싸운다.**
 
-그래서 두 층 모두 **raw 응답을 파일로 남긴다.** 그 파일이 [네 층 표](#네-층에서의-위치)
+그래서 두 층 모두 **raw 응답을 파일로 남긴다.** 그 파일이 [다섯 층 표](#다섯-층에서의-위치)
 첫 줄의 재생 fixture가 되고, fixture가 가정이 아니라 실제로 온 것의 사본이 된다.
 
 ```text
@@ -410,11 +409,10 @@ kubebuilder 스캐폴드도 숫자를 쓴다.
 
 ## 남은 작업
 
-지금 있는 것은 `config.example.yaml`, `check.sh`, 이 문서다.
+지금 있는 것은 `config.example.yaml`, `check.sh`, `setup.sh`, 이 문서다.
 
 | 만들 것 | 무엇 | 언제 |
 |---|---|---|
-| `bootstrap/` | Secrets → k8s Secret · minikube · 이미지 load · teardown | B-06 부터 필요한 것만 |
 | `observe/` | 실측 러너. `go test -tags live` | B-06·B-07 |
 | `e2e/` | 시나리오 러너 | B-05 뒤 |
 | `testdata/recorded/` | 기록 | **커밋 여부는 크기를 보고 정한다.** 마스킹이 먼저다 |

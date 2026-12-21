@@ -31,8 +31,9 @@ die()  { bad "$1"; [ $# -gt 1 ] && info "$2"; exit 1; }
 [ -f "$CFG" ] || die "$CFG 가 없다" "cp config.example.yaml config.yaml 후 값을 채운다"
 
 # ── 설정 읽기 ─────────────────────────────────────────────────────────────
-# yq 를 요구하지 않는다. python3 + PyYAML 은 이미 쓰고 있다.
-eval "$(python3 - "$CFG" <<'PY'
+# yq 를 요구하지 않는다. python3 + PyYAML 로 읽는다.
+python3 -c 'import yaml' 2>/dev/null || die "python3 에서 PyYAML 을 불러오지 못했다" "python3 -m pip install pyyaml"
+CFG_VARS=$(python3 - "$CFG" <<'PY'
 import sys, yaml, shlex
 d = yaml.safe_load(open(sys.argv[1])) or {}
 def g(path, default=""):
@@ -62,7 +63,8 @@ out = {
 for k, v in out.items():
     print(f"{k}={shlex.quote(str(v))}")
 PY
-)" || die "$CFG 를 읽지 못했다"
+) || die "$CFG 를 읽지 못했다"
+eval "$CFG_VARS"
 
 # manager 는 자기 namespace 에 선다(deploy/manager.yaml 고정). CR 은 minikube.namespace 에.
 MANAGER_NS="pgbouncer-aurora-system"
@@ -70,7 +72,7 @@ MANAGER_NS="pgbouncer-aurora-system"
 # ── teardown ──────────────────────────────────────────────────────────────
 if [ "$TEARDOWN" = "1" ]; then
   head2 "teardown"
-  minikube delete -p "$MK_PROFILE" 2>&1 | tail -2
+  minikube delete -p "$MK_PROFILE" 2>&1 | tail -2 || die "프로파일 '$MK_PROFILE' 삭제 실패"
   ok "프로파일 '$MK_PROFILE' 제거"
   info "AWS 자원은 건드리지 않았다"
   exit 0
@@ -81,8 +83,10 @@ printf '        프로파일 %s · namespace %s · CR %s\n' "$MK_PROFILE" "$NAME
 
 # ── 1. 필수값 ─────────────────────────────────────────────────────────────
 head2 "설정 검증"
-for v in CLUSTER_ID ENDPOINT_DOMAIN AWS_PROFILE_CFG; do
-  [ -n "${!v}" ] || die "$CFG 의 $v 가 비어 있다"
+for kv in CLUSTER_ID:aurora.clusterIdentifier ENDPOINT_DOMAIN:aurora.endpointDomain \
+          AWS_PROFILE_CFG:aws.profile AWS_REGION_CFG:aws.region; do
+  v=${kv%%:*}
+  [ -n "${!v}" ] || die "$CFG 의 ${kv#*:} 가 비어 있다"
 done
 ok "필수값 있음"
 
@@ -135,7 +139,8 @@ esac
 # ── 6. namespace ──────────────────────────────────────────────────────────
 head2 "namespace"
 for ns in "$NAMESPACE" "$MANAGER_NS"; do
-  "${KCTL[@]}" get ns "$ns" >/dev/null 2>&1 || "${KCTL[@]}" create ns "$ns" >/dev/null
+  "${KCTL[@]}" get ns "$ns" >/dev/null 2>&1 || "${KCTL[@]}" create ns "$ns" >/dev/null \
+    || die "$ns namespace 생성 실패"
   ok "$ns"
 done
 
@@ -147,8 +152,10 @@ if aws configure export-credentials --profile "$AWS_PROFILE_CFG" --format env-no
        --from-env-file=/dev/stdin --dry-run=client -o yaml \
    | "${KCTL[@]}" apply -f - >/dev/null 2>&1; then
   ok "aws-creds ($MANAGER_NS)"
-  [ -n "$AWS_REGION_CFG" ] && "${KCTL[@]}" patch secret aws-creds -n "$MANAGER_NS" \
-      -p "{\"stringData\":{\"AWS_REGION\":\"$AWS_REGION_CFG\"}}" >/dev/null 2>&1 && info "AWS_REGION=$AWS_REGION_CFG 추가"
+  "${KCTL[@]}" patch secret aws-creds -n "$MANAGER_NS" \
+      -p "{\"stringData\":{\"AWS_REGION\":\"$AWS_REGION_CFG\"}}" >/dev/null 2>&1 \
+    || die "aws-creds 에 AWS_REGION 을 넣지 못했다"
+  info "AWS_REGION=$AWS_REGION_CFG 추가"
   info "SSO 세션이 끝나면 낡는다. 그때 setup 을 다시 돌린다"
 else
   die "자격증명을 뽑지 못했다" "aws sso login --profile $AWS_PROFILE_CFG"
@@ -193,11 +200,13 @@ fi
 
 # ── 9. 이미지 ─────────────────────────────────────────────────────────────
 head2 "이미지"
-info "build: $OPERATOR_IMAGE"
-if (cd ../.. && make image IMAGE="$OPERATOR_IMAGE" >/dev/null 2>&1); then
+NODE_ARCH=$("${KCTL[@]}" get nodes -o jsonpath='{.items[0].status.nodeInfo.architecture}' 2>/dev/null)
+[ -n "$NODE_ARCH" ] || die "노드 아키텍처를 읽지 못했다" "kubectl --context $MK_PROFILE get nodes 가 되는지 본다"
+info "build: $OPERATOR_IMAGE (linux/$NODE_ARCH)"
+if (cd ../.. && make image IMAGE="$OPERATOR_IMAGE" PLATFORM="linux/$NODE_ARCH" >/dev/null 2>&1); then
   ok "빌드"
 else
-  die "빌드 실패" "cd ../.. && make image IMAGE=$OPERATOR_IMAGE 로 원인을 본다"
+  die "빌드 실패" "cd ../.. && make image IMAGE=$OPERATOR_IMAGE PLATFORM=linux/$NODE_ARCH 로 원인을 본다"
 fi
 minikube image load -p "$MK_PROFILE" "$OPERATOR_IMAGE" >/dev/null 2>&1 \
   && ok "load" || die "image load 실패"
@@ -224,13 +233,14 @@ print(yaml.safe_dump_all(docs))' \
 # **이미지 태그가 같으면 apply 만으로는 새 이미지가 안 뜬다.** Deployment spec 이
 # 그대로라 k8s 가 변화를 못 본다. load 한 이미지를 반드시 반영시킨다.
 "${KCTL[@]}" -n "$MANAGER_NS" rollout restart deploy/pgbouncer-aurora-operator >/dev/null 2>&1 \
-  && ok "rollout restart (같은 태그로 새 이미지를 올렸으므로)"
+  && ok "rollout restart (같은 태그로 새 이미지를 올렸으므로)" || die "rollout restart 실패"
 if "${KCTL[@]}" -n "$MANAGER_NS" rollout status deploy/pgbouncer-aurora-operator --timeout=90s >/dev/null 2>&1; then
   ok "manager 기동"
 else
   bad "manager 가 Ready 가 되지 않았다"
   "${KCTL[@]}" -n "$MANAGER_NS" get pods --no-headers 2>/dev/null | sed 's/^/       /'
   info "kubectl --context $MK_PROFILE -n $MANAGER_NS describe pod -l app.kubernetes.io/name=pgbouncer-aurora-operator"
+  exit 1
 fi
 
 "${KCTL[@]}" apply -n "$NAMESPACE" -f ../../deploy/agent-rbac.yaml >/dev/null 2>&1 \
@@ -239,7 +249,7 @@ fi
 # ── 11. CR ────────────────────────────────────────────────────────────────
 head2 "CR"
 python3 - "$CR_NAME" "$NAMESPACE" "$MANAGER_SECRET" "$USERLIST_SECRET" \
-          "$CLUSTER_ID" "$ENDPOINT_DOMAIN" "$PORT" "$DATABASE" "$PGBOUNCER_IMAGE" <<'PY' > /tmp/pgba-cr.$$
+          "$CLUSTER_ID" "$ENDPOINT_DOMAIN" "$PORT" "$DATABASE" "$PGBOUNCER_IMAGE" <<'PY' > /tmp/pgba-cr.$$ || { rm -f /tmp/pgba-cr.$$; die "CR 렌더 실패"; }
 import sys, yaml
 name, ns, msec, usec, cid, dom, port, db, pgb = sys.argv[1:10]
 d = yaml.safe_load(open("../../deploy/example-cr.yaml"))
@@ -251,11 +261,13 @@ d["spec"]["agent"].pop("image", None)          # 비우면 manager 이미지를 
 if pgb: d["spec"]["pgbouncer"]["image"] = pgb
 print(yaml.safe_dump(d, allow_unicode=True, sort_keys=False))
 PY
-if "${KCTL[@]}" apply -f /tmp/pgba-cr.$$ >/dev/null 2>&1; then
+if CR_OUT=$("${KCTL[@]}" apply -f /tmp/pgba-cr.$$ 2>&1); then
   ok "$NAMESPACE/$CR_NAME"
   [ -z "$PGBOUNCER_IMAGE" ] && info "minikube.pgbouncerImage 가 비어 example 값을 쓴다"
 else
-  bad "CR 적용 실패"; "${KCTL[@]}" apply -f /tmp/pgba-cr.$$ 2>&1 | head -3
+  rm -f /tmp/pgba-cr.$$
+  bad "CR 적용 실패"; printf '%s\n' "$CR_OUT" | head -3
+  exit 1
 fi
 rm -f /tmp/pgba-cr.$$
 
