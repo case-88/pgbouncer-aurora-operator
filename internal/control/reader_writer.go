@@ -411,7 +411,8 @@ func readerList(t Tick, g PgBouncerGroup, skip string) (hosts []string, ok bool)
 	if !stale {
 		return nil, false
 	}
-	if known {
+	// 추가 그룹의 후보 계산은 후보가 확실히 없을 때도 ok=false 를 돌려준다. 확실한 부재는 noReader 로 따로 묻는다.
+	if noReader(t, g) {
 		return []string{}, true
 	}
 	return rest, true

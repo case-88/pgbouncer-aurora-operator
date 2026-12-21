@@ -596,6 +596,14 @@ func TestUnknownCandidatesDropOnlyTheWriter(t *testing.T) {
 	if _, ok := Decide(w.snapshot()).Publish[azGroup]; ok {
 		t.Fatal("the list changed again without new facts")
 	}
+
+	// 후보가 확실히 없으면(조건에 맞는 멤버가 없음) 남는 host 가 있어도 목록을 비운다.
+	w = stableWorld()
+	w.groups = append(w.groups, ReaderGroupOptions{Name: "az", Include: []string{"orders-9"}})
+	w.published[azGroup], w.acked[azGroup] = pubf(6, "orders-1", "orders-3"), 6
+	if p, ok := Decide(w.snapshot()).Publish[azGroup]; !ok || len(p.Hosts) != 0 || p.Generation != 7 {
+		t.Fatalf("a group with no matching reader kept a list: ok=%v %+v", ok, p)
+	}
 }
 
 // Contract 전환이 아직 오지 않은 그룹(현행 key 없음, 옛 key 만 있음)의 traffic label 은 건드리지 않는다. 다른 그룹이
