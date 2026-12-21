@@ -53,6 +53,7 @@ spec:
     missingThreshold: 3
     missingAfter: 30s
     writerIsAlsoReader: false
+    noHealthyReader: writer
     dropOldWriterConnections: false
     bluegreen:
       enabled: true

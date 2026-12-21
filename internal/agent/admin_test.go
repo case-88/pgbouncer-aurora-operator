@@ -198,3 +198,20 @@ func TestLinkReconnectsAfterLostConnection(t *testing.T) {
 		}
 	})
 }
+
+// 옛 자격으로 다시 붙은 Dial 은, 그 사이 RELOAD 가 끝나 Reloaded 가 적어 둔 새 자격을 옛 자격으로 되돌리지 않는다.
+// Dial 안에서 connect 와 기억 사이에 끼어들 자리가 없으므로 기억 규칙을 직접 본다.
+func TestFallbackDialDoesNotOverwriteReloadedCredential(t *testing.T) {
+	old := adminCred{user: "pgba_admin", password: "old-pw"}
+	loaded := adminCred{user: "pgba_admin", password: "new-pw"}
+	d := &SocketDialer{}
+	d.rememberIf(adminCred{}, old)
+	if d.accepted != old {
+		t.Fatal("a credential found on disk and accepted must be remembered when none is known yet")
+	}
+	d.remember(loaded) // RELOAD 가 끝나 Reloaded 가 디스크의 새 자격을 적었다
+	d.rememberIf(adminCred{}, old)
+	if d.accepted != loaded {
+		t.Fatal("a fallback dial put back a credential PgBouncer no longer accepts")
+	}
+}

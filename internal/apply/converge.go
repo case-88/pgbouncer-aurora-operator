@@ -113,6 +113,10 @@ func (e Executor) upsertDeployment(ctx context.Context, in RenderInput, g contro
 	next.Spec.Replicas = want.Spec.Replicas
 	next.Spec.Strategy = want.Spec.Strategy
 	mergeInto(&next.Spec.Template.ObjectMeta, &want.Spec.Template.ObjectMeta)
+	// 대표 Service에서 빠진 그룹에는 편입 label 자체가 없어야 한다.
+	if _, enrolled := want.Spec.Template.Labels[LabelReaderService]; !enrolled {
+		delete(next.Spec.Template.Labels, LabelReaderService)
+	}
 	ps, ws := &next.Spec.Template.Spec, &want.Spec.Template.Spec
 	ps.ServiceAccountName = ws.ServiceAccountName
 	ps.AutomountServiceAccountToken = ws.AutomountServiceAccountToken
@@ -137,7 +141,7 @@ func currentAgentImage(d *appsv1.Deployment) string {
 	return ""
 }
 
-// mergeInto 는 want 의 label·annotation 을 cur 에 더한다. 남이 붙인 key 는 지우지 않는다.
+// mergeInto 는 want 의 label·annotation 을 cur 에 더하고 외부에서 붙인 값은 보존한다.
 func mergeInto(cur, want *metav1.ObjectMeta) {
 	if len(want.Labels) > 0 && cur.Labels == nil {
 		cur.Labels = map[string]string{}
@@ -168,7 +172,9 @@ func deploymentEqual(cur, want *appsv1.Deployment) bool {
 		return false
 	}
 	ct, wt := &cur.Spec.Template, &want.Spec.Template
-	if !subset(wt.Labels, ct.Labels) || !subset(wt.Annotations, ct.Annotations) {
+	_, enrolled := ct.Labels[LabelReaderService]
+	_, wantEnrolled := wt.Labels[LabelReaderService]
+	if enrolled != wantEnrolled || !subset(wt.Labels, ct.Labels) || !subset(wt.Annotations, ct.Annotations) {
 		return false
 	}
 	if cur.Spec.Replicas == nil || want.Spec.Replicas == nil || *cur.Spec.Replicas != *want.Spec.Replicas {
@@ -318,6 +324,9 @@ func volumeDefaults(v corev1.Volume) corev1.Volume {
 	if equality.Semantic.DeepEqual(v.VolumeSource, corev1.VolumeSource{}) {
 		v.EmptyDir = &corev1.EmptyDirVolumeSource{} // source 를 적지 않은 volume 은 emptyDir 이 된다
 	}
+	if v.Image != nil && v.Image.PullPolicy == "" {
+		v.Image.PullPolicy = defaultPullPolicy(v.Image.Reference)
+	}
 	if v.Secret != nil && v.Secret.DefaultMode == nil {
 		v.Secret.DefaultMode = ptr.To(corev1.SecretVolumeSourceDefaultMode)
 	}
@@ -430,7 +439,7 @@ func serviceEqual(cur, want *corev1.Service) bool {
 	return c.ExternalTrafficPolicy == w.ExternalTrafficPolicy &&
 		equality.Semantic.DeepEqual(c.InternalTrafficPolicy, w.InternalTrafficPolicy) &&
 		c.SessionAffinity == w.SessionAffinity &&
-		(w.SessionAffinityConfig == nil || equality.Semantic.DeepEqual(c.SessionAffinityConfig, w.SessionAffinityConfig)) &&
+		equality.Semantic.DeepEqual(c.SessionAffinityConfig, w.SessionAffinityConfig) &&
 		c.HealthCheckNodePort == w.HealthCheckNodePort &&
 		equality.Semantic.DeepEqual(c.LoadBalancerClass, w.LoadBalancerClass) &&
 		equality.Semantic.DeepEqual(c.LoadBalancerSourceRanges, w.LoadBalancerSourceRanges) &&

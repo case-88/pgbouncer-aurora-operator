@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -148,7 +149,8 @@ type Display struct {
 	Clock           func() time.Time
 	Log             Logger
 	SelfResumeAfter time.Duration
-	// OnSelfResume 은 pause 를 건 세대(tuple)의 Ack 에 selfResumed 를 남긴다. 그 사이 다른 세대가 Ack 됐으면 남기지 않는다.
+	// OnSelfResume 은 pause 를 건 세대(tuple)의 Ack 에 selfResumed 를 남긴다. 아직 그 세대의 Ack 가 없으면
+	// Applier 가 저장될 때 붙이도록 기억한다. 그 사이 더 새 세대가 Ack 됐으면 남기지 않는다.
 	OnSelfResume func(ctx context.Context, tuple contract.Ack) error
 	// CurrentAck 는 이 Pod 의 현재 Ack 다. 재시작 경로에서 발견한 pause 를 어느 세대에 묶을지 정한다.
 	CurrentAck   func() (contract.Ack, bool)
@@ -158,13 +160,13 @@ type Display struct {
 	// pauseMu 는 PAUSE 발행과 자가 RESUME 을 직렬로 만든다. 자가 RESUME 이 방금 나간 새 세대의 PAUSE 를 풀지 않게 한다.
 	pauseMu sync.Mutex
 
-	mu          sync.Mutex
-	pausedSince time.Time     // zero 면 재고 있지 않다
-	pausedFor   contract.Ack  // pause 를 건 세대. 같은 세대의 재시도는 시계를 밀지 않는다. zero 면 아직 묶을 세대를 모른다
-	pauseSeq    uint64        // notePause 마다 는다. 읽기가 질의 전에 본 값과 다르면 그 사이 PAUSE 가 나간 것이다
-	pendingMark *contract.Ack // 자가 RESUME 뒤 아직 기록하지 못한 selfResumed 의 세대
-	stats       statsDoc
-	lastPublish time.Time
+	mu           sync.Mutex
+	pausedSince  time.Time      // zero 면 재고 있지 않다
+	pausedFor    contract.Ack   // pause 를 건 세대. 같은 세대의 재시도는 시계를 밀지 않는다. zero 면 아직 묶을 세대를 모른다
+	pauseSeq     uint64         // notePause 마다 는다. 읽기가 질의 전에 본 값과 다르면 그 사이 PAUSE 가 나간 것이다
+	pendingMarks []contract.Ack // 자가 RESUME 뒤 아직 기록하지 못한 selfResumed 의 세대들. 오래된 것부터, 세대마다 하나. zero 값은 세대를 모르는 기록이다
+	stats        statsDoc
+	lastPublish  time.Time
 }
 
 // notePause 는 Applier 가 세대 tuple 의 PAUSE 를 보낸 시각을 알린다. pauseMu 를 잡은 채, PAUSE 를 보낸 뒤에 부른다.
@@ -196,12 +198,14 @@ func (d *Display) bindAck(ack contract.Ack, has bool) {
 	if has && !d.pausedSince.IsZero() && d.pausedFor == (contract.Ack{}) {
 		d.pausedFor = t
 	}
-	if d.pendingMark != nil && *d.pendingMark == (contract.Ack{}) {
-		if has {
-			d.pendingMark = &t
-		} else {
-			d.pendingMark = nil
-		}
+	i := slices.Index(d.pendingMarks, contract.Ack{})
+	if i < 0 {
+		return
+	}
+	if has && !slices.Contains(d.pendingMarks, t) {
+		d.pendingMarks[i] = t
+	} else {
+		d.pendingMarks = slices.Delete(d.pendingMarks, i, i+1)
 	}
 }
 
@@ -351,23 +355,38 @@ func (d *Display) watchdog(ctx context.Context, now time.Time) {
 	if !same {
 		return
 	}
-	err := d.B.exec(ctx, "RESUME")
-	if alreadyResumed(err) {
+	// B 는 끊긴 재사용 연결에서 실패한 RESUME 을 새 연결로 한 번 더 보낸다(link.run). 보낸 횟수를 센다.
+	sent := 0
+	err := d.B.do(ctx, func(ctx context.Context, c Admin) error {
+		sent++
+		return c.Exec(ctx, "RESUME")
+	})
+	already := alreadyResumed(err)
+	if already && sent == 1 {
 		// 다른 경로가 먼저 풀었다. 이 Agent 가 푼 것이 아니므로 selfResumed 를 남기지 않는다.
 		d.clearPause()
 		return
 	}
-	if err != nil {
+	if err != nil && !already {
 		if ctx.Err() == nil {
 			d.Log.Error("self RESUME", err)
 			d.State.bestEffortError("self RESUME: " + err.Error())
 		}
 		return
 	}
-	d.clearPause()
+	// 다시 보낸 RESUME 이 "이미 해제됨" 을 받은 것도 자가 해제로 적는다. 첫 RESUME 이 PgBouncer 에서 실행되고 응답만 잃었을 수
+	// 있고, 그 기록이 빠지면 Manager 는 pause 가 유지된다고 믿는다. 다른 경로(resume 세대·정리 RESUME)가 풀었다면 그 RESUME 이
+	// 같은 B 를 방금 썼으므로 첫 시도가 끊긴 연결을 만나지 않는다.
 	d.Log.Info("self resumed after pause timeout", "pausedSince", since.UTC())
+	// 측정을 지우는 것과 기록을 남기는 것을 한 잠금 구간에서 하고, 세대는 지금의 pausedFor 로 읽는다. RESUME 을 보내는
+	// 사이 bindAck 가 세대를 묶었으면 그 세대로 남고, 아직이면 zero 로 남아 뒤에 오는 bindAck 가 묶는다. 구간을 나누거나
+	// RESUME 전에 읽은 tuple 을 쓰면 그 사이에 끝난 bindAck 가 이 기록을 보지 못해 세대 없는 기록이 영영 남는다.
+	// 앞 세대의 기록이 아직 남아 있어도 덮어쓰지 않고 뒤에 잇는다.
 	d.mu.Lock()
-	d.pendingMark = &tuple
+	d.pausedSince = time.Time{}
+	if !slices.Contains(d.pendingMarks, d.pausedFor) {
+		d.pendingMarks = append(d.pendingMarks, d.pausedFor)
+	}
 	d.mu.Unlock()
 }
 
@@ -397,23 +416,29 @@ func (d *Display) releaseOnExit() {
 }
 
 // retryMark 는 아직 남기지 못한 selfResumed 를 다시 기록한다. 실패하면 다음 게시 회차에 또 시도한다.
+// Ack 가 아직 없는 세대는 Applier 가 기억하므로 여기서는 성공으로 보고 지운다.
 // 세대를 모르는 기록(Ack 를 읽기 전의 자가 해제)은 bindAck 가 세대를 정할 때까지 기다린다.
 func (d *Display) retryMark(ctx context.Context) {
-	d.mu.Lock()
-	p := d.pendingMark
-	d.mu.Unlock()
-	if p == nil || *p == (contract.Ack{}) || d.OnSelfResume == nil {
+	if d.OnSelfResume == nil {
 		return
 	}
-	if err := d.OnSelfResume(ctx, *p); err != nil {
-		if ctx.Err() == nil {
-			d.Log.Error("record selfResumed", err)
+	d.mu.Lock()
+	marks := slices.Clone(d.pendingMarks)
+	d.mu.Unlock()
+	for _, m := range marks {
+		if m == (contract.Ack{}) {
+			continue
 		}
-		return
+		if err := d.OnSelfResume(ctx, m); err != nil {
+			if ctx.Err() == nil {
+				d.Log.Error("record selfResumed", err)
+			}
+			return
+		}
+		d.mu.Lock()
+		if i := slices.Index(d.pendingMarks, m); i >= 0 {
+			d.pendingMarks = slices.Delete(d.pendingMarks, i, i+1)
+		}
+		d.mu.Unlock()
 	}
-	d.mu.Lock()
-	if d.pendingMark == p {
-		d.pendingMark = nil
-	}
-	d.mu.Unlock()
 }

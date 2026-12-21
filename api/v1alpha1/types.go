@@ -22,6 +22,14 @@ const (
 // +kubebuilder:validation:Enum=plain;json
 type AgentLogFormat string
 
+// NoHealthyReaderPolicy 는 기본 reader 그룹에 healthy reader 가 하나도 없을 때 가리킬 대상이다.
+// +kubebuilder:validation:Enum=writer;allReaders
+type NoHealthyReaderPolicy string
+
+// NoZoneMatchPolicy 는 zone 그룹에 그 AZ 의 reader 가 하나도 없을 때의 처리다.
+// +kubebuilder:validation:Enum=exclude;anyZone
+type NoZoneMatchPolicy string
+
 const (
 	AgentLogFormatPlain AgentLogFormat = "plain"
 	AgentLogFormatJSON  AgentLogFormat = "json"
@@ -199,7 +207,7 @@ type PgBouncerSpec struct {
 	// AdditionalReaders 의 key 하나가 reader 그룹 하나다. 최대 4개다.
 	// key 는 RFC 1123 label 이어야 하고 writer·reader 는 쓸 수 없다.
 	// +kubebuilder:validation:MaxProperties=4
-	// +kubebuilder:validation:XValidation:rule="self.all(k, k.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$') && k != 'writer' && k != 'reader')",message="additionalReaders keys must be RFC 1123 labels and must not be writer or reader"
+	// +kubebuilder:validation:XValidation:rule="self.all(k, k.size() <= 63 && k.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$') && k != 'writer' && k != 'reader')",message="additionalReaders keys must be RFC 1123 labels and must not be writer or reader"
 	AdditionalReaders map[string]AdditionalReaderSpec `json:"additionalReaders,omitempty"`
 }
 
@@ -252,7 +260,7 @@ type WorkloadSpec struct {
 	StartupProbe *corev1.Probe `json:"startupProbe,omitempty"`
 	// VolumeMounts 는 PgBouncer container 의 추가 mount 다.
 	VolumeMounts []corev1.VolumeMount `json:"volumeMounts,omitempty"`
-	// Volumes 는 Pod 의 추가 volume 이다. 예약 이름 config·manager-secret·user-secret·socket 은 쓸 수 없다.
+	// Volumes 는 Pod 의 추가 volume 이다. 예약 이름 config·manager-secret·user-secret·socket·kube-api-access 와 projected volume 의 serviceAccountToken source 는 쓸 수 없다.
 	Volumes []corev1.Volume `json:"volumes,omitempty"`
 	// Sidecars 는 추가 container 다. 예약 이름 pgbouncer·agent·agent-init 은 쓸 수 없다.
 	Sidecars []corev1.Container `json:"sidecars,omitempty"`
@@ -305,6 +313,7 @@ type ReaderSpec struct {
 }
 
 // AdditionalReaderSpec 은 추가 reader 그룹 하나다. PgBouncer 설정은 받지 않는다.
+// +kubebuilder:validation:XValidation:rule="!has(self.noZoneMatch) || (has(self.zone) && size(self.zone) > 0)",message="noZoneMatch requires zone"
 type AdditionalReaderSpec struct {
 	// WorkloadOverrideSpec 의 항목이 이 항목 아래 key 로 나온다.
 	WorkloadOverrideSpec `json:",inline"`
@@ -314,6 +323,11 @@ type AdditionalReaderSpec struct {
 	Include []string `json:"include,omitempty"`
 	// Exclude 는 항상 차집합으로 뺀다.
 	Exclude []string `json:"exclude,omitempty"`
+	// NoZoneMatch 는 zone·include·exclude 를 모두 통과한 reader 가 없을 때의 처리다.
+	// exclude(기본값)는 traffic 게이트로 그룹을 Service 에서 빼고, 현행 목록에 writer 가 남았으면 목록을 비운다.
+	// anyZone 은 zone 조건만 빼고 다시 고른다. 그 후보 가운데 AZ 를 아직 모르는 reader 가 있으면 넓히지 않는다.
+	// 그동안에도 현행 목록에 writer 가 남았으면 그 host 만 빼고, 남는 host 가 없으면 목록을 비운다.
+	NoZoneMatch NoZoneMatchPolicy `json:"noZoneMatch,omitempty"`
 	// InReaderService 는 이 그룹을 대표 Service <cr>-reader 에 편입할지다.
 	// +kubebuilder:default=false
 	InReaderService bool `json:"inReaderService,omitempty"`
@@ -335,6 +349,7 @@ type TemplateMetadataSpec struct {
 // PodDisruptionBudgetSpec 은 그룹 Deployment 하나를 보호한다.
 // minAvailable 과 maxUnavailable 은 같은 허용 중단량을 반대 방향으로 정하므로 함께 쓰지 않는다.
 // +kubebuilder:validation:XValidation:rule="!(has(self.minAvailable) && has(self.maxUnavailable))",message="minAvailable and maxUnavailable are mutually exclusive"
+// +kubebuilder:validation:XValidation:rule="has(self.minAvailable) || has(self.maxUnavailable)",message="one of minAvailable or maxUnavailable is required"
 type PodDisruptionBudgetSpec struct {
 	MinAvailable   *intstr.IntOrString `json:"minAvailable,omitempty"`
 	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
@@ -351,6 +366,9 @@ type ServicesSpec struct {
 }
 
 // ServiceSpec 은 Service 하나의 표면이다.
+// sessionAffinityConfig 는 sessionAffinity 가 ClientIP 일 때만 받는다.
+// +kubebuilder:validation:XValidation:rule="!has(self.sessionAffinityConfig) || (has(self.sessionAffinity) && self.sessionAffinity == 'ClientIP')",message="sessionAffinityConfig requires sessionAffinity ClientIP"
+// +kubebuilder:validation:XValidation:rule="!has(self.sessionAffinityConfig) || !has(self.sessionAffinityConfig.clientIP) || !has(self.sessionAffinityConfig.clientIP.timeoutSeconds) || (self.sessionAffinityConfig.clientIP.timeoutSeconds >= 1 && self.sessionAffinityConfig.clientIP.timeoutSeconds <= 86400)",message="sessionAffinityConfig.clientIP.timeoutSeconds must be 1..86400"
 type ServiceSpec struct {
 	// +kubebuilder:validation:Enum=ClusterIP;NodePort;LoadBalancer
 	// +kubebuilder:default=ClusterIP
@@ -363,18 +381,23 @@ type ServiceSpec struct {
 	Annotations map[string]string `json:"annotations,omitempty"`
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=65535
-	NodePort              *int32                               `json:"nodePort,omitempty"`
-	ExternalTrafficPolicy corev1.ServiceExternalTrafficPolicy  `json:"externalTrafficPolicy,omitempty"`
+	NodePort *int32 `json:"nodePort,omitempty"`
+	// +kubebuilder:validation:Enum=Cluster;Local
+	ExternalTrafficPolicy corev1.ServiceExternalTrafficPolicy `json:"externalTrafficPolicy,omitempty"`
+	// +kubebuilder:validation:Enum=Cluster;Local
 	InternalTrafficPolicy *corev1.ServiceInternalTrafficPolicy `json:"internalTrafficPolicy,omitempty"`
 	// TrafficDistribution 은 대표 Service 에만 뜻이 있다. PreferSameZone 만 받는다.
 	// +kubebuilder:validation:Enum=PreferSameZone
-	TrafficDistribution           *string                       `json:"trafficDistribution,omitempty"`
-	SessionAffinity               corev1.ServiceAffinity        `json:"sessionAffinity,omitempty"`
-	SessionAffinityConfig         *corev1.SessionAffinityConfig `json:"sessionAffinityConfig,omitempty"`
-	HealthCheckNodePort           *int32                        `json:"healthCheckNodePort,omitempty"`
-	LoadBalancerClass             *string                       `json:"loadBalancerClass,omitempty"`
-	LoadBalancerSourceRanges      []string                      `json:"loadBalancerSourceRanges,omitempty"`
-	AllocateLoadBalancerNodePorts *bool                         `json:"allocateLoadBalancerNodePorts,omitempty"`
+	TrafficDistribution *string `json:"trafficDistribution,omitempty"`
+	// +kubebuilder:validation:Enum=None;ClientIP
+	SessionAffinity       corev1.ServiceAffinity        `json:"sessionAffinity,omitempty"`
+	SessionAffinityConfig *corev1.SessionAffinityConfig `json:"sessionAffinityConfig,omitempty"`
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	HealthCheckNodePort           *int32   `json:"healthCheckNodePort,omitempty"`
+	LoadBalancerClass             *string  `json:"loadBalancerClass,omitempty"`
+	LoadBalancerSourceRanges      []string `json:"loadBalancerSourceRanges,omitempty"`
+	AllocateLoadBalancerNodePorts *bool    `json:"allocateLoadBalancerNodePorts,omitempty"`
 }
 
 // TopologyPolicySpec 은 topology 변화에 반응하는 정책이다.
@@ -399,6 +422,10 @@ type TopologyPolicySpec struct {
 	MissingAfter metav1.Duration `json:"missingAfter,omitempty,omitzero"`
 	// WriterIsAlsoReader 는 실제 reader 가 있을 때 writer 를 기본 reader 목록에도 넣을지다.
 	WriterIsAlsoReader bool `json:"writerIsAlsoReader,omitempty"`
+	// NoHealthyReader 는 기본 reader 그룹에 healthy reader 가 없을 때 writer 를 가리킬지(writer),
+	// discovery 의 reader 를 모두 가리킬지(allReaders)다. 추가 reader 그룹은 언제나 자기 reader 를 모두 가리킨다.
+	// +kubebuilder:default=writer
+	NoHealthyReader NoHealthyReaderPolicy `json:"noHealthyReader,omitempty"`
 	// DropOldWriterConnections 는 RELOAD 뒤 이전 writer server 를 붙든 client 를 KILL_CLIENT 할지다.
 	DropOldWriterConnections bool `json:"dropOldWriterConnections,omitempty"`
 	// +kubebuilder:default={}

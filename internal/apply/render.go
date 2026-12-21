@@ -121,11 +121,23 @@ func Deployment(in RenderInput, g control.PgBouncerGroup, agentImage string) *ap
 	volumes := []corev1.Volume{
 		{Name: contract.VolumeConfig, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 		{Name: contract.VolumeSocket, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
-		{Name: contract.VolumeManagerSecret, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: spec.Secrets.Manager, DefaultMode: ptr.To(secretDefaultMode)}}},
+		// Aurora 관측 계정은 PgBouncer Pod에 전달하지 않는다.
+		{Name: contract.VolumeManagerSecret, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+			SecretName: spec.Secrets.Manager, DefaultMode: ptr.To(secretDefaultMode),
+			Items: []corev1.KeyToPath{
+				{Key: contract.SecretKeyAdminUsername, Path: contract.SecretKeyAdminUsername},
+				{Key: contract.SecretKeyAdminPassword, Path: contract.SecretKeyAdminPassword},
+				{Key: contract.SecretKeyStatsUsername, Path: contract.SecretKeyStatsUsername},
+				{Key: contract.SecretKeyStatsPassword, Path: contract.SecretKeyStatsPassword},
+			},
+		}}},
 	}
 	if spec.Secrets.User != "" {
 		volumes = append(volumes, corev1.Volume{Name: contract.VolumeUserSecret, VolumeSource: corev1.VolumeSource{
-			Secret: &corev1.SecretVolumeSource{SecretName: spec.Secrets.User, Optional: ptr.To(true), DefaultMode: ptr.To(secretDefaultMode)}}})
+			Secret: &corev1.SecretVolumeSource{
+				SecretName: spec.Secrets.User, Optional: ptr.To(true), DefaultMode: ptr.To(secretDefaultMode),
+				Items: []corev1.KeyToPath{{Key: contract.SecretKeyUserlist, Path: contract.SecretKeyUserlist}},
+			}}})
 	}
 	volumes = append(volumes, apiAccessVolume())
 	for i := range w.Volumes {
@@ -351,6 +363,17 @@ const secretDefaultMode = int32(0o644)
 func defaultServiceSpec(s *corev1.ServiceSpec) {
 	if s.SessionAffinity == "" {
 		s.SessionAffinity = corev1.ServiceAffinityNone
+	}
+	// sessionAffinityConfig 도 서버 규칙(SetDefaults_Service)대로 채운다. None 이면 지우고, ClientIP 인데
+	// timeoutSeconds 가 없으면 기본 10800 초를 넣는다.
+	switch s.SessionAffinity {
+	case corev1.ServiceAffinityNone:
+		s.SessionAffinityConfig = nil
+	case corev1.ServiceAffinityClientIP:
+		if c := s.SessionAffinityConfig; c == nil || c.ClientIP == nil || c.ClientIP.TimeoutSeconds == nil {
+			s.SessionAffinityConfig = &corev1.SessionAffinityConfig{ClientIP: &corev1.ClientIPConfig{
+				TimeoutSeconds: ptr.To(corev1.DefaultClientIPServiceAffinitySeconds)}}
+		}
 	}
 	if s.InternalTrafficPolicy == nil {
 		s.InternalTrafficPolicy = ptr.To(corev1.ServiceInternalTrafficPolicyCluster)

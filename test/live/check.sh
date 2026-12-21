@@ -55,8 +55,10 @@ else
 fi
 
 # 대조군: 가짜 응답을 주는 중간 장비가 없는지 본다
-if nc -w 3 -z "$ADDR" 9999 2>/dev/null; then
-  bad "닫힌 포트(9999)도 열렸다고 나온다"
+CTRL_PORT=9999
+[ "$PGPORT" = "$CTRL_PORT" ] && CTRL_PORT=9998
+if nc -w 3 -z "$ADDR" "$CTRL_PORT" 2>/dev/null; then
+  bad "닫힌 포트($CTRL_PORT)도 열렸다고 나온다"
   info "중간의 무엇인가가 가짜 응답을 준다. 이후 결과를 믿을 수 없다"
   exit 1
 fi

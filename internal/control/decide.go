@@ -33,6 +33,7 @@ func Decide(s Snapshot) Decision {
 	bundle := prepareBundle(t)
 	t.Collect.BlueGreen = bundle
 	cursor, closedWhy := topology(s, t, groups, &d)
+	d.ReaderRecovery = readerRecovery(s, t, cursor)
 	if z := zoneRefresh(t); !z.IsZero() && (d.RefreshRDS.IsZero() || z.Before(d.RefreshRDS)) {
 		d.RefreshRDS = z
 	}
@@ -58,7 +59,7 @@ func Decide(s Snapshot) Decision {
 	// 5단계: gate 와 효과 마스킹.
 	var reclaimNext time.Duration
 	// 재결속 tick(cutoverDone) 도 AgentCutoverOnly 다 — 마지막 정리 tick 에 일반 workload 변경이 섞이지 않는다(§5.11c 6.5).
-	cutoverReady := (agent.rollout != nil && len(agent.rollout.CutoverDesired) > 0) || agent.cutoverDone
+	cutoverReady := cutoverActive(agent.rollout) || agent.cutoverDone
 	d.Gate = gate(s, ev, cutoverReady)
 	if closedWhy != "" {
 		d.Gate.Reasons = append(d.Gate.Reasons, closedWhy)
@@ -87,7 +88,7 @@ func Decide(s Snapshot) Decision {
 		for g := range d.AgentImage {
 			_, inCutover := fixed[g]
 			keep := inCutover && s.Kubernetes.Groups[g].CutoverMatchesCurrent ||
-				!inCutover && agent.rollout != nil && awaitingFirstKey(ev, s.Kubernetes, g)
+				!inCutover && agent.rollout != nil && !agent.rollout.CutoverOpaque && awaitingFirstKey(ev, s.Kubernetes, g)
 			if !keep {
 				delete(d.AgentImage, g)
 			}
@@ -105,7 +106,8 @@ func Decide(s Snapshot) Decision {
 		}
 	}
 	for g, p := range d.Publish {
-		if len(p.Hosts) == 0 {
+		// 빈 목록은 추가 reader 그룹을 닫는 게시뿐이다(readerList).
+		if len(p.Hosts) == 0 && (g.Role != RoleReader || g == defaultReaderGroup) {
 			delete(d.Publish, g)
 		}
 	}
@@ -206,35 +208,59 @@ func topology(s Snapshot, t Tick, groups []PgBouncerGroup, d *Decision) (*Cursor
 	if c := openWriterChange(t, d); c != nil {
 		return c, ""
 	}
-	for g, p := range readerPublications(t, groups) {
-		d.Publish[g] = *p
+	// 마지막 회차가 실패한 tick 에는 writer 창을 열 수 없다. 그 전의 성공값이 게시된 writer 와 다른 writer 를 가리키면
+	// reader 목록도 그대로 둔다 — 창 없이 reader 쪽만 옮기지 않는다.
+	wcur := ev.Published[writerGroup]
+	writerMoved := wcur != nil && !wcur.Broken && len(wcur.Hosts) > 0 && wcur.Hosts[0] != ev.Endpoints[ev.Writer]
+	if ev.DiscoveryLive || !writerMoved {
+		for g, p := range readerPublications(t, groups) {
+			d.Publish[g] = *p
+		}
 	}
 	// port 를 모르는 tick(source current 가 없는 회차)에는 writer 를 다시 쓰지 않는다. port 0 게시는 codec 이 거부한다.
-	if cur := ev.Published[writerGroup]; cur != nil && !cur.Broken && len(cur.Hosts) > 0 && ev.Port != 0 {
+	if wcur != nil && !wcur.Broken && len(wcur.Hosts) > 0 && ev.Port != 0 {
 		d.Publish[writerGroup] = writerPublication(t)
 	}
 	return prev, ""
 }
 
 // malformedCursor 는 활성 cursor 가 Manager 가 만들 수 없는 모양인지와 그 이유다 — 종류에 맞는 payload 가 없거나,
-// writer 창이 갖지 않는 (Phase, Step) 에 있거나, 모르는 종류다(status 손 편집이 만드는 모양이다). 어느 시나리오도
-// 이런 cursor 를 전진시키지 못하므로 열어 두면 failover 추종·회수·교체가 함께 멈춘다. 빈 값이면 정상이다.
+// 그 종류가 갖지 않는 (Phase, Step) 에 있거나, writer 창에 게시할 writer Receipt 가 없거나, 모르는 종류다(status 손
+// 편집이 만드는 모양이다). 어느 시나리오도 이런 cursor 를 전진시키지 못하므로 열어 두면 failover 추종·회수·교체가
+// 함께 멈춘다. 빈 값이면 정상이다.
 func malformedCursor(c *Cursor) string {
 	switch c.Transition {
 	case TransitionWriterChange:
 		if c.Writer == nil {
 			return "writer change cursor has no writer payload"
 		}
-		if (c.Phase == PhaseSwitch && (c.Step == StepStarted || c.Step == StepDone)) ||
-			(c.Phase == PhaseSettle && c.Step == StepStarted) {
-			return ""
+		if !(c.Phase == PhaseSwitch && (c.Step == StepStarted || c.Step == StepDone)) &&
+			!(c.Phase == PhaseSettle && c.Step == StepStarted) {
+			return "writer change cursor is at unknown step " + string(c.Phase) + "/" + string(c.Step)
 		}
-		return "writer change cursor is at unknown step " + string(c.Phase) + "/" + string(c.Step)
+		// newWriterWindow 는 언제나 host 하나와 port 를 담은 writer Receipt 를 남긴다. 없으면 Switch/Started 가
+		// 수렴을 확인할 게시가 없어 끝나지 않는다.
+		if r, ok := c.Writer.Published[writerGroup]; !ok || len(r.Hosts) == 0 || r.Port == 0 {
+			return "writer change cursor has no writer receipt"
+		}
+		return ""
 	case TransitionBlueGreen:
 		if c.BlueGreen == nil {
 			return "blue/green cursor has no blue/green payload"
 		}
-		return ""
+		// 활성 Blue/Green cursor 의 자리는 Confirm·Suspect·Settle 의 Started 와 Switch·Resume 의 Started·Done 뿐이다.
+		// Settle/Done 은 EndedAt 과 함께 적으므로 활성이 아니다. bgScenario 는 그 밖의 자리를 전진시키지 못한다.
+		switch c.Phase {
+		case PhaseConfirm, PhaseSuspect, PhaseSettle:
+			if c.Step == StepStarted {
+				return ""
+			}
+		case PhaseSwitch, PhaseResume:
+			if c.Step == StepStarted || c.Step == StepDone {
+				return ""
+			}
+		}
+		return "blue/green cursor is at unknown step " + string(c.Phase) + "/" + string(c.Step)
 	}
 	return "unknown transition kind " + strconv.Quote(string(c.Transition))
 }
@@ -306,14 +332,27 @@ func report(s Snapshot, ev Evidence, groups []PgBouncerGroup, gs GateState, verd
 				sort.Strings(acked)
 				r.AckedPods[g.String()] = acked
 			}
+		} else if len(ev.RetainedKeys[g]) > 0 {
+			// 현행 key 가 없거나 해석할 수 없어도 보존 중인 옛 Contract key 는 보여 준다.
+			r.Published[g.String()] = PublishedReport{RetainedContracts: ev.RetainedKeys[g]}
 		}
 		if g.Role == RoleReader {
 			gr.Traffic = verdicts[g]
 			switch {
 			case !ev.KubernetesKnown:
 				gr.TrafficReason = "kubernetes facts unavailable; traffic labels unchanged"
+			case ev.Published[g] == nil && len(ev.RetainedKeys[g]) > 0:
+				gr.TrafficReason = "contract cutover has not reached this group; traffic labels unchanged"
+			case ev.writerBlocked[g]:
+				gr.TrafficReason = "additional reader group still lists a writer"
+			case ev.closed(g):
+				gr.TrafficReason = "no reader to list; the list is empty so that no connection reaches the writer"
+			case ev.waitingForReaderReload(g):
+				gr.TrafficReason = "waiting for the excluded reader pods to acknowledge the current configuration"
 			case allBad:
-				gr.TrafficReason = "all reader groups are unreachable; keeping every group in service"
+				gr.TrafficReason = "no eligible reader group is reachable; keeping this group in service"
+			case ev.unmatched[g]:
+				gr.TrafficReason = "no reader matches the group's zone, include and exclude settings"
 			case !ev.Traffic[g]:
 				gr.TrafficReason = "no reachable host in the published list"
 			default:
@@ -323,18 +362,10 @@ func report(s Snapshot, ev Evidence, groups []PgBouncerGroup, gs GateState, verd
 		r.Groups[g.String()] = gr
 	}
 	if len(ev.Health) > 0 {
-		src := make(map[string]HealthLabel, len(ev.Health))
-		for id, mh := range ev.Health {
-			switch {
-			case !mh.Known:
-				src[id] = HealthUnknown
-			case mh.Healthy:
-				src[id] = HealthHealthy
-			default:
-				src[id] = HealthUnhealthy
-			}
-		}
-		r.Health[observation.LaneSource] = src
+		r.Health[observation.LaneSource] = healthLabels(ev.Health)
+	}
+	if len(ev.TargetHealth) > 0 {
+		r.Health[observation.LaneTarget] = healthLabels(ev.TargetHealth)
 	}
 	if rs := ev.RDSSuccess; rs != nil {
 		m := &MetadataReport{BlueGreenDeployment: rs.BlueGreen.DeploymentIdentifier, BlueGreenStatus: string(rs.BlueGreen.Status)}
@@ -354,6 +385,22 @@ func report(s Snapshot, ev Evidence, groups []PgBouncerGroup, gs GateState, verd
 		r.Metadata = m
 	}
 	return r
+}
+
+// healthLabels 는 lane 하나의 member 별 표시 상태다.
+func healthLabels(health map[string]MemberHealth) map[string]HealthLabel {
+	out := make(map[string]HealthLabel, len(health))
+	for id, mh := range health {
+		switch {
+		case !mh.Known:
+			out[id] = HealthUnknown
+		case mh.Healthy:
+			out[id] = HealthHealthy
+		default:
+			out[id] = HealthUnhealthy
+		}
+	}
+	return out
 }
 
 // conditions 는 다섯 condition 을 항상 만든다(9단계).
@@ -378,7 +425,7 @@ func conditions(s Snapshot, t Tick, groups []PgBouncerGroup, intents map[PgBounc
 
 	if readerFallback(ev) {
 		out = append(out, Condition{Type: CondReaderFallback, Status: true, Reason: ReasonWriterInReaders,
-			Message: "no healthy reader in the default reader group; the writer serves reads"})
+			Message: "the default reader group currently lists only the writer"})
 	} else {
 		out = append(out, Condition{Type: CondReaderFallback, Reason: ReasonFallbackInactive})
 	}
@@ -432,4 +479,6 @@ func readyCondition(t Tick, groups []PgBouncerGroup, intents map[PgBouncerGroup]
 
 // cutoverActive 는 저장된 승인이 clean cutover 중인지다. 그동안 topology 는 단계를 전진하지 않는다 —
 // 불일치가 사라진 마지막 정리 tick 과 Receipt 재결속 tick 에도 새 topology 효과를 만들지 않는다(§5.11c 5.3·6.5).
-func cutoverActive(r *AgentRollout) bool { return r != nil && len(r.CutoverDesired) > 0 }
+func cutoverActive(r *AgentRollout) bool {
+	return r != nil && (r.CutoverOpaque || len(r.CutoverDesired) > 0)
+}

@@ -106,34 +106,48 @@ func (f *managerFacts) read(ctx context.Context) control.ManagerFacts {
 			ready = true
 		}
 	}
-	return control.ManagerFacts{Image: image, ReadyLatestLeader: ready && f.latestRevision(ctx, &pod)}
+	if !ready {
+		return control.ManagerFacts{Image: image}
+	}
+	latest, err := f.latestRevision(ctx, &pod)
+	if err != nil {
+		return control.ManagerFacts{}
+	}
+	return control.ManagerFacts{Image: image, ReadyLatestLeader: latest}
 }
 
 // latestRevision 은 자기 ReplicaSet 이 Deployment 의 revision 이 가장 큰 ReplicaSet 인지 본다.
-func (f *managerFacts) latestRevision(ctx context.Context, pod *corev1.Pod) bool {
+// 오류는 근거를 읽지 못했다는 뜻이다. 읽은 결과가 "최신이 아님" 이면 false 와 nil 이다.
+func (f *managerFacts) latestRevision(ctx context.Context, pod *corev1.Pod) (bool, error) {
 	rsRef := controllerOf(pod.OwnerReferences, "ReplicaSet")
 	if rsRef == nil {
-		return false
+		return false, nil
 	}
 	var rs appsv1.ReplicaSet
-	if err := f.reader.Get(ctx, client.ObjectKey{Namespace: f.namespace, Name: rsRef.Name}, &rs); err != nil || rs.UID != rsRef.UID {
-		return false
+	if err := f.reader.Get(ctx, client.ObjectKey{Namespace: f.namespace, Name: rsRef.Name}, &rs); err != nil {
+		return false, err
+	}
+	if rs.UID != rsRef.UID {
+		return false, nil
 	}
 	depRef := controllerOf(rs.OwnerReferences, "Deployment")
 	if depRef == nil {
-		return false
+		return false, nil
 	}
 	var dep appsv1.Deployment
-	if err := f.reader.Get(ctx, client.ObjectKey{Namespace: f.namespace, Name: depRef.Name}, &dep); err != nil || dep.UID != depRef.UID {
-		return false
+	if err := f.reader.Get(ctx, client.ObjectKey{Namespace: f.namespace, Name: depRef.Name}, &dep); err != nil {
+		return false, err
+	}
+	if dep.UID != depRef.UID {
+		return false, nil
 	}
 	sel, err := metav1.LabelSelectorAsSelector(dep.Spec.Selector)
 	if err != nil {
-		return false
+		return false, err
 	}
 	var list appsv1.ReplicaSetList
 	if err := f.reader.List(ctx, &list, client.InNamespace(f.namespace), client.MatchingLabelsSelector{Selector: sel}); err != nil {
-		return false
+		return false, err
 	}
 	var latest types.UID
 	best := int64(-1)
@@ -150,7 +164,7 @@ func (f *managerFacts) latestRevision(ctx context.Context, pod *corev1.Pod) bool
 			best, latest = n, r.UID
 		}
 	}
-	return latest != "" && latest == rs.UID
+	return latest != "" && latest == rs.UID, nil
 }
 
 func controllerOf(refs []metav1.OwnerReference, kind string) *metav1.OwnerReference {

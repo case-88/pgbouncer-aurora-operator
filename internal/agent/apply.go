@@ -64,6 +64,8 @@ type Applier struct {
 
 	// storeMu 는 ack annotation 쓰기(세대 Ack 와 selfResumed 기록)를 직렬로 만든다. 네트워크 호출 내내 쥔다.
 	storeMu sync.Mutex
+	// pendingResume은 이 Agent의 Contract에서 아직 Ack하지 못한 자가 해제 세대다. storeMu가 지킨다.
+	pendingResume int64
 	// mu 는 아래 두 값만 지킨다. 네트워크 호출 동안 쥐지 않는다 — Display 의 읽기가 Current 로 이 값을 본다.
 	mu     sync.Mutex
 	ack    contract.Ack // 이 Pod 가 마지막으로 보고한 값
@@ -114,21 +116,27 @@ func (a *Applier) setAck(ack contract.Ack) {
 	a.mu.Unlock()
 }
 
-// MarkSelfResumed 는 tuple 세대의 Ack 에 selfResumed 를 남긴다. 그 사이 다른 세대가 Ack 됐거나 Ack 가 없으면
-// 남길 세대가 없다 — 다음 세대에 붙이면 그 세대가 스스로 풀린 것처럼 보인다.
+// MarkSelfResumed 는 tuple 세대의 Ack 에 selfResumed 를 남긴다. 아직 그 세대의 Ack 가 없으면 저장될 때 붙이도록
+// 기억한다. 더 새 세대가 이미 Ack 됐으면 지난 일이므로 버린다 — 다음 세대에 붙이면 그 세대가 스스로 풀린 것처럼 보인다.
 func (a *Applier) MarkSelfResumed(ctx context.Context, tuple contract.Ack) error {
 	a.storeMu.Lock()
 	defer a.storeMu.Unlock()
 	cur, has := a.Current()
-	if !has || cur.SelfResumed || cur.ContractVersion != tuple.ContractVersion || cur.AppliedGeneration != tuple.AppliedGeneration {
+	if tuple.ContractVersion != contract.Version {
 		return nil
 	}
-	next := cur
-	next.SelfResumed = true
-	if err := a.Acks.Store(ctx, next); err != nil {
+	if !has || cur.AppliedGeneration < tuple.AppliedGeneration {
+		a.pendingResume = max(a.pendingResume, tuple.AppliedGeneration)
+		return nil
+	}
+	if cur.AppliedGeneration > tuple.AppliedGeneration || cur.SelfResumed {
+		return nil
+	}
+	cur.SelfResumed = true
+	if err := a.Acks.Store(ctx, cur); err != nil {
 		return err
 	}
-	a.setAck(next)
+	a.setAck(cur)
 	return nil
 }
 
@@ -296,7 +304,7 @@ func (a *Applier) render(d contract.Desired) (Files, error) {
 // 파일을 바꾼 뒤 지우기 전에 Agent 가 죽으면, 재시작한 Agent 가 "파일 그대로 + marker 일치" 로 RELOAD 를 건너뛴다.
 // 지운 marker 는 "이 Pod 의 파일은 init 의 렌더가 아니다" 라는 내구 표시다(socket 좌표는 그대로 둔다).
 func (a *Applier) replaceFiles(files Files) error {
-	if sameFile(a.Paths.INI, files.INI) && sameFile(a.Paths.Userlist, files.Userlist) {
+	if sameFile(a.Paths.INI, files.INI, fileMode) && sameFile(a.Paths.Userlist, files.Userlist, fileMode) {
 		return nil
 	}
 	if a.Marker.ContractVersion != 0 || a.Marker.DesiredGeneration != 0 {
@@ -399,12 +407,13 @@ func (a *Applier) pause(ctx context.Context, tuple contract.Ack) bool {
 }
 
 // cleanupResume 은 PAUSE 를 보낸 세대가 실패할 때 B 로 RESUME 을 보낸다. A 를 닫는 것만으로는 pause 가 풀리지 않는다.
-// 정리의 성패는 실패의 뜻을 바꾸지 않는다.
+// 정리의 성패는 실패의 뜻을 바꾸지 않는다. 정확한 "이미 해제됨" 은 정리할 pause 가 없다는 답이므로 실패로 적지 않고
+// 측정을 지운다(자가 해제 감시·종료 경로와 같다).
 func (a *Applier) cleanupResume(ctx context.Context, pauseSent bool) {
 	if !pauseSent {
 		return
 	}
-	if err := a.B.exec(ctx, "RESUME"); err != nil {
+	if err := a.B.exec(ctx, "RESUME"); err != nil && !alreadyResumed(err) {
 		a.state().bestEffortError("cleanup RESUME: " + err.Error())
 		return
 	}
@@ -429,8 +438,12 @@ func (a *Applier) skipReload(d contract.Desired, cur contract.Ack, has bool) boo
 func (a *Applier) ackGeneration(ctx context.Context, d contract.Desired, log []any) Outcome {
 	next := contract.Ack{ContractVersion: d.ContractVersion, AppliedGeneration: d.DesiredGeneration}
 	a.storeMu.Lock()
+	next.SelfResumed = a.pendingResume == d.DesiredGeneration
 	err := a.Acks.Store(ctx, next)
 	if err == nil {
+		if d.DesiredGeneration >= a.pendingResume {
+			a.pendingResume = 0
+		}
 		a.setAck(next)
 	}
 	a.storeMu.Unlock()

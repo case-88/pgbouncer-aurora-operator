@@ -51,6 +51,10 @@ func agentDecide(t Tick, approval *ApprovalEvent, mgr ManagerFacts, k *Kubernete
 	if r == nil {
 		return out
 	}
+	if r.CutoverOpaque {
+		out.reasons = append(out.reasons, "approved cutover cannot be decoded by this manager: cutover paused")
+		return out
+	}
 	cutover := len(r.CutoverDesired) > 0
 	pinChanged := o.AgentImage != r.SpecImageAtApproval
 	contractChanged := r.TargetContract != 0 && r.TargetContract != t.ContractVersion
@@ -127,7 +131,9 @@ func replaceStep(t Tick, k *KubernetesFacts, r *AgentRollout, d *Decision, out *
 		if dep == nil {
 			continue
 		}
-		if groupConverged(t, k, g, r.Image) || (awaitingFirstKey(t.Evidence, k, g) && templateAt(dep, r.Image)) {
+		// 일반 교체는 image 를 뺀 Agent 구성까지 맞아야 끝난다. gate 가 열려 있어 workload 수렴이 그 차이를 고친다.
+		if (groupConverged(t, k, g, r.Image) && !t.Evidence.AgentConfigDrift[g]) ||
+			(awaitingFirstKey(t.Evidence, k, g) && templateAt(dep, r.Image)) {
 			continue
 		}
 		pending = true
@@ -188,12 +194,15 @@ type cutoverPhase int
 const (
 	cutoverNeedKey     cutoverPhase = iota // 현행 Contract key 가 아직 없다
 	cutoverConflict                        // 현행 key 가 고정한 cutover Desired 와 다르다(D-84)
-	cutoverNeedImage                       // key 는 맞고 Deployment 구성이 목표와 다르다
+	cutoverNeedImage                       // key 는 맞고 Deployment 의 Agent image 가 목표와 다르다
 	cutoverWaiting                         // rollout 또는 Ack 수렴을 기다린다
 	cutoverNeedCleanup                     // 수렴했고 옛 key 가 남아 있다
 	cutoverComplete                        // 옛 key 부재까지 확인했다
 )
 
+// cutoverState 는 image 를 뺀 Agent 구성 차이(AgentConfigDrift)를 보지 않는다. cutover 범위의 gate 에서는 image patch
+// 밖에 낼 수 없어 그 차이를 고칠 효과가 없고, 기다리면 cutover 가 그 그룹에서 끝나지 않는다. 구성 차이는 cutover 가
+// 끝나 gate 가 열린 뒤 평상시 workload 수렴이 맞춘다.
 func cutoverState(t Tick, k *KubernetesFacts, g PgBouncerGroup, image string) cutoverPhase {
 	ev := t.Evidence
 	if ev.Published[g] == nil {
@@ -202,8 +211,7 @@ func cutoverState(t Tick, k *KubernetesFacts, g PgBouncerGroup, image string) cu
 	if !k.Groups[g].CutoverMatchesCurrent {
 		return cutoverConflict
 	}
-	dep := k.Groups[g].Deployment
-	if dep == nil || dep.AgentImage != image || dep.AgentInitImage != image || ev.AgentConfigDrift[g] {
+	if !templateAt(k.Groups[g].Deployment, image) {
 		return cutoverNeedImage
 	}
 	if !groupConverged(t, k, g, image) {
@@ -242,7 +250,8 @@ func cutoverDesired(t Tick, k *KubernetesFacts) (map[PgBouncerGroup]Publication,
 		var pub Publication
 		if rc, ok := receipts[g]; ok && len(rc.Hosts) > 0 {
 			pub = Publication{Hosts: append([]string(nil), rc.Hosts...), Port: rc.Port, Mode: rc.Mode, ServerTLSMode: rc.ServerTLSMode}
-		} else if hosts, ok := stableHosts(t, g); ok {
+		} else if hosts, ok := stableHosts(t, g); ok && (len(hosts) > 0 || ev.Published[g] != nil || len(ev.RetainedKeys[g]) > 0) {
+			// 빈 목록은 옛 key 나 깨진 key 를 가진 그룹에만 고정한다. 한 번도 게시하지 못한 그룹은 아래에서 뺀다.
 			pub = Publication{Hosts: hosts, Port: int32(ev.Port), Mode: ModeReload, ServerTLSMode: tlsOverride(t)}
 		} else if g.Role == RoleReader && g != defaultReaderGroup && ev.Published[g] == nil && len(ev.RetainedKeys[g]) == 0 {
 			continue // 한 번도 게시하지 못한 추가 reader 그룹. 그 Pod 는 첫 게시를 기다리며 Ack 가 없다(D-103)
@@ -255,8 +264,12 @@ func cutoverDesired(t Tick, k *KubernetesFacts) (map[PgBouncerGroup]Publication,
 	return out, len(out) > 0
 }
 
-// stableHosts 는 Fresh 근거로 만든 그룹의 지금 host 목록이다.
+// stableHosts 는 Fresh 근거로 만든 그룹의 지금 host 목록이다. 마지막 discovery 회차가 성공하지 못한 tick 에는
+// 근거가 없다 — 과거 성공 회차의 목록으로 새 key 를 고정하지 않는다.
 func stableHosts(t Tick, g PgBouncerGroup) ([]string, bool) {
+	if !t.Evidence.DiscoveryLive {
+		return nil, false
+	}
 	if g.Role == RoleWriter {
 		host, ok := confirmedWriter(t.Evidence)
 		if !ok {
@@ -264,8 +277,11 @@ func stableHosts(t Tick, g PgBouncerGroup) ([]string, bool) {
 		}
 		return []string{host}, true
 	}
-	hosts, _, ok := readerCandidates(t, g)
-	return hosts, ok && len(hosts) > 0
+	if hosts, _, ok := readerCandidates(t, g); ok && len(hosts) > 0 {
+		return hosts, true
+	}
+	// 넣을 reader 가 확실히 없는 추가 그룹은 닫힌 목록이 지금의 최종 상태다. 이 그룹 하나 때문에 cutover 를 막지 않는다.
+	return nil, noReader(t, g)
 }
 
 // activeReceipts 는 활성 topology cursor 의 그룹별 최신 Receipt 다. Blue/Green 은 Published 와 TargetIPPublished 중
@@ -332,13 +348,14 @@ func rolloutSettled(dep *DeploymentFacts) bool {
 		dep.OldRevisionDesired == 0
 }
 
-// groupConverged 는 그룹이 목표 Agent 구성과 현재 게시에 수렴했는지다(5.2). Ready 와 Ack 는 같은 신호가 아니다.
+// groupConverged 는 그룹이 목표 Agent image 와 현재 게시에 수렴했는지다(5.2). Ready 와 Ack 는 같은 신호가 아니다.
+// image 를 뺀 Agent 구성 차이(AgentConfigDrift)는 보지 않는다 — 그것까지 요구하는 것은 일반 교체(replaceStep)뿐이다.
 // 옛 image Pod 부재는 serving Pod 로만 본다. 종료 중(Terminating) Pod 는 빼는데, 도달할 수 없는 노드에 남은 종료 중 Pod
 // 하나가 교체·cutover 를 끝없이 붙들지 않게 하기 위해서다. 종료 중 Pod 는 다시 부팅하지 않으므로 옛 key 를 새로 읽지 않는다.
 func groupConverged(t Tick, k *KubernetesFacts, g PgBouncerGroup, image string) bool {
 	ev := t.Evidence
 	dep := k.Groups[g].Deployment
-	if dep == nil || dep.AgentImage != image || dep.AgentInitImage != image || ev.AgentConfigDrift[g] || !rolloutSettled(dep) {
+	if !templateAt(dep, image) || !rolloutSettled(dep) {
 		return false
 	}
 	cur := ev.Published[g]

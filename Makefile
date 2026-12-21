@@ -24,7 +24,7 @@ image-push: ## PLATFORMS 의 multi-arch 이미지를 만들어 IMAGE(registry �
 .PHONY: generate
 generate: ## deepcopy 와 CRD 매니페스트를 다시 만들고 crds 차트 사본을 맞춘다
 	go tool controller-gen object:headerFile=/dev/null paths=./api/...
-	go tool controller-gen crd paths=./api/... output:crd:dir=deploy
+	go tool controller-gen crd:generateEmbeddedObjectMeta=true paths=./api/... output:crd:dir=deploy
 	go run ./hack/trimcrd deploy/pgbouncer-aurora.io_pgbouncerauroras.yaml && mv deploy/pgbouncer-aurora.io_pgbouncerauroras.yaml deploy/crd.yaml
 	cp deploy/crd.yaml $(CHART_CRD)
 
@@ -78,7 +78,11 @@ helm-check: ## 세 차트를 lint 하고, 기본값 렌더가 deploy/ 의 manife
 		deploy/agent-rbac.yaml deploy/example-cr.yaml >"$$t/deploy.json"; \
 	yq ea -o=json '$(HELM_CONTRACT)' "$$t/chart.yaml" >"$$t/chart.json"; \
 	diff -u --label deploy/ "$$t/deploy.json" --label charts/ "$$t/chart.json" || \
-		{ echo "차트 렌더가 deploy/ 와 어긋납니다(위 diff). 둘을 함께 고치세요."; exit 1; }
+		{ echo "차트 렌더가 deploy/ 와 어긋납니다(위 diff). 둘을 함께 고치세요."; exit 1; }; \
+	helm template 123 charts/pgbouncer-aurora -n 456 -f charts/pgbouncer-aurora/ci/create-values.yaml \
+		--set-string secrets.manager.name=789 --set-string secrets.user.name=true >"$$t/scalars.yaml"; \
+	yq ea -e '[.] | map(select(.kind != null)) | map((.metadata.name, .metadata.namespace, .metadata.labels[], (select(.kind == "PgBouncerAurora") | .spec.secrets[])) | tag) | map(select(. != "!!str")) | length == 0' "$$t/scalars.yaml" >/dev/null || \
+		{ echo "숫자·불리언으로 읽히는 이름이 문자열로 렌더되지 않습니다. charts/pgbouncer-aurora 템플릿의 quote 를 확인하세요."; exit 1; }
 
 .PHONY: deploy-manifests
 deploy-manifests: ## CRD 와 Manager 를 설치한다(server-side apply, CRD 크기 때문). IMAGE 를 manifest 에 넣는다. Agent patch 정책은 선택이라 넣지 않는다

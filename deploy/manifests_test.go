@@ -22,6 +22,7 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	k8stypes "k8s.io/apimachinery/pkg/types"
@@ -35,6 +36,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/case-88/pgbouncer-aurora-operator/api/v1alpha1"
+	agentclient "github.com/case-88/pgbouncer-aurora-operator/internal/agent"
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 )
 
@@ -114,9 +116,17 @@ func TestManagerManifestIsRestrictedAndSpread(t *testing.T) {
 				if sc == nil || sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
 					t.Errorf("container %s 가 권한 상승을 막지 않는다", c.Name)
 				}
+				// container 값이 있으면 그것이, 없으면 Pod 값이 적용된다.
+				nonRoot := pod.SecurityContext != nil && ptr.Deref(pod.SecurityContext.RunAsNonRoot, false)
+				if sc != nil && sc.RunAsNonRoot != nil {
+					nonRoot = *sc.RunAsNonRoot
+				}
+				if !nonRoot {
+					t.Errorf("container %s 에 runAsNonRoot true 가 적용되지 않는다", c.Name)
+				}
 			}
-			if pod.Affinity == nil || pod.Affinity.PodAntiAffinity == nil {
-				t.Error("두 복제본을 나누는 podAntiAffinity 가 없다")
+			if !spreadsAcrossNodes(t, pod.Affinity, o.Spec.Template.Labels) {
+				t.Error("Manager Pod 를 노드별로 나누는 podAntiAffinity 항이 없다")
 			}
 		case *policyv1.PodDisruptionBudget:
 			pdbFound = o.Spec.MinAvailable != nil && o.Spec.MinAvailable.IntValue() == 1
@@ -127,7 +137,30 @@ func TestManagerManifestIsRestrictedAndSpread(t *testing.T) {
 	}
 }
 
-// Agent ServiceAccount 는 자기 Pod 의 pgbouncer-aurora.io/ annotation 만 바꿀 수 있다.
+// spreadsAcrossNodes 는 podAntiAffinity 에 topologyKey 가 kubernetes.io/hostname 이고 selector 가 podLabels 를 고르는 항이 있는지다.
+func spreadsAcrossNodes(t *testing.T, affinity *corev1.Affinity, podLabels map[string]string) bool {
+	t.Helper()
+	if affinity == nil || affinity.PodAntiAffinity == nil {
+		return false
+	}
+	anti := affinity.PodAntiAffinity
+	terms := append([]corev1.PodAffinityTerm(nil), anti.RequiredDuringSchedulingIgnoredDuringExecution...)
+	for _, weighted := range anti.PreferredDuringSchedulingIgnoredDuringExecution {
+		terms = append(terms, weighted.PodAffinityTerm)
+	}
+	for _, term := range terms {
+		selector, err := metav1.LabelSelectorAsSelector(term.LabelSelector)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if term.TopologyKey == corev1.LabelHostname && selector.Matches(labels.Set(podLabels)) {
+			return true
+		}
+	}
+	return false
+}
+
+// Agent ServiceAccount의 ConfigMap watch와 자기 Pod의 annotation patch를 실제 권한으로 확인한다.
 func TestAgentPodPatchPolicy(t *testing.T) {
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		t.Skip("KUBEBUILDER_ASSETS 가 없다")
@@ -245,6 +278,49 @@ func TestAgentPodPatchPolicy(t *testing.T) {
 	if _, err := admin.CoreV1().Pods(ns).Patch(ctx, "other", k8stypes.MergePatchType, []byte(`{"metadata":{"labels":{"x":"y"}}}`), metav1.PatchOptions{}); err != nil {
 		t.Errorf("관리자 patch 가 거부됐다: %v", err)
 	}
+
+	t.Run("watch group configuration", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		cms := admin.CoreV1().ConfigMaps(ns)
+		cm, err := cms.Create(ctx, &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "orders-reader"},
+			Data:       map[string]string{"key": "initial"},
+		}, metav1.CreateOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Role이 먼저 갱신돼도 이전 Agent는 GET으로 설정을 읽을 수 있어야 한다.
+		legacy := kubernetes.NewForConfigOrDie(agentCfg)
+		current, err := legacy.CoreV1().ConfigMaps(ns).Get(ctx, cm.Name, metav1.GetOptions{})
+		if err != nil || current.Data["key"] != "initial" {
+			t.Fatalf("legacy Agent could not read the initial configuration: %v", err)
+		}
+		k, err := agentclient.NewClientKube(agentCfg, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var events []string
+		err = k.WatchConfigMap(ctx, ns, cm.Name, func(data map[string]string) {
+			events = append(events, data["key"])
+			switch len(events) {
+			case 1:
+				cm.Data["key"] = "updated"
+				if _, err := cms.Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			case 2:
+				if err := cms.Delete(ctx, cm.Name, metav1.DeleteOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			case 3:
+				cancel()
+			}
+		})
+		if err != nil || strings.Join(events, ",") != "initial,updated," {
+			t.Fatalf("watch events=%q err=%v", events, err)
+		}
+	})
 }
 
 func resetAnnotations(ctx context.Context, c kubernetes.Interface, ns, pod string) error {

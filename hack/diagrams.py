@@ -147,6 +147,7 @@ def render_view(model, view, scope_ids, group_kinds):
     out.append(f"flowchart {direction(view)}")
     out.extend("  " + c for c in CLASSES)
     emitted = set()
+    group_ids = {}  # DSL group subgraph id 의 영숫자 몸통 -> 이 view 에서 쓴 횟수
 
     children = {}
     for i in ids:
@@ -184,7 +185,12 @@ def render_view(model, view, scope_ids, group_kinds):
         for i in plain:
             emit_one(i, indent)
         for g in order:
+            # 몸통은 한글 이름에서 parent id 만 남으므로 서로 다른 group 이 같아질 수 있다. 두 번째부터 순번을 붙인다.
             gid = "grp" + re.sub(r"[^0-9A-Za-z]", "", g + str(parent))
+            seen = group_ids.get(gid, 0)
+            group_ids[gid] = seen + 1
+            if seen:
+                gid = f"{gid}_{seen}"
             out.append(f'{indent}subgraph {gid}["{esc(g)}"]')
             for i in grouped[g]:
                 emit_one(i, indent + "  ")

@@ -432,20 +432,14 @@ func startNames(s *StartGeneration) map[string]bool {
 }
 
 // startNamed 는 generation 의 member hostname 이 모두 표준 이름인지다 — green 임시 이름도 -oldN 이름도 남지 않았다.
+// Endpoints 는 그 회차의 행 전부다. writer 행이 둘 이상이라 Writer 가 빈 회차의 writer 행도 여기서 본다.
 // member 가 없으면 false 다.
 func startNamed(g *observation.Generation, canonical map[string]bool) bool {
-	if g == nil {
+	if g == nil || len(g.Topology.Endpoints) == 0 {
 		return false
 	}
-	top := g.Topology
-	if top.Writer == "" && len(top.Readers) == 0 {
-		return false
-	}
-	if top.Writer != "" && !canonical[top.Endpoints[top.Writer]] {
-		return false
-	}
-	for _, id := range top.Readers {
-		if !canonical[top.Endpoints[id]] {
+	for _, h := range g.Topology.Endpoints {
+		if !canonical[h] {
 			return false
 		}
 	}
@@ -542,6 +536,9 @@ func canonicalHandover(t Tick, groups []PgBouncerGroup, d *Decision) (hosts map[
 		}
 		sort.Strings(names)
 		if len(names) == 0 {
+			if g != defaultReaderGroup {
+				continue // 추가 그룹에는 writer 를 넣지 않는다. 현행 게시에 두고 전환이 끝난 뒤 평상시 경로가 고른다
+			}
 			names = []string{writerName}
 		}
 		hosts[g] = names
@@ -554,8 +551,9 @@ func canonicalHandover(t Tick, groups []PgBouncerGroup, d *Decision) (hosts map[
 //
 //	metadata 함수가 SWITCHOVER_COMPLETED 를 답했다
 //	source current 의 writer 가 target topology(신선하지 않아도 된다)의 member 다 — 이름 교체 뒤에는 원래 이름이 green 이다
-//	지금 단계의 Since 뒤 시작한 RDS 성공 회차가 이 배포의 완료를 알렸다(D-107). 그런 회차가 아직 없으면 한 번 당긴다 —
-//	하한을 밀지 않으므로 정지가 길어도 RDS 를 거듭 당기지 않는다
+//	지금 단계의 Since 뒤 시작한 RDS 성공 회차가 같은 배포의 SWITCHOVER_COMPLETED 를 답했다. 배포 부재(D-107)는
+//	Settle 뒤 완료 확인에만 적용한다. 그런 회차가 아직 없으면 한 번 당긴다 — 하한을 밀지 않으므로 정지가 길어도
+//	RDS 를 거듭 당기지 않는다
 func switchedOver(t Tick, c *Cursor, d *Decision) bool {
 	ev := t.Evidence
 	if st, _, ok := metadataStatus(ev); ok && st == observation.SwitchCompleted {
@@ -565,7 +563,7 @@ func switchedOver(t Tick, c *Cursor, d *Decision) bool {
 		return true
 	}
 	r := ev.RDSSuccess
-	if rdsSwitchCompleted(r, c.Since, c.BlueGreen.DeploymentIdentifier) {
+	if rdsDeploymentCompleted(r, c.Since, c.BlueGreen.DeploymentIdentifier) {
 		return true
 	}
 	if r == nil || !r.StartedAt.After(c.Since) {
@@ -608,7 +606,8 @@ func handoverStalled(t Tick, c *Cursor) string {
 // source current 의 writer 가 표준 이름이면 source current 의 역할을 쓴다 — 전환 중 blue 안의 failover 를 따른다.
 // 아니면(source cluster endpoint 가 이미 green 을 가리켜 임시 이름이나 -oldN 이 나온다) SourceStart 의 역할을 쓴다.
 // health 를 묻지 않는다 — blue 가 아직 읽기 전용이어도 실패한 green 을 계속 가리키는 것보다 낫다.
-// reader 그룹은 그룹 멤버 선택을 지난 표준 이름만 넣고, 비면 writer 이름 하나다. SourceStart 가 없으면 nil 이다.
+// reader 그룹은 그룹 멤버 선택을 지난 표준 이름만 넣는다. 비면 기본 그룹은 writer 이름 하나이고, 추가 그룹은 map 에
+// 넣지 않아 현행 게시에 둔다. SourceStart 가 없으면 nil 이다.
 func blueHosts(t Tick, groups []PgBouncerGroup) map[PgBouncerGroup][]string {
 	start := t.Cursor.BlueGreen.SourceStart
 	if start == nil || start.Writer == "" {
@@ -644,6 +643,9 @@ func blueHosts(t Tick, groups []PgBouncerGroup) map[PgBouncerGroup][]string {
 		}
 		sort.Strings(names)
 		if len(names) == 0 {
+			if g != defaultReaderGroup {
+				continue
+			}
 			names = []string{writer}
 		}
 		out[g] = names
@@ -972,7 +974,7 @@ func bgTrySettle(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Curso
 }
 
 // bgSettleDone 은 표준 이름 게시의 마무리다. 모든 그룹의 Ack 수렴과 완료 확인이 있으면 끝낸다.
-// 만료 뒤에는 표준 이름의 내구 게시만 확인하고 남은 Ack 대기를 생략한다.
+// 만료 뒤에는 내구 게시를 확인하면 남은 Ack 대기만 생략한다.
 func bgSettleDone(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Cursor {
 	b := c.BlueGreen
 	expired := t.Now.Sub(c.OpenedAt) >= t.Options.SwitchTimeout
@@ -991,11 +993,6 @@ func bgSettleDone(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Curs
 	if !all {
 		return c
 	}
-	if expired {
-		c.Exit = ExitTimeout
-		c.Step, c.Since, c.EndedAt = StepDone, stamp(t.Now), stamp(t.Now)
-		return c
-	}
 	// 인스턴스 이름 교체가 다 끝나야 끝낸다. 남은 green 임시 이름이 있는데 끝내면 다음 tick 의 평상시 경로가 그 이름을
 	// reader 로 게시할 수 있고, 그 이름은 곧 사라진다(D-130).
 	if !startNamed(t.Evidence.SourceCurrent, startNames(b.SourceStart)) {
@@ -1004,10 +1001,15 @@ func bgSettleDone(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Curs
 	if !switchCompleted(t, c, d) {
 		return c
 	}
-	for _, g := range groups {
-		if r, ok := b.Published[g]; ok {
-			r.ConvergedGeneration = replay(t, g, r).Generation
-			b.Published[g] = r
+	if expired {
+		// 만료는 Ack 대기만 완화한다. 얻지 못한 Ack 를 수렴으로 꾸미지 않는다.
+		c.Exit = ExitTimeout
+	} else {
+		for _, g := range groups {
+			if r, ok := b.Published[g]; ok {
+				r.ConvergedGeneration = replay(t, g, r).Generation
+				b.Published[g] = r
+			}
 		}
 	}
 	c.Step, c.Since, c.EndedAt = StepDone, stamp(t.Now), stamp(t.Now)
@@ -1032,14 +1034,21 @@ func switchCompleted(t Tick, c *Cursor, d *Decision) bool {
 	return false
 }
 
-// rdsSwitchCompleted 는 after 뒤에 시작한 RDS 성공 회차가 이 배포의 완료를 알렸는지다 — 같은 배포의
-// SWITCHOVER_COMPLETED 이거나 배포 없음(D-107). 다른 배포(E)의 완료는 이 전환의 근거가 아니다(D-133).
-func rdsSwitchCompleted(r *observation.RDSRound, after time.Time, deployment string) bool {
-	if r == nil || !r.StartedAt.After(after) || !r.BlueGreen.Checked {
+// rdsDeploymentCompleted 는 after 뒤에 시작한 RDS 성공 회차가 같은 배포의 SWITCHOVER_COMPLETED 를 답했는지다.
+// 다른 배포(E)의 완료는 이 전환의 근거가 아니다(D-133).
+func rdsDeploymentCompleted(r *observation.RDSRound, after time.Time, deployment string) bool {
+	if r == nil || !r.StartedAt.After(after) || !r.BlueGreen.Checked || !r.BlueGreen.Exists {
 		return false
 	}
-	bg := r.BlueGreen
-	return !bg.Exists || (bg.DeploymentIdentifier == deployment && bg.Status == observation.DeploymentSwitchoverCompleted)
+	return r.BlueGreen.DeploymentIdentifier == deployment &&
+		r.BlueGreen.Status == observation.DeploymentSwitchoverCompleted
+}
+
+// rdsSwitchCompleted 는 Settle 뒤 완료 확인이다 — 같은 배포의 SWITCHOVER_COMPLETED 이거나 배포 없음(D-107).
+// 다른 배포(E)의 완료는 이 전환의 근거가 아니다(D-133).
+func rdsSwitchCompleted(r *observation.RDSRound, after time.Time, deployment string) bool {
+	return rdsDeploymentCompleted(r, after, deployment) ||
+		(r != nil && r.StartedAt.After(after) && r.BlueGreen.Checked && !r.BlueGreen.Exists)
 }
 
 // refreshRDS 는 RDS 회차 하한을 after 로 당긴다. 이미 더 이른 하한이 있으면 그대로 둔다.
@@ -1072,23 +1081,8 @@ func bgRefreshTargetIPs(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor)
 		}
 		prev, ok := b.TargetIPPublished[g]
 		if !ok {
-			// 1차 점프 때 좌표를 만들지 못한 그룹은 좌표가 생긴 tick 에 첫 target-IP Receipt 를 남긴다(5.11b:720).
-			if _, has := b.Published[g]; has {
-				continue
-			}
-			hosts, port, ok := targetIPs(t, g, nil)
-			if !ok {
-				continue
-			}
-			m := readerMode(t.Options)
-			if g.Role == RoleWriter {
-				m = ModeReload
-			}
-			pub := numbered(t, g, Publication{Hosts: hosts, Port: port, Mode: m, ServerTLSMode: TLSRequire})
-			b.TargetIPPublished[g] = receiptOf(pub)
-			if _, held := d.Publish[g]; !held {
-				d.Publish[g] = pub
-			}
+			// 1차 점프 때 좌표를 만들지 못한 그룹은 뒤에 좌표가 생겨도 target IP 를 게시하지 않는다. blue 게시에 두고
+			// Settle 의 표준 이름 게시로 합류시킨다(D-105).
 			continue
 		}
 		if latest, _ := latestReceipt(b, g); latest.Generation != prev.Generation && latest.Mode != ModeResume {
@@ -1219,6 +1213,7 @@ func bgAbort(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Cursor {
 	if b.Published == nil {
 		b.Published = map[PgBouncerGroup]Receipt{}
 	}
+	port := int32(blueSourcePort(t))
 	done := true
 	for _, g := range groups {
 		hosts, ok := blue[g]
@@ -1226,8 +1221,8 @@ func bgAbort(t Tick, groups []PgBouncerGroup, d *Decision, c *Cursor) *Cursor {
 			continue
 		}
 		r, have := b.Published[g]
-		if !have || !sameHosts(r.Hosts, hosts) || r.ServerTLSMode != "" || r.Mode != ModeReload {
-			pub := numbered(t, g, Publication{Hosts: hosts, Port: int32(blueSourcePort(t)), Mode: ModeReload})
+		if !have || !sameHosts(r.Hosts, hosts) || r.Port != port || r.ServerTLSMode != "" || r.Mode != ModeReload {
+			pub := numbered(t, g, Publication{Hosts: hosts, Port: port, Mode: ModeReload})
 			r = receiptOf(pub)
 			b.Published[g] = r
 			d.Publish[g] = pub

@@ -118,11 +118,15 @@ func toSections(m map[string]map[string]string) map[string]pgbouncer.Section {
 
 // renderUserlist 는 사용자 원문 뒤에 manager 의 admin·stats 계정을 더하고 이름순으로 정렬한다.
 // 같은 이름에 다른 password 가 있으면 어느 쪽이 맞는지 정할 근거가 없으므로 실패한다.
+// 이름이나 password 에 개행·CR·NUL 이 있어도 실패한다 — userlist.txt 는 한 줄에 계정 하나이고 그 문자를 적을 escape 가 없다.
 func renderUserlist(s Secrets) ([]byte, error) {
 	entries := make(map[string]string)
 	add := func(name, password string) error {
 		if name == "" {
 			return nil
+		}
+		if strings.ContainsAny(name, "\n\r\x00") || strings.ContainsAny(password, "\n\r\x00") {
+			return fmt.Errorf("userlist: 사용자 %q 의 이름이나 password 에 개행·CR·NUL 이 있다", name)
 		}
 		if existing, ok := entries[name]; ok && existing != password {
 			return fmt.Errorf("userlist: 사용자 %q 의 password 가 둘이다", name)

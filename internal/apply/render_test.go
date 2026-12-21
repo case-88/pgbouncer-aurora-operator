@@ -3,6 +3,7 @@ package apply
 import (
 	"context"
 	"maps"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -84,6 +85,39 @@ func TestDeploymentRender(t *testing.T) {
 	}
 }
 
+func TestDeploymentExcludesDiscoveryCredentials(t *testing.T) {
+	cr := exampleCR(t)
+	// 두 참조가 같은 Secret이어도 user volume이 관측 계정을 노출하면 안 된다.
+	cr.Spec.Secrets.User = cr.Spec.Secrets.Manager
+	in, rejects := Merge(cr)
+	if len(rejects) != 0 {
+		t.Fatal(rejects)
+	}
+	want := map[string]map[string]string{
+		contract.VolumeManagerSecret: {
+			"admin_username": "admin_username", "admin_password": "admin_password",
+			"stats_username": "stats_username", "stats_password": "stats_password",
+		},
+		contract.VolumeUserSecret: {"userlist.txt": "userlist.txt"},
+	}
+	for _, v := range Deployment(in, readerG, "agent:v1").Spec.Template.Spec.Volumes {
+		if v.Secret == nil || v.Secret.SecretName != cr.Spec.Secrets.Manager {
+			continue
+		}
+		got := map[string]string{}
+		for _, item := range v.Secret.Items {
+			got[item.Key] = item.Path
+		}
+		if want[v.Name] == nil || !maps.Equal(got, want[v.Name]) {
+			t.Fatalf("unexpected Secret projection for %s: %v", v.Name, got)
+		}
+		delete(want, v.Name)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing Secret projections: %v", want)
+	}
+}
+
 // ServiceAccount token 은 Agent 두 container 에만 들어가고(A6), Agent 는 operator 가 정한 securityContext 를,
 // PgBouncer container 와 Pod 는 CR 의 securityContext 를 받는다(A7).
 func TestDeploymentRenderSecurity(t *testing.T) {
@@ -152,17 +186,20 @@ func TestAffinityFor(t *testing.T) {
 			{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "a", Operator: corev1.NodeSelectorOpExists}}},
 			{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "b", Operator: corev1.NodeSelectorOpExists}}},
 		}}}}
-	out := AffinityFor(user, "topology.kubernetes.io/zone", "ap-northeast-2a")
+	// 기본값(topology.kubernetes.io/zone)이 아닌 label key 를 준다. spec.pgbouncer.zoneNodeLabel 이 그대로 pin 의 key 가 된다.
+	pin := corev1.NodeSelectorRequirement{Key: "example.com/zone", Operator: corev1.NodeSelectorOpIn, Values: []string{"ap-northeast-2a"}}
+	out := AffinityFor(user, pin.Key, pin.Values[0])
 	for i, term := range out.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms {
-		last := term.MatchExpressions[len(term.MatchExpressions)-1]
-		if len(term.MatchExpressions) != 2 || last.Values[0] != "ap-northeast-2a" {
+		if len(term.MatchExpressions) != 2 || !equality.Semantic.DeepEqual(term.MatchExpressions[1], pin) {
 			t.Fatalf("term %d = %+v", i, term)
 		}
 	}
 	if len(user.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms[0].MatchExpressions) != 1 {
 		t.Fatal("user affinity mutated in place")
 	}
-	if got := AffinityFor(nil, "z", "a"); len(got.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms) != 1 {
+	got := AffinityFor(nil, pin.Key, pin.Values[0])
+	terms := got.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+	if len(terms) != 1 || len(terms[0].MatchExpressions) != 1 || !equality.Semantic.DeepEqual(terms[0].MatchExpressions[0], pin) {
 		t.Fatalf("nil affinity = %+v", got)
 	}
 }
@@ -287,25 +324,45 @@ func TestConvergeWorkloads(t *testing.T) {
 	if err := e.Effects(ctx, in2, control.Decision{Workload: true}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	_ = k8s.Get(ctx, client.ObjectKeyFromObject(&dep), &dep)
-	if dep.Spec.Template.Spec.Containers[0].Ports[0].ContainerPort != 6433 || currentAgentImage(&dep) != "agent:v1" {
-		t.Fatalf("port not converged or image not kept: %+v", dep.Spec.Template.Spec.Containers[0].Ports)
+	// writerPorts 는 writer Deployment 의 container port·기본 readiness probe port 와 writer Service 의 targetPort 다.
+	// 두 객체는 이름이 같다. dep 도 새로 읽은 값으로 바꾼다.
+	writerPorts := func() (container, probe, target int) {
+		t.Helper()
+		key := client.ObjectKeyFromObject(&dep)
+		if err := k8s.Get(ctx, key, &dep); err != nil {
+			t.Fatal(err)
+		}
+		var svc corev1.Service
+		if err := k8s.Get(ctx, key, &svc); err != nil {
+			t.Fatal(err)
+		}
+		pgb := dep.Spec.Template.Spec.Containers[0]
+		return int(pgb.Ports[0].ContainerPort), pgb.ReadinessProbe.TCPSocket.Port.IntValue(), svc.Spec.Ports[0].TargetPort.IntValue()
+	}
+	if c, p, s := writerPorts(); c != 6433 || p != 6433 || s != 6433 || currentAgentImage(&dep) != "agent:v1" {
+		t.Fatalf("listen_port 6433 not converged or image not kept: container=%d probe=%d targetPort=%d image=%s",
+			c, p, s, currentAgentImage(&dep))
 	}
 
 	// 새 그룹에 허가된 image 가 없거나 생성이 보류 중이면 그 그룹만 건너뛰고, 뒤에 오는 writer 는 계속 수렴한다.
+	// tick 마다 listen_port 를 바꿔, 그 tick 이 writer 를 수렴시켰는지 따로 본다.
 	cr3 := cr.DeepCopy()
 	cr3.Spec.PgBouncer.AdditionalReaders = map[string]v1alpha1.AdditionalReaderSpec{"analytics": {}}
-	cr3.Spec.PgBouncer.Config.PgBouncer["listen_port"] = "6434"
-	in3, rj := Merge(cr3)
-	if len(rj) != 0 {
-		t.Fatal(rj)
-	}
 	analytics := client.ObjectKey{Namespace: cr.Namespace, Name: cr.Name + "-reader-analytics"}
-	for _, d := range []control.Decision{
-		{Workload: true},
-		{Workload: true, HoldGroupCreate: true, AgentImage: map[control.PgBouncerGroup]string{{Role: control.RoleReader, Name: "analytics"}: "agent:v1"}},
+	for _, tick := range []struct {
+		port int
+		d    control.Decision
+	}{
+		{6434, control.Decision{Workload: true}},
+		{6435, control.Decision{Workload: true, HoldGroupCreate: true,
+			AgentImage: map[control.PgBouncerGroup]string{{Role: control.RoleReader, Name: "analytics"}: "agent:v1"}}},
 	} {
-		if err := e.Effects(ctx, in3, d, nil, nil); err != nil {
+		cr3.Spec.PgBouncer.Config.PgBouncer["listen_port"] = strconv.Itoa(tick.port)
+		in3, rj := Merge(cr3)
+		if len(rj) != 0 {
+			t.Fatal(rj)
+		}
+		if err := e.Effects(ctx, in3, tick.d, nil, nil); err != nil {
 			t.Fatalf("a skipped new group must not fail the tick: %v", err)
 		}
 		if err := k8s.Get(ctx, analytics, &appsv1.Deployment{}); !apierrors.IsNotFound(err) {
@@ -314,10 +371,10 @@ func TestConvergeWorkloads(t *testing.T) {
 		if err := k8s.Get(ctx, analytics, &corev1.Service{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("new group service created: %v", err)
 		}
-	}
-	_ = k8s.Get(ctx, client.ObjectKeyFromObject(&dep), &dep)
-	if dep.Spec.Template.Spec.Containers[0].Ports[0].ContainerPort != 6434 {
-		t.Fatal("the writer after a skipped group must still converge")
+		if c, p, s := writerPorts(); c != tick.port || p != tick.port || s != tick.port {
+			t.Fatalf("listen_port %d: the writer after a skipped group must still converge: container=%d probe=%d targetPort=%d",
+				tick.port, c, p, s)
+		}
 	}
 }
 
@@ -476,25 +533,95 @@ func TestServiceKeepsWebhookLoadBalancerClass(t *testing.T) {
 	cr := createCR(t)
 	cr.Spec.Services.Writer.Type = corev1.ServiceTypeLoadBalancer
 	in, _ := Merge(cr)
-	e := Executor{Client: k8s, Clock: observation.RealClock{}}
-	want := Service(in, writerG)
-	created := want.DeepCopy()
+	// resourceVersion 은 no-op Update 를 잡지 못하므로 Update 호출 자체를 센다.
+	updates := 0
+	e := Executor{Client: interceptor.NewClient(k8s, interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
+			updates++
+			return c.Update(ctx, o, opts...)
+		},
+	}), Clock: observation.RealClock{}}
+	created := Service(in, writerG)
 	created.Spec.LoadBalancerClass = ptr.To("service.k8s.aws/nlb")
 	created.OwnerReferences = []metav1.OwnerReference{OwnerRef(cr)}
 	if err := k8s.Create(ctx, created); err != nil {
 		t.Fatal(err)
 	}
-	rv := created.ResourceVersion
+	class := func() string {
+		t.Helper()
+		var got corev1.Service
+		if err := k8s.Get(ctx, client.ObjectKeyFromObject(created), &got); err != nil {
+			t.Fatal(err)
+		}
+		return ptr.Deref(got.Spec.LoadBalancerClass, "")
+	}
 	for i := 0; i < 2; i++ {
 		if err := e.upsertService(ctx, cr, Service(in, writerG)); err != nil {
 			t.Fatalf("tick %d: %v", i, err)
 		}
 	}
-	var got corev1.Service
-	if err := k8s.Get(ctx, client.ObjectKeyFromObject(created), &got); err != nil {
-		t.Fatal(err)
+	if updates != 0 || class() != "service.k8s.aws/nlb" {
+		t.Fatalf("service rewritten while the CR leaves loadBalancerClass empty: updates=%d class=%q", updates, class())
 	}
-	if got.ResourceVersion != rv || got.Spec.LoadBalancerClass == nil || *got.Spec.LoadBalancerClass != "service.k8s.aws/nlb" {
-		t.Fatalf("service rewritten: rv %s -> %s class=%v", rv, got.ResourceVersion, got.Spec.LoadBalancerClass)
+
+	// CR 이 다른 class 를 적으면 서버 값으로 덮어 감추지 않는다. 그대로 Update 해 API server 의 거부를 드러낸다.
+	cr.Spec.Services.Writer.LoadBalancerClass = ptr.To("example.com/other")
+	in, _ = Merge(cr)
+	err := e.upsertService(ctx, cr, Service(in, writerG))
+	if !apierrors.IsInvalid(err) || updates != 1 || class() != "service.k8s.aws/nlb" {
+		t.Fatalf("an explicit loadBalancerClass change must surface the rejection: err=%v updates=%d class=%q", err, updates, class())
+	}
+}
+
+// sessionAffinityConfig 는 API server 가 채우거나 지운다(ClientIP 의 기본 timeoutSeconds 10800, None 이면 삭제).
+// 렌더가 같은 규칙으로 채워야 CR 에서 지운 값이 기본값으로 돌아가고, 같은 입력의 다음 tick 이 쓰지 않는다.
+func TestServiceSessionAffinityConfigConverges(t *testing.T) {
+	ctx := context.Background()
+	cr := createCR(t)
+	updates := 0
+	e := Executor{Client: interceptor.NewClient(k8s, interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, o client.Object, opts ...client.UpdateOption) error {
+			updates++
+			return c.Update(ctx, o, opts...)
+		},
+	}), Clock: observation.RealClock{}}
+	timeout := func(s int32) *corev1.SessionAffinityConfig {
+		return &corev1.SessionAffinityConfig{ClientIP: &corev1.ClientIPConfig{TimeoutSeconds: ptr.To(s)}}
+	}
+	steps := []struct {
+		name     string
+		affinity corev1.ServiceAffinity
+		config   *corev1.SessionAffinityConfig
+		want     *corev1.SessionAffinityConfig // API server 에 남아야 하는 값
+	}{
+		{"explicit timeout", corev1.ServiceAffinityClientIP, timeout(300), timeout(300)},
+		{"config removed", corev1.ServiceAffinityClientIP, nil, timeout(corev1.DefaultClientIPServiceAffinitySeconds)},
+		{"timeout omitted", corev1.ServiceAffinityClientIP, &corev1.SessionAffinityConfig{ClientIP: &corev1.ClientIPConfig{}},
+			timeout(corev1.DefaultClientIPServiceAffinitySeconds)},
+		{"config without affinity", "", timeout(300), nil},
+	}
+	for _, s := range steps {
+		cr.Spec.Services.Writer.SessionAffinity, cr.Spec.Services.Writer.SessionAffinityConfig = s.affinity, s.config
+		in, rejects := Merge(cr)
+		if len(rejects) != 0 {
+			t.Fatal(rejects)
+		}
+		if err := e.upsertService(ctx, cr, Service(in, writerG)); err != nil {
+			t.Fatalf("%s: %v", s.name, err)
+		}
+		var got corev1.Service
+		if err := k8s.Get(ctx, client.ObjectKey{Namespace: cr.Namespace, Name: cr.Name + "-writer"}, &got); err != nil {
+			t.Fatal(err)
+		}
+		if !equality.Semantic.DeepEqual(got.Spec.SessionAffinityConfig, s.want) {
+			t.Fatalf("%s: sessionAffinityConfig = %+v, want %+v", s.name, got.Spec.SessionAffinityConfig, s.want)
+		}
+		updates = 0
+		if err := e.upsertService(ctx, cr, Service(in, writerG)); err != nil {
+			t.Fatalf("%s: second tick: %v", s.name, err)
+		}
+		if updates != 0 {
+			t.Fatalf("%s: the same input wrote %d updates on the next tick", s.name, updates)
+		}
 	}
 }

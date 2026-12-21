@@ -45,6 +45,8 @@
               "type": "object",
               "additionalProperties": false,
               "properties": {
+                "discovery_username": { "type": "string" },
+                "discovery_password": { "type": "string" },
                 "admin_username": { "type": "string" },
                 "admin_password": { "type": "string" },
                 "stats_username": { "type": "string" },
@@ -55,6 +57,8 @@
               "type": "object",
               "additionalProperties": false,
               "properties": {
+                "discovery_username": { "$ref": "#/definitions/remoteRef" },
+                "discovery_password": { "$ref": "#/definitions/remoteRef" },
                 "admin_username": { "$ref": "#/definitions/remoteRef" },
                 "admin_password": { "$ref": "#/definitions/remoteRef" },
                 "stats_username": { "$ref": "#/definitions/remoteRef" },

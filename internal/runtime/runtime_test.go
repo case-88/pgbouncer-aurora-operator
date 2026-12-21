@@ -147,43 +147,147 @@ func TestStatusRoundTrip(t *testing.T) {
 	}
 }
 
+func TestReaderTrafficStatusThroughAPIServer(t *testing.T) {
+	ctx := t.Context()
+	cr := exampleCR(t)
+	cr.Namespace = newNamespace(t, ctx, "runtime-traffic")
+	if err := k8s.Create(ctx, cr); err != nil {
+		t.Fatal(err)
+	}
+	for _, enabled := range []bool{true, false, true} {
+		cr.Status.Report = reportToStatus(control.Report{Groups: map[string]control.GroupReport{
+			"reader-az": {Role: control.RoleReader, Name: "az", Traffic: enabled},
+			"writer":    {Role: control.RoleWriter},
+		}})
+		if err := k8s.Status().Update(ctx, cr); err != nil {
+			t.Fatal(err)
+		}
+		var got v1alpha1.PgBouncerAurora
+		if err := k8s.Get(ctx, client.ObjectKeyFromObject(cr), &got); err != nil {
+			t.Fatal(err)
+		}
+		groups := got.Status.Report.Groups
+		if v := groups["reader-az"].Traffic; v == nil || *v != enabled {
+			t.Fatalf("reader traffic missing or wrong, want %t", enabled)
+		}
+		if groups["writer"].Traffic != nil {
+			t.Fatal("writer must not report a reader traffic gate")
+		}
+	}
+}
+
 func TestConditionMessageTruncated(t *testing.T) {
 	long := strings.Repeat("가", maxConditionMessage) // 3바이트 문자라 바이트 수가 상한을 넘는다
 	st, trimmed := toStatus(control.StatusOut{Conditions: []control.Condition{{Type: "SpecValid", Reason: "Rejected", Message: long}}},
 		nil, nil, v1alpha1.PgBouncerAuroraStatus{}, 1, time.Unix(0, 0))
 	msg := st.Conditions[0].Message
-	if len(msg) > maxConditionMessage || !strings.HasPrefix(long, msg) || len(trimmed) != 1 {
-		t.Fatalf("len=%d trimmed=%v", len(msg), trimmed)
+	// 상한 32768바이트 안의 마지막 rune 경계는 32766바이트(10922자)다. 바이트 위치로 자르면 마지막 문자가 깨진다.
+	want := strings.Repeat("가", maxConditionMessage/3)
+	if msg != want || len(trimmed) != 1 || trimmed[0] != "SpecValid" {
+		t.Fatalf("len=%d want=%d trimmed=%v", len(msg), len(want), trimmed)
 	}
 }
 
 func TestCutoverOtherContractKeepsRaw(t *testing.T) {
+	raw := fmt.Sprintf(`{"contractVersion":%d}`, contract.Version+1)
 	prev := v1alpha1.PgBouncerAuroraStatus{Collect: &v1alpha1.CollectStatus{AgentRollout: &v1alpha1.AgentRollout{
-		ApprovalID: "a1", TargetContract: contract.Version + 1, CutoverDesired: map[string]string{"writer": `{"contractVersion":2}`},
+		ApprovalID: "a1", TargetContract: contract.Version + 1, CutoverDesired: map[string]string{"writer": raw},
 	}}}
 	_, col := fromStatus(prev)
 	if col.AgentRollout.CutoverDesired != nil {
 		t.Fatal("other-contract cutover must not be decoded")
 	}
 	st, _ := toStatus(control.StatusOut{Collect: col}, nil, nil, prev, 1, time.Unix(0, 0))
-	if got := st.Collect.AgentRollout.CutoverDesired["writer"]; got != `{"contractVersion":2}` {
+	if got := st.Collect.AgentRollout.CutoverDesired["writer"]; got != raw {
 		t.Fatalf("raw cutover = %q", got)
+	}
+}
+
+func TestCutoverRemainsFrozenAcrossManagerChange(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		target int32
+		raw    string
+	}{
+		{"foreign", contract.Version + 1, fmt.Sprintf(`{"contractVersion":%d,"future":true}`, contract.Version+1)},
+		{"unreadable", contract.Version, `{"broken":`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &v1alpha1.AgentRollout{
+				ApprovalID: "a1", Policy: "rollout", Image: "agent:approved", TargetContract: tc.target,
+				CutoverDesired: map[string]string{"writer": tc.raw},
+			}
+			st := v1alpha1.PgBouncerAuroraStatus{Collect: &v1alpha1.CollectStatus{AgentRollout: r}}
+			for _, policy := range []control.UpgradePolicy{control.UpgradeRollout, control.UpgradeNone} {
+				_, col := fromStatus(st)
+				d := control.Decide(control.Snapshot{
+					Now: time.Unix(1, 0), Collect: col, ContractVersion: contract.Version,
+					Options:    control.Options{UpgradePolicy: policy, AgentImage: "agent:other"},
+					Kubernetes: &control.KubernetesFacts{},
+				})
+				st, _ = toStatus(d.Status, d.Gate.Reasons, nil, st, 1, time.Unix(1, 0))
+				if st.Collect == nil || !reflect.DeepEqual(st.Collect.AgentRollout, r) {
+					t.Fatalf("policy %s lost the frozen target", policy)
+				}
+				if d.Workload || len(d.AgentImage)+len(d.Publish)+len(d.Cutover)+len(d.Reclaim) != 0 || d.Gate.State == control.GateOpen {
+					t.Fatalf("policy %s advanced a frozen rollout: %+v", policy, d.Gate)
+				}
+			}
+		})
 	}
 }
 
 // --- readKubernetes ---
 
-type failingReader struct{ client.Reader }
-
-func (failingReader) List(context.Context, client.ObjectList, ...client.ListOption) error {
-	return errors.New("cache not synced")
+// listFailing 은 fail 이 고른 종류의 List 만 실패시키고 나머지는 그대로 읽는다.
+type listFailing struct {
+	client.Reader
+	fail func(client.ObjectList) bool
 }
 
+func (r listFailing) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if r.fail(list) {
+		return errors.New("cache not synced")
+	}
+	return r.Reader.List(ctx, list, opts...)
+}
+
+// ConfigMap·Deployment·ReplicaSet·Pod 중 어느 List 가 실패해도 nil 이다.
 func TestReadKubernetesFailureIsNil(t *testing.T) {
+	ctx := context.Background()
+	ns := newNamespace(t, ctx, "runtime-listfail")
 	cr := exampleCR(t)
+	cr.Namespace = ns
+	if err := k8s.Create(ctx, cr); err != nil {
+		t.Fatal(err)
+	}
 	in, _ := apply.Merge(cr)
-	if f := readKubernetes(context.Background(), failingReader{}, cr, in); f != nil {
-		t.Fatalf("a failed List must yield nil, got %+v", f)
+	// ReplicaSet List 는 이 CR 이 소유한 Deployment 가 있어야 불린다.
+	dep := apply.Deployment(in, control.PgBouncerGroup{Role: control.RoleWriter}, "agent:v1")
+	dep.OwnerReferences = []metav1.OwnerReference{apply.OwnerRef(cr)}
+	if err := k8s.Create(ctx, dep); err != nil {
+		t.Fatal(err)
+	}
+	if f := readKubernetes(ctx, listFailing{Reader: k8s, fail: func(client.ObjectList) bool { return false }}, cr, in, nil); f == nil {
+		t.Fatal("fixture must be readable when no List fails")
+	}
+	for _, kind := range []client.ObjectList{&corev1.ConfigMapList{}, &appsv1.DeploymentList{}, &appsv1.ReplicaSetList{}, &corev1.PodList{}} {
+		want := reflect.TypeOf(kind)
+		called := false
+		r := listFailing{Reader: k8s, fail: func(l client.ObjectList) bool {
+			if reflect.TypeOf(l) != want {
+				return false
+			}
+			called = true
+			return true
+		}}
+		f := readKubernetes(ctx, r, cr, in, nil)
+		if !called {
+			t.Errorf("%s List was not called; the fixture no longer reaches it", want.Elem().Name())
+		}
+		if f != nil {
+			t.Errorf("a failed %s List must yield nil, got %+v", want.Elem().Name(), f)
+		}
 	}
 }
 
@@ -217,6 +321,42 @@ func (noResolver) LookupHost(ctx context.Context, _ string) ([]string, error) {
 	return nil, ctx.Err()
 }
 
+func TestDiscoveryCredentials(t *testing.T) {
+	ctx := t.Context()
+	cr := exampleCR(t)
+	cr.Namespace = newNamespace(t, ctx, "runtime-credentials")
+	a := &actor{m: &Manager{deps: Deps{Client: k8s}}}
+	s := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: cr.Namespace, Name: cr.Spec.Secrets.Manager},
+		Data: map[string][]byte{
+			"admin_username": []byte("console"), "admin_password": []byte("console-password"),
+			"stats_username": []byte("stats"), "stats_password": []byte("stats-password"),
+		},
+	}
+	if err := k8s.Create(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want observation.Credentials, wantErr error) {
+		t.Helper()
+		got, err := a.credentials(ctx, cr)
+		if !errors.Is(err, wantErr) || got != want {
+			t.Fatalf("unexpected Aurora credentials or error: %v (want error %v)", err, wantErr)
+		}
+	}
+	check(observation.Credentials{}, errNoCredentials)
+	for _, pair := range [][2]string{{"observer", ""}, {"", "db-password"}, {"observer", "db-password"}, {"observer", "rotated"}} {
+		s.Data["discovery_username"], s.Data["discovery_password"] = []byte(pair[0]), []byte(pair[1])
+		if err := k8s.Update(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+		if pair[0] == "" || pair[1] == "" {
+			check(observation.Credentials{}, errNoCredentials)
+		} else {
+			check(observation.Credentials{Username: pair[0], Password: pair[1]}, nil)
+		}
+	}
+}
+
 func TestManagerTick(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -228,7 +368,7 @@ func TestManagerTick(t *testing.T) {
 	cr := exampleCR(t)
 	cr.Namespace = ns
 	if err := k8s.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: cr.Spec.Secrets.Manager},
-		Data: map[string][]byte{"admin_username": []byte("u"), "admin_password": []byte("p")}}); err != nil {
+		Data: map[string][]byte{"discovery_username": []byte("u"), "discovery_password": []byte("p")}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := k8s.Create(ctx, cr); err != nil {
@@ -374,7 +514,11 @@ func TestReadKubernetesFacts(t *testing.T) {
 	mk(contract.ConfigMapName(cr.Name, "reader"), reader, stranger, map[string]string{contract.CurrentKey: string(raw)}, nil)
 	mk(contract.ConfigMapName(cr.Name, "reader-gone"), gone, mine, map[string]string{contract.CurrentKey: "{broken"}, nil)
 
-	f := readKubernetes(ctx, k8s, cr, in)
+	current := make(map[control.PgBouncerGroup]string)
+	f := readKubernetes(ctx, k8s, cr, in, current)
+	if len(current) != 1 || current[writer] != string(raw) {
+		t.Fatal("only the owned, decodable current key belongs in the cutover snapshot")
+	}
 	if f == nil {
 		t.Fatal("facts = nil")
 	}
@@ -383,7 +527,7 @@ func TestReadKubernetesFacts(t *testing.T) {
 		!w.Current.PublishedAt.Equal(time.Date(2026, 3, 1, 0, 0, 0, 500_000_000, time.UTC)) {
 		t.Fatalf("writer facts = %+v", w)
 	}
-	if r, ok := w.Retained[contract.Version+1]; !ok || !r.PublishedAt.IsZero() || len(w.Retained) != 1 {
+	if _, ok := w.Retained[contract.Version+1]; !ok || len(w.Retained) != 1 {
 		t.Fatalf("retained = %+v", w.Retained)
 	}
 	if w.Current.SettingsDigest == "" || f.Groups[writer].SpecSettingsDigest != w.Current.SettingsDigest {
@@ -450,18 +594,18 @@ func TestReadWorkloadFacts(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	mkPod("p-ok", newRS, `{"contractVersion":1,"appliedGeneration":4,"selfResumed":true}`)
-	mkPod("p-version", newRS, `{"contractVersion":2,"appliedGeneration":9,"selfResumed":false,"extra":1}`)
+	mkPod("p-ok", newRS, `{"contractVersion":2,"appliedGeneration":4,"selfResumed":true}`)
+	mkPod("p-version", newRS, `{"contractVersion":3,"appliedGeneration":9,"selfResumed":false,"extra":1}`)
 	mkPod("p-broken", oldRS, `{not json`)
 	mkPod("p-absent", oldRS, "")
 
-	f := readKubernetes(ctx, k8s, cr, in)
+	f := readKubernetes(ctx, k8s, cr, in, nil)
 	if f == nil {
 		t.Fatal("facts = nil")
 	}
 	gf := f.Groups[writer]
 	df := gf.Deployment
-	if df == nil || df.AgentImage != "docker.io/library/agent:v1" || df.AgentInitImage != "docker.io/library/agent:v1" || df.LatestRevision != "bbb" || df.OldRevisionDesired != 1 {
+	if df == nil || df.AgentImage != "docker.io/library/agent:v1" || df.AgentInitImage != "docker.io/library/agent:v1" || df.OldRevisionDesired != 1 {
 		t.Fatalf("deployment facts = %+v", df)
 	}
 	if df.AgentConfigHash == "" || gf.SpecAgentConfigHash != df.AgentConfigHash {
@@ -470,7 +614,7 @@ func TestReadWorkloadFacts(t *testing.T) {
 	states := map[string]control.AckState{}
 	for _, p := range gf.Pods {
 		states[p.Name] = p.AckState
-		if p.Name == "p-ok" && (p.AckGeneration != 4 || !p.SelfResumed || p.Revision != "bbb") {
+		if p.Name == "p-ok" && (p.AckGeneration != 4 || !p.SelfResumed) {
 			t.Fatalf("p-ok = %+v", p)
 		}
 	}
@@ -482,6 +626,82 @@ func TestReadWorkloadFacts(t *testing.T) {
 		if states[n] != s {
 			t.Errorf("%s: ack state %s, want %s", n, states[n], s)
 		}
+	}
+}
+
+// 종료 중인 Pod 에 남은 image pull 대기 상태는 그룹의 ImagePullFailing 이 아니다. 살아 있는 Pod 의 것만 센다.
+func TestImagePullFailingIgnoresTerminatingPod(t *testing.T) {
+	ctx := context.Background()
+	ns := newNamespace(t, ctx, "runtime-pull")
+	cr := exampleCR(t)
+	cr.Namespace = ns
+	if err := k8s.Create(ctx, cr); err != nil {
+		t.Fatal(err)
+	}
+	in, _ := apply.Merge(cr)
+	writer := control.PgBouncerGroup{Role: control.RoleWriter}
+	dep := apply.Deployment(in, writer, "agent:v1")
+	dep.OwnerReferences = []metav1.OwnerReference{apply.OwnerRef(cr)}
+	if err := k8s.Create(ctx, dep); err != nil {
+		t.Fatal(err)
+	}
+	ctrl := true
+	replicas := int32(1)
+	rsLabels := apply.SelectorLabels(cr.Name, writer)
+	rsLabels[appsv1.DefaultDeploymentUniqueLabelKey] = "aaa"
+	rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "w-rs", Namespace: ns, Labels: rsLabels,
+		Annotations:     map[string]string{"deployment.kubernetes.io/revision": "1"},
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: dep.Name, UID: dep.UID, Controller: &ctrl}}},
+		Spec: appsv1.ReplicaSetSpec{Replicas: &replicas, Selector: &metav1.LabelSelector{MatchLabels: rsLabels},
+			Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: rsLabels}, Spec: dep.Spec.Template.Spec}}}
+	if err := k8s.Create(ctx, rs); err != nil {
+		t.Fatal(err)
+	}
+	mkPullFailing := func(name string, finalizers []string) *corev1.Pod {
+		t.Helper()
+		labels := apply.TemplateLabels(cr.Name, writer, false)
+		labels[appsv1.DefaultDeploymentUniqueLabelKey] = "aaa"
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: labels, Finalizers: finalizers,
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: &ctrl}}},
+			Spec: dep.Spec.Template.Spec}
+		if err := k8s.Create(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+		p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: contract.ContainerAgent,
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}}}
+		if err := k8s.Status().Update(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	// finalizer 가 있어 Delete 뒤에도 deletionTimestamp 를 단 채 남는다(도달할 수 없는 노드에 남은 종료 중 Pod 와 같다).
+	terminating := mkPullFailing("p-terminating", []string{"runtime.test/hold"})
+	if err := k8s.Delete(ctx, terminating); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		var p corev1.Pod
+		if err := k8s.Get(ctx, client.ObjectKeyFromObject(terminating), &p); err != nil {
+			return
+		}
+		p.Finalizers = nil
+		_ = k8s.Update(ctx, &p)
+	})
+	f := readKubernetes(ctx, k8s, cr, in, nil)
+	if f == nil || f.Groups[writer].Deployment == nil {
+		t.Fatalf("facts = %+v", f)
+	}
+	if pods := f.Groups[writer].Pods; len(pods) != 1 || !pods[0].Deleting {
+		t.Fatalf("fixture must hold one terminating pod: %+v", pods)
+	}
+	if f.Groups[writer].Deployment.ImagePullFailing {
+		t.Fatal("the stale image pull state of a terminating pod must not mark the group as image pull failing")
+	}
+	// 살아 있는 Pod 의 image pull 실패는 그대로 센다.
+	mkPullFailing("p-live", nil)
+	f = readKubernetes(ctx, k8s, cr, in, nil)
+	if f == nil || f.Groups[writer].Deployment == nil || !f.Groups[writer].Deployment.ImagePullFailing {
+		t.Fatalf("a live pod waiting on its image must mark the group as image pull failing: %+v", f)
 	}
 }
 
@@ -521,6 +741,97 @@ func TestCutoverMatchesCurrent(t *testing.T) {
 	cr.Status.Collect.AgentRollout.TargetContract = contract.Version + 1
 	if cutoverMatches(cr, g, &corev1.ConfigMap{Data: map[string]string{contract.CurrentKey: string(fixed)}}) {
 		t.Fatal("a different target contract must not match")
+	}
+}
+
+// 닫힌 그룹의 게시(빈 목록)는 깨진 key 가 아니다. 쓴 그대로 다시 읽혀야 다음 tick 이 같은 세대로 본다.
+func TestClosedGroupPublicationReadsBack(t *testing.T) {
+	cr := exampleCR(t)
+	cr.Spec.PgBouncer.AdditionalReaders = map[string]v1alpha1.AdditionalReaderSpec{"az": {}}
+	in, rejects := apply.Merge(cr)
+	if len(rejects) != 0 {
+		t.Fatal(rejects)
+	}
+	g := control.PgBouncerGroup{Role: control.RoleReader, Name: "az"}
+	d, err := apply.Desired(in, g, control.Publication{ContractVersion: contract.Version, Port: 5432, Mode: control.ModeReload}, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := contract.Encode(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	facts, digest := configMapFacts(&corev1.ConfigMap{Data: map[string]string{contract.CurrentKey: string(raw)}}, in, g)
+	cur := facts.Current
+	if cur == nil || cur.Broken || len(cur.Hosts) != 0 || cur.Generation != 4 || cur.Port != 5432 || cur.SettingsDigest != digest {
+		t.Fatalf("closed publication read back as %+v (spec digest %q)", cur, digest)
+	}
+}
+
+func TestCutoverFreezesPublishedSettings(t *testing.T) {
+	cr := exampleCR(t)
+	in, rejects := apply.Merge(cr)
+	if len(rejects) != 0 {
+		t.Fatal(rejects)
+	}
+	g := control.PgBouncerGroup{Role: control.RoleWriter}
+	old := contract.Desired{
+		ContractVersion: contract.Version, DesiredGeneration: 7, Role: contract.RoleWriter, Group: g.String(),
+		BackendHosts: []string{"db.example.org"}, BackendPort: 5432, ApplyMode: contract.ApplyReload,
+		Settings:  map[string]string{"pool_mode": "session"},
+		Databases: map[string]map[string]string{"orders": {"dbname": "previous"}},
+		Users:     map[string]map[string]string{"app": {"pool_size": "4"}},
+	}
+	raw, err := contract.Encode(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm := &corev1.ConfigMap{Data: map[string]string{contract.CurrentKey: string(raw)}}
+	facts, digest := configMapFacts(cm, in, g)
+	if facts.Current.SettingsDigest == digest {
+		t.Fatal("expected a pending spec change")
+	}
+	s := control.Snapshot{
+		Now: time.Unix(1, 0), ContractVersion: contract.Version,
+		Options: control.Options{UpgradePolicy: control.UpgradeRollout},
+		Collect: control.Collect{AgentRollout: &control.AgentRollout{
+			ApprovalID: "a1", TargetContract: contract.Version, Image: "agent:next", Policy: control.UpgradeRollout,
+		}},
+		Kubernetes: &control.KubernetesFacts{Groups: map[control.PgBouncerGroup]control.GroupFacts{
+			g: {Deployment: &control.DeploymentFacts{}, ConfigMap: facts, SpecSettingsDigest: digest,
+				Pods: []control.PodFacts{{AckState: control.AckBroken}}},
+		}},
+	}
+	d := control.Decide(s)
+	current := map[control.PgBouncerGroup]string{g: cm.Data[contract.CurrentKey]}
+	fixed, err := fixCutover(in, d.Status.Collect.AgentRollout, cr.Status, current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cr.Status, _ = toStatus(d.Status, d.Gate.Reasons, fixed, cr.Status, 1, s.Now)
+	if !cutoverMatches(cr, g, cm) || string(fixed[g]) != string(raw) {
+		t.Fatal("cutover differs from published generation 7")
+	}
+	_, s.Collect = fromStatus(cr.Status)
+	gf := s.Kubernetes.Groups[g]
+	gf.CutoverMatchesCurrent = cutoverMatches(cr, g, cm)
+	s.Kubernetes.Groups[g] = gf
+	if next := control.Decide(s); next.AgentImage[g] != "agent:next" {
+		t.Fatalf("approved image did not advance: %v", next.Gate)
+	}
+	old.Users["app"]["pool_size"] = "8"
+	changed, err := contract.Encode(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm.Data[contract.CurrentKey] = string(changed)
+	current[g] = string(changed)
+	replayed, err := fixCutover(in, s.Collect.AgentRollout, cr.Status, current)
+	if err != nil || string(replayed[g]) != string(raw) {
+		t.Fatalf("restarted manager replaced the approved payload: %v", err)
+	}
+	if cutoverMatches(cr, g, cm) {
+		t.Fatal("a same-generation change after approval must still conflict")
 	}
 }
 
@@ -726,5 +1037,30 @@ func TestLastObservedHeldWhileReportUnchanged(t *testing.T) {
 	beat, _ := toStatus(out, nil, nil, first, 1, t0.Add(reportHeartbeat))
 	if !beat.Report.LastObserved.Time.Equal(t0.Add(reportHeartbeat)) {
 		t.Fatalf("the heartbeat must refresh the time: %v", beat.Report.LastObserved)
+	}
+}
+
+// source lane 의 slot 이 다시 만들어지면(자격·대상 변경) generation 번호가 처음부터 다시 센다. 번호가 직전에 본 것과
+// 같아도 관측 시각이 다르면 다른 generation 이므로 FirstSeen 을 갱신한다.
+func TestFirstSeenFollowsRecreatedDiscoverySlot(t *testing.T) {
+	a := newActor(&Manager{}, observation.CRKey{Name: "x"})
+	t0 := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	first := func(at time.Time, readers ...string) map[observation.Lane]observation.Discovery {
+		return map[observation.Lane]observation.Discovery{observation.LaneSource: {Current: &observation.Generation{
+			Number: 1, ObservedAt: at, Source: observation.GenerationLive,
+			Topology: observation.Topology{Writer: "w", Readers: readers},
+		}}}
+	}
+	a.updateFirstSeen(first(t0, "r1"))
+	// 새 slot 의 첫 성공이다. 번호는 옛 slot 의 것과 같은 1 이고 r1 이 빠지고 r2 가 들어왔다.
+	a.updateFirstSeen(first(t0.Add(time.Minute), "r2"))
+	if _, ok := a.firstSeen["r1"]; ok {
+		t.Fatalf("a member gone in the new generation stayed: %v", a.firstSeen)
+	}
+	if got, ok := a.firstSeen["r2"]; !ok || !got.Equal(t0.Add(time.Minute)) {
+		t.Fatalf("a member new in the new generation was not recorded: %v", a.firstSeen)
+	}
+	if got := a.firstSeen["w"]; !got.Equal(t0) {
+		t.Fatalf("a member seen in both generations lost its first time: %v", a.firstSeen)
 	}
 }

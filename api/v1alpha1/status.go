@@ -173,7 +173,7 @@ type GroupReport struct {
 	Name          string   `json:"name,omitempty"`
 	Zone          string   `json:"zone,omitempty"`
 	Hosts         []string `json:"hosts,omitempty"`
-	Traffic       bool     `json:"traffic,omitempty"`
+	Traffic       *bool    `json:"traffic,omitempty"`
 	TrafficReason string   `json:"trafficReason,omitempty"`
 	Deployment    string   `json:"deployment,omitempty"`
 	Service       string   `json:"service,omitempty"`

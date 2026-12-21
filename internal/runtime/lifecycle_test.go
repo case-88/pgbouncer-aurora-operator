@@ -70,40 +70,50 @@ func TestGateReasonsReported(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := record.NewFakeRecorder(100)
-	m := testManager(k8s, clocktest.New(time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)), blockingDialer{}, rec)
+	clock := clocktest.New(time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC))
+	m := testManager(k8s, clock, blockingDialer{}, rec)
 	m.deps.Options.WatchNamespace = ns
-	done := make(chan error, 1)
-	go func() { done <- m.Start(ctx) }()
+	// tick 을 직접 부른다. Start 를 거치면 tick 이 다른 goroutine 에서 돌아, 끝났는지를 기다린 시간으로만 짐작하게 된다.
+	a := newActor(m, observation.CRKey{Namespace: ns, Name: cr.Name})
+	defer a.cleanup(ctx)
+	tick := func() *v1alpha1.ReportStatus {
+		t.Helper()
+		if _, stop := a.tick(ctx); stop {
+			t.Fatal("tick stopped the actor")
+		}
+		var got v1alpha1.PgBouncerAurora
+		if err := k8s.Get(ctx, client.ObjectKeyFromObject(cr), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Report == nil || got.Status.Report.LastObserved == nil {
+			t.Fatalf("status not committed: %+v", got.Status)
+		}
+		return got.Status.Report
+	}
 
-	var got v1alpha1.PgBouncerAurora
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		_ = k8s.Get(ctx, client.ObjectKeyFromObject(cr), &got)
-		if r := got.Status.Report; r != nil && len(r.GateReasons) > 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("gate reasons not committed: %+v", got.Status.Report)
-		}
+	first := tick()
+	if !slices.ContainsFunc(first.GateReasons, func(s string) bool { return strings.HasPrefix(s, "first deployment not created") }) {
+		t.Fatalf("gateReasons = %q", first.GateReasons)
 	}
-	if !slices.ContainsFunc(got.Status.Report.GateReasons, func(s string) bool { return strings.HasPrefix(s, "first deployment not created") }) {
-		t.Fatalf("gateReasons = %q", got.Status.Report.GateReasons)
+	if n := drainGateEvents(t, rec); n != 1 {
+		t.Fatalf("the first reasons produced %d GateReasons events, want 1", n)
 	}
-	// 승인 edge 처리로 이유가 한 번 더 바뀔 수 있다. 자리 잡은 뒤에는 같은 이유의 tick 이 event 를 더 만들지 않아야 한다.
-	time.Sleep(300 * time.Millisecond)
-	if n := drainGateEvents(t, rec); n == 0 {
-		t.Fatal("no GateReasons event for the first reasons")
-	}
-	key := observation.CRKey{Namespace: ns, Name: cr.Name}
+	// 같은 이유의 tick 은 event 를 더 만들지 않는다. tick 마다 시계를 heartbeat 만큼 옮겨 lastObserved 를 바꾼다 —
+	// status 가 달라져 커밋 뒤 event 판정까지 가는 tick 이고, lastObserved 가 옮겨 갔으면 그 커밋이 실제로 있었다.
+	prev := first
 	for range 3 {
-		m.Notify(key)
-		time.Sleep(50 * time.Millisecond)
+		clock.Advance(reportHeartbeat)
+		next := tick()
+		if !next.LastObserved.Time.After(prev.LastObserved.Time) {
+			t.Fatalf("tick did not commit a new status: lastObserved %v -> %v", prev.LastObserved, next.LastObserved)
+		}
+		if !slices.Equal(next.GateReasons, first.GateReasons) {
+			t.Fatalf("gateReasons changed without a cause: %q -> %q", first.GateReasons, next.GateReasons)
+		}
+		prev = next
 	}
 	if n := drainGateEvents(t, rec); n != 0 {
 		t.Fatalf("unchanged reasons produced %d more GateReasons events", n)
-	}
-	cancel()
-	if err := <-done; err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -246,7 +256,7 @@ func TestShutdownJoinBounded(t *testing.T) {
 	cr := exampleCR(t)
 	cr.Namespace = ns
 	if err := k8s.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: cr.Spec.Secrets.Manager},
-		Data: map[string][]byte{"admin_username": []byte("u"), "admin_password": []byte("p")}}); err != nil {
+		Data: map[string][]byte{"discovery_username": []byte("u"), "discovery_password": []byte("p")}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := k8s.Create(ctx, cr); err != nil {

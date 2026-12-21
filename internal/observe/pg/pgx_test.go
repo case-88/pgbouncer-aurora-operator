@@ -152,6 +152,10 @@ func TestParseConfigKeepsRequireUnverified(t *testing.T) {
 		if got := tls.VerifyPeerCertificate != nil || !tls.InsecureSkipVerify; got != tc.verifies {
 			t.Fatalf("%s: verifies chain = %v, want %v", tc.mode, got, tc.verifies)
 		}
+		// 검증하는 mode 만 PGSSLROOTCERT 의 CA 를 싣는다. pgx 의 verify-ca 는 RootCAs 가 비어도 검증 함수를 달고, 그때는 시스템 루트로 대조한다.
+		if got := tls.RootCAs != nil; got != tc.verifies {
+			t.Fatalf("%s: root CA loaded = %v, want %v", tc.mode, got, tc.verifies)
+		}
 	}
 }
 

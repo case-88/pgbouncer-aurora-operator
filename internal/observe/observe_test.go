@@ -139,6 +139,7 @@ func (r *rows) Close()     {}
 
 type conn struct {
 	host   string
+	extra  string // 비어 있지 않으면 discovery 가 pg-1·pg-2 뒤에 reader 로 덧붙여 답하는 member
 	mu     sync.Mutex
 	closed bool
 }
@@ -154,7 +155,11 @@ func (c *conn) Query(_ context.Context, sql string, _ ...any) (pg.Rows, error) {
 		var lsn *int64
 		var cpu *float64
 		var at *time.Time
-		return &rows{data: [][]any{{"pg-1", "writer", lsn, cpu, at}, {"pg-2", "reader", lsn, cpu, at}}}, nil
+		data := [][]any{{"pg-1", "writer", lsn, cpu, at}, {"pg-2", "reader", lsn, cpu, at}}
+		if c.extra != "" {
+			data = append(data, []any{c.extra, "reader", lsn, cpu, at})
+		}
+		return &rows{data: data}, nil
 	}
 	id := strings.TrimSuffix(c.host, ".x")
 	return &rows{data: [][]any{{false, id, "off"}}}, nil
@@ -167,6 +172,7 @@ type dialer struct {
 	conns []*conn
 	dials map[DialKey]int
 	modes map[string]string // host → 마지막 연결의 sslmode
+	extra string            // 이 뒤에 여는 연결의 conn.extra
 }
 
 type DialKey struct{ host, db string }
@@ -182,9 +188,15 @@ func (d *dialer) Dial(_ context.Context, t pg.DialTarget) (pg.Conn, error) {
 		d.modes = map[string]string{}
 	}
 	d.modes[t.Host] = t.SSLMode
-	c := &conn{host: t.Host}
+	c := &conn{host: t.Host, extra: d.extra}
 	d.conns = append(d.conns, c)
 	return c, nil
+}
+
+func (d *dialer) setExtra(id string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.extra = id
 }
 
 func (d *dialer) count(host string) int {
@@ -315,16 +327,24 @@ func TestCoordinatorRestart(t *testing.T) {
 func TestSyncDoesNotBlock(t *testing.T) {
 	release := make(chan struct{})
 	entered := make(chan struct{}, 1)
+	canceled := make(chan struct{}, 1)
 	f := &fixture{cr: observation.CRKey{Namespace: "db", Name: "orders"}, cache: cache.New()}
-	stuck := stuckDialer{entered: entered, release: release}
+	stuck := stuckDialer{entered: entered, canceled: canceled, release: release}
 	f.c = New(f.cr, f.cache, pg.Deps{Dialer: stuck, Clock: clocktest.New(t0), Rand: func() float64 { return 0.5 },
 		Timeout: time.Hour, Lifetime: time.Minute})
 	f.c.Start(context.Background())
+	defer f.c.Stop()
+	defer close(release) // Stop 보다 먼저 풀어야 loop 가 worker 합류를 끝낸다
 	f.c.Sync(normalPlan())
 	<-entered // discovery 가 ctx 를 무시하는 Dial 에 묶였다
 	p := normalPlan()
 	p.Source.Every = time.Second
-	f.c.Sync(p) // loop 는 이 plan 으로 runner.Stop() 에서 기다린다
+	f.c.Sync(p)
+	select {
+	case <-canceled: // loop 가 이 plan 으로 runner.Stop() 에 들어가 worker 를 취소했다. Dial 이 풀릴 때까지 거기서 기다린다
+	case <-time.After(3 * time.Second):
+		t.Fatal("loop did not reach runner.Stop")
+	}
 	done := make(chan struct{})
 	go func() {
 		for i := 0; i < 100; i++ {
@@ -337,29 +357,63 @@ func TestSyncDoesNotBlock(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Sync blocked behind the loop")
 	}
-	close(release)
-	f.c.Stop()
 }
 
 // Mode·Every 만 바뀐 discovery plan 은 slot 의 부재 누적과 probe 이력을 지킨다.
 func TestModeChangeKeepsSlots(t *testing.T) {
 	f := start(t)
 	defer f.c.Stop()
-	f.c.Sync(normalPlan())
-	eventually(t, "probes", func() bool { return f.probesWithResult() == 2 })
-	p := normalPlan()
-	p.Source.Mode = observation.ModeBlueGreen
-	f.c.Sync(p)
-	eventually(t, "discovery restart", func() bool { return f.d.count("cluster.x") == 2 })
-	v := f.cache.Load(f.cr)
-	if d := v.Discovery[observation.LaneSource]; d.Current == nil || d.Current.Number < 1 {
-		t.Fatalf("mode change reset the discovery slot: %+v", d)
+	source := func() observation.Discovery { return f.cache.Load(f.cr).Discovery[observation.LaneSource] }
+	generationIs := func(n int64) func() bool {
+		return func() bool { d := source(); return d.Current != nil && d.Current.Number == n }
 	}
-	for _, pr := range v.Probes {
-		if pr.Level.Count == 0 {
-			t.Fatal("mode change reset probe history")
+	// probeCounts 는 세 좌표(pg-1·pg-2·pg-3)가 모두 n 번째 결과까지 쌓았는지다. 횟수는 같은 slot 안에서만 는다.
+	probeCounts := func(n int) func() bool {
+		return func() bool {
+			v := f.cache.Load(f.cr)
+			if len(v.Probes) != 3 {
+				return false
+			}
+			for _, p := range v.Probes {
+				if p.Level.Count != n {
+					return false
+				}
+			}
+			return true
 		}
 	}
+
+	f.d.setExtra("pg-3")
+	plan := normalPlan()
+	f.c.Sync(plan)
+	eventually(t, "three probes with a first result", probeCounts(1))
+
+	// pg-3 이 목록에서 사라진 뒤 Every 만 바꾼다. 다시 뜬 worker 의 회차가 같은 slot 에 2번 generation 과 부재 1회를 쌓는다.
+	f.d.setExtra("")
+	plan.Source.Every = time.Second
+	f.c.Sync(plan)
+	eventually(t, "second generation after the Every change", generationIs(2))
+	if m := source().Missing["pg-3"]; m.Count != 1 {
+		t.Fatalf("every change reset the missing count: %+v", source().Missing)
+	}
+
+	// monitor 주기만 바꿔 좌표마다 두 번째 결과를 쌓아 둔다.
+	plan.Monitor.Every = time.Second
+	f.c.Sync(plan)
+	eventually(t, "second probe result", probeCounts(2))
+
+	plan.Source.Mode = observation.ModeBlueGreen
+	f.c.Sync(plan)
+	eventually(t, "third generation after the Mode change", generationIs(3))
+	if m := source().Missing["pg-3"]; m.Count != 2 {
+		t.Fatalf("mode change reset the missing count: %+v", source().Missing)
+	}
+
+	// monitor 주기를 한 번 더 바꾼다. loop 는 plan 을 순서대로 처리하므로 이 재시작의 결과가 보이면 Mode 변경의
+	// 좌표 정리는 끝난 뒤다. Mode 변경이 probe slot 을 지웠다면 새 slot 의 횟수는 2 에서 멈춘다.
+	plan.Monitor.Every = 2 * time.Second
+	f.c.Sync(plan)
+	eventually(t, "third probe result on the same slots", probeCounts(3))
 }
 
 // control 이 실제로 만드는 평상시 → 준비 → 평상시 plan 전이다. source lane 의 배포 ID 가 "" 와 실제 ID 사이에서만
@@ -405,21 +459,33 @@ func TestDeploymentAttachKeepsSourceSlot(t *testing.T) {
 func TestBlueGreenLanesUseRequire(t *testing.T) {
 	f := start(t)
 	defer f.c.Stop()
-	mode := func(host string) string { f.d.mu.Lock(); defer f.d.mu.Unlock(); return f.d.modes[host] }
+	// dialed 는 hosts 마다 마지막 연결이 want mode 로 열렸는지다. lane 마다 writer·reader endpoint 를 둘 다 본다.
+	dialed := func(want string, hosts ...string) func() bool {
+		return func() bool {
+			f.d.mu.Lock()
+			defer f.d.mu.Unlock()
+			for _, h := range hosts {
+				if f.d.modes[h] != want {
+					return false
+				}
+			}
+			return true
+		}
+	}
 	normal := normalPlan()
 	normal.SSLMode = "verify-full"
 	f.c.Sync(normal)
-	eventually(t, "normal dial", func() bool { return mode("cluster.x") == "verify-full" })
+	eventually(t, "normal dials", dialed("verify-full", "cluster.x", "cluster-ro.x"))
 
 	prepare := bgPlan(observation.PhasePrepare)
 	prepare.SSLMode = "verify-full"
 	prepare.Source.Mode, prepare.Source.DeploymentIdentifier = observation.ModeBlueGreen, "bgd-1"
 	prepare.Target.Mode, prepare.Target.DeploymentIdentifier = observation.ModeBlueGreen, "bgd-1"
 	f.c.Sync(prepare)
-	eventually(t, "blue/green dials use require", func() bool { return mode("cluster.x") == "require" && mode("green.x") == "require" })
+	eventually(t, "blue/green dials use require", dialed("require", "cluster.x", "cluster-ro.x", "green.x", "green-ro.x"))
 
 	f.c.Sync(normal)
-	eventually(t, "normal dial again", func() bool { return mode("cluster.x") == "verify-full" })
+	eventually(t, "normal dials again", dialed("verify-full", "cluster.x", "cluster-ro.x"))
 }
 
 // 실제 배포 ID 끼리 바뀌면 다른 배포의 기준이므로 slot 을 새로 만든다.
@@ -443,16 +509,25 @@ func TestDeploymentChangeResetsSourceSlot(t *testing.T) {
 }
 
 type stuckDialer struct {
-	entered chan<- struct{}
-	release <-chan struct{}
+	entered  chan<- struct{}
+	canceled chan<- struct{} // Dial 의 ctx 가 취소되면 신호 하나를 넣는다 — runner.Stop 이 그 worker 를 취소했다는 뜻이다
+	release  <-chan struct{}
 }
 
-func (s stuckDialer) Dial(context.Context, pg.DialTarget) (pg.Conn, error) {
+func (s stuckDialer) Dial(ctx context.Context, _ pg.DialTarget) (pg.Conn, error) {
 	select {
 	case s.entered <- struct{}{}:
 	default:
 	}
-	<-s.release
+	select {
+	case <-ctx.Done():
+		select {
+		case s.canceled <- struct{}{}:
+		default:
+		}
+		<-s.release
+	case <-s.release:
+	}
 	return nil, context.Canceled
 }
 
@@ -491,7 +566,7 @@ func bgPlan(phase observation.Phase) observation.ObservationPlan {
 	p := normalPlan()
 	p.Phase = phase
 	t := p.Source
-	t.Lane, t.Writer.Host, t.EndpointDomain = observation.LaneTarget, "green.x", "x"
+	t.Lane, t.Writer.Host, t.Reader.Host, t.EndpointDomain = observation.LaneTarget, "green.x", "green-ro.x", "x"
 	p.Target = &t
 	return p
 }
@@ -539,10 +614,11 @@ func TestProjectPhases(t *testing.T) {
 			t.Fatalf("an ip shared by two source names must not yield a settle coordinate: %v", k)
 		}
 	}
-	// source Current 가 없어도 Start 의 blue IP 좌표는 만든다.
+	// source Current 가 없어도 Start 의 blue IP 좌표는 만든다. 이름 좌표는 만들지 않는다.
 	startOnly := &observation.Discovery{Start: source.Start}
-	if n := len(Project(bgPlan(observation.PhaseSwitch), startOnly, nil, t0)); n != 2 {
-		t.Fatalf("switch from a restored start: %d coordinates, want 2", n)
+	got := coords(Project(bgPlan(observation.PhaseSwitch), startOnly, nil, t0))
+	if want := []string{"source/pg-0/ip=10.0.0.1→pg-0", "source/pg-1/ip=10.0.0.2→pg-1"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("switch from a restored start = %v, want %v", got, want)
 	}
 }
 

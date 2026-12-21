@@ -5,19 +5,22 @@ name: ""
 labels: {}
 annotations: {}
 
-# The two Secrets the resource names in spec.secrets. Each has a source:
+# The manager Secret and the optional user Secret that the resource names in spec.secrets. Each has a source:
 #   existing        the Secret is created outside this chart (recommended for production)
 #   create          this chart creates it from the values below. The values are stored in plain text
 #                   in your values files and in the Helm release history: development only
 #   externalSecret  this chart renders an external-secrets.io ExternalSecret that creates it
+#   none            user Secret only: spec.secrets.user is left out and no user Secret is used
 secrets:
   manager:
     # spec.secrets.manager. Empty means <name>-manager.
     name: ""
     source: existing
-    # Every key is required with source create. The Manager uses admin_* for discovery and probes;
-    # the Agent uses both accounts on PgBouncer's admin console.
+    # All six keys are required. Use discovery_* for Aurora and separate admin_* and stats_*
+    # accounts for the PgBouncer console. Only the console keys are mounted in the Agent.
     data:
+      discovery_username: ""
+      discovery_password: ""
       admin_username: ""
       admin_password: ""
       stats_username: ""
@@ -25,6 +28,8 @@ secrets:
     # Remote secret for each key with source externalSecret. property selects a field of a structured
     # remote secret; leave it empty to take the whole value.
     remoteRefs:
+      discovery_username: { key: "", property: "" }
+      discovery_password: { key: "", property: "" }
       admin_username: { key: "", property: "" }
       admin_password: { key: "", property: "" }
       stats_username: { key: "", property: "" }
@@ -32,7 +37,7 @@ secrets:
   user:
     # spec.secrets.user, the PgBouncer userlist.txt. Empty means <name>-user.
     name: ""
-    # The sources above, or none: spec.secrets.user is left out and only the manager accounts can log in.
+    # With none, the Agent adds only the PgBouncer admin and stats accounts to the userlist.
     source: existing
     # userlist.txt content with source create.
     userlist: ""

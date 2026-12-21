@@ -136,11 +136,15 @@ type Evidence struct {
 	// 그 이름이 가리키는 것과 지원하지 않는 경우는 §5.6이 정한다(D-88).
 	// 항목이 없는 멤버는 AZ 를 아직 확인하지 못한 것이고, zone 을 쓴 그룹은 그 멤버를 자기 목록에 넣지 않는다.
 	MemberZones map[string]string
-	// Traffic 은 그룹별 traffic 게이트 판정이다. 그룹의 현재 게시 목록에 Known && Reachable 인 host 가
-	// 하나 이상이면 true, 아니면 false 다. reader 그룹마다 항목을 만들고 writer 그룹은 넣지 않는다 —
-	// host 가 하나뿐이라 빼도 갈 곳이 없고, 연결 거부가 엔드포인트 없음으로 바뀌어 원인만 가려진다.
-	// 여기 값은 날 판정이고, D-93 의 불변식(CR 의 모든 reader 그룹이 false 면 아무도 끄지 않는다)은 gate 단계가 적용한다.
+	// Traffic 은 D-93을 적용하기 전 reader 그룹별 판정이다.
 	Traffic map[PgBouncerGroup]bool
+	// writer가 남은 추가 그룹은 다른 그룹이 모두 불통이어도 다시 열지 않는다.
+	writerBlocked map[PgBouncerGroup]bool
+	// unmatched 는 그룹 조건(zone·include·exclude)을 통과한 reader 가 확실히 없는 추가 그룹이다. 현행 목록의 host 가
+	// 닿더라도 그 그룹이 받기로 한 reader 가 아니므로 Traffic 을 끈다.
+	unmatched map[PgBouncerGroup]bool
+	// readerRecovery 는 Snapshot.ReaderRecovery 그대로다.
+	readerRecovery map[PgBouncerGroup]map[string]bool
 
 	// ── RDS·metadata
 	// RDSSuccess 는 마지막 성공 회차다. 없으면 nil 이고, "배포가 없다" 가 아니라 "이번 tick 에 RDS 사실을 쓸 수 없다" 다.
@@ -182,16 +186,17 @@ func monitorEvery(s Snapshot) time.Duration {
 // refine 은 Snapshot 을 한 번 읽어 Evidence 를 만든다(§5.11 2단계). Snapshot 의 어떤 값도 고치지 않는다.
 func refine(s Snapshot) Evidence {
 	ev := Evidence{
-		Now:       s.Now,
-		FirstSeen: s.FirstSeen,
-		Metadata:  s.Metadata,
+		Now:            s.Now,
+		FirstSeen:      s.FirstSeen,
+		Metadata:       s.Metadata,
+		readerRecovery: s.ReaderRecovery,
 	}
 	refineSource(s, &ev)
 	refineKubernetes(s, &ev)
 	refineHealth(s, &ev)
 	refineTarget(s, &ev)
-	refineTraffic(s, &ev)
 	refineRDS(s, &ev)
+	refineTraffic(s, &ev)
 	refineMetadata(s, &ev)
 	return ev
 }
@@ -310,14 +315,18 @@ func refineKubernetes(s Snapshot, ev *Evidence) {
 }
 
 // publishedHosts 는 reader·writer 그룹을 가리지 않은 현재 게시 host 집합이다. 방향 있는 health gate 의 기본 기준이다.
+// 복구 임계값을 기다리는 host 는 그 그룹의 목록에서 세지 않는다.
 func publishedHosts(ev *Evidence) map[string]bool {
 	out := map[string]bool{}
-	for _, p := range ev.Published {
+	for g, p := range ev.Published {
 		if p == nil || p.Broken {
 			continue
 		}
+		pending := ev.readerRecovery[g]
 		for _, h := range p.Hosts {
-			out[h] = true
+			if !pending[h] {
+				out[h] = true
+			}
 		}
 	}
 	return out
@@ -624,24 +633,64 @@ func refineTraffic(s Snapshot, ev *Evidence) {
 			bgNames = map[string]bool{}
 		}
 	}
+	// 그룹 조건은 writer 가 확정된 평상시에만 묻는다. writer 가 정해지지 않은 회차에는 역할이 바뀌는 멤버가 어느
+	// 목록에도 없을 수 있다. 전환 중에는 green 의 임시 이름이 include·exclude 와 어긋난다.
+	matchable := bgNames == nil && ev.WriterState == WriterPresent
+	var sel Tick
+	if matchable {
+		sel = Tick{Options: s.Options, Evidence: *ev}
+	}
 	ev.Traffic = make(map[PgBouncerGroup]bool, len(s.Options.ReaderGroups))
 	for _, rg := range s.Options.ReaderGroups {
 		g := PgBouncerGroup{Role: RoleReader, Name: rg.Name}
 		on := false
+		if matchable && g != defaultReaderGroup {
+			if ids, ok := selectMembers(sel, g); ok && len(ids) == 0 {
+				if ev.unmatched == nil {
+					ev.unmatched = make(map[PgBouncerGroup]bool)
+				}
+				ev.unmatched[g] = true
+			}
+		}
 		if p := ev.Published[g]; p != nil && !p.Broken {
 			for _, h := range p.Hosts {
 				if bgNames != nil && (bgNames[h] || isIPHost(h)) {
-					on = bgHostOn(*ev, h)
-				} else {
-					on = hostReachable(*ev, h)
+					on = on || bgHostOn(*ev, h)
+					continue
 				}
-				if on {
+				// PgBouncer는 목록의 어느 host로든 연결한다. 다른 reader가 살아 있어도
+				// 승격된 host가 목록에서 빠질 때까지 추가 그룹 전체를 제외한다.
+				if g != defaultReaderGroup && ev.isWriterHost(h) {
+					if ev.writerBlocked == nil {
+						ev.writerBlocked = make(map[PgBouncerGroup]bool)
+					}
+					ev.writerBlocked[g] = true
+					on = false
+					break
+				}
+				on = on || hostReachable(*ev, h)
+				if on && g == defaultReaderGroup {
 					break
 				}
 			}
 		}
-		ev.Traffic[g] = on
+		ev.Traffic[g] = on && !ev.unmatched[g]
 	}
+}
+
+// closed 는 추가 reader 그룹 g 의 현행 게시가 빈 목록인지다. 보낼 reader 가 없어 닫은 그룹이고, 다른 그룹이 모두
+// 불통이어도 다시 열지 않는다 — 열면 그 Service 로 온 접속이 전부 "no such database" 로 실패한다.
+func (ev *Evidence) closed(g PgBouncerGroup) bool {
+	cur := ev.Published[g]
+	return g != defaultReaderGroup && cur != nil && !cur.Broken && len(cur.Hosts) == 0
+}
+
+// SQL discovery와 개별 probe 중 하나가 먼저 승격을 관측해도 차단한다.
+func (ev *Evidence) isWriterHost(host string) bool {
+	id := memberByHost(*ev, host)
+	mh := ev.Health[id]
+	return (ev.WriterState == WriterPresent && id == ev.Writer) ||
+		(mh.Known && mh.Reachable && !mh.ReadOnly && !mh.InRecovery)
 }
 
 func isIPHost(h string) bool {

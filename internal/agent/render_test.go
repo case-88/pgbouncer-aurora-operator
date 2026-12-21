@@ -46,9 +46,6 @@ func TestRenderMatchesGolden(t *testing.T) {
 	if !bytes.Equal(got.INI, []byte(goldenINI)) {
 		t.Errorf("기대 INI 와 다르다:\n--- got ---\n%s\n--- want ---\n%s", got.INI, goldenINI)
 	}
-	if len(got.INI) != 378 {
-		t.Logf("INI 길이는 %d byte 다", len(got.INI))
-	}
 
 	again, err := Render(desired, secrets)
 	if err != nil {
@@ -180,15 +177,13 @@ func TestReadSecrets(t *testing.T) {
 		t.Errorf("빈 user mount = %+v %v", s.UserlistMissing, err)
 	}
 
-	// 있는데 못 읽는 것은 "없음" 이 아니다
-	if os.Geteuid() != 0 {
-		path := filepath.Join(user, contract.SecretKeyUserlist)
-		if err := os.Chmod(path, 0o000); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := ReadSecrets(manager, user); err == nil {
-			t.Error("읽을 수 없는 userlist 가 '없음' 으로 통과했다")
-		}
+	// 있는데 못 읽는 것은 "없음" 이 아니다. userlist.txt 자리가 디렉터리면 root 로 돌려도 읽기가 실패한다.
+	unreadable := t.TempDir()
+	if err := os.Mkdir(filepath.Join(unreadable, contract.SecretKeyUserlist), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadSecrets(manager, unreadable); err == nil {
+		t.Error("읽을 수 없는 userlist 가 '없음' 으로 통과했다")
 	}
 }
 
@@ -409,5 +404,29 @@ func TestSecretMountsChanged(t *testing.T) {
 	}
 	if m.changed() {
 		t.Fatal("the same change must be reported once")
+	}
+}
+
+// userlist.txt 는 줄 단위 파일이다. 이름·password 의 개행·CR·NUL 은 줄 구조를 깨므로 렌더를 거부한다.
+func TestRenderUserlistRejectsLineBreakingValues(t *testing.T) {
+	base := Secrets{AdminUser: "pgba_admin", AdminPassword: "admin-pw", StatsUser: "pgba_stats", StatsPassword: "stats-pw"}
+	for name, mutate := range map[string]func(*Secrets){
+		"admin password with a trailing newline": func(s *Secrets) { s.AdminPassword = "s3cr3t-admin\n" },
+		"stats password with CR":                 func(s *Secrets) { s.StatsPassword = "s3cr3t\rstats" },
+		"admin password with NUL":                func(s *Secrets) { s.AdminPassword = "s3cr3t\x00admin" },
+		"user name with CR":                      func(s *Secrets) { s.Userlist = "\"app\ruser\" \"s3cr3t-app\"\n" },
+		"user password with NUL":                 func(s *Secrets) { s.Userlist = "\"app_user\" \"s3cr3t\x00app\"\n" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := base
+			mutate(&s)
+			out, err := renderUserlist(s)
+			if err == nil {
+				t.Fatalf("a value that breaks the line structure was rendered: %q", out)
+			}
+			if strings.Contains(err.Error(), "s3cr3t") {
+				t.Errorf("the error carries a password: %v", err)
+			}
+		})
 	}
 }

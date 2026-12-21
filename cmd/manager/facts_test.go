@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -127,5 +128,44 @@ func TestManagerFactsReadBounded(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("ManagerFacts read has no time limit")
+	}
+}
+
+// revisionFailingReader 는 Pod 는 읽히지만 revision 근거 하나를 읽지 못하는 API server 다.
+// fail 이 "ReplicaSet"·"Deployment" 면 그 종류의 Get 이, "List" 면 List 가 실패한다.
+type revisionFailingReader struct {
+	client.Reader
+	fail string
+}
+
+func (r revisionFailingReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	switch obj.(type) {
+	case *appsv1.ReplicaSet:
+		if r.fail == "ReplicaSet" {
+			return errors.New("replicaset read failed")
+		}
+	case *appsv1.Deployment:
+		if r.fail == "Deployment" {
+			return errors.New("deployment read failed")
+		}
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+func (r revisionFailingReader) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if r.fail == "List" {
+		return errors.New("replicaset list failed")
+	}
+	return r.Reader.List(ctx, list, opts...)
+}
+
+// revision 근거를 읽지 못한 것은 "최신 revision 이 아님" 이 아니다. read 의 계약대로 빈 근거를 돌려준다.
+func TestManagerFactsRevisionReadFailureIsEmpty(t *testing.T) {
+	for _, fail := range []string{"ReplicaSet", "Deployment", "List"} {
+		f, _ := world("rs-new", true, false, corev1.Container{Name: "manager", Image: "op:v2"})
+		f.reader = revisionFailingReader{Reader: f.reader, fail: fail}
+		if got := f.get(context.Background()); got != (control.ManagerFacts{}) {
+			t.Errorf("%s read failure: got %+v, want empty facts", fail, got)
+		}
 	}
 }

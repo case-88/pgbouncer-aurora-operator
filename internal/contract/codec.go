@@ -25,10 +25,13 @@ var desiredKeys = []string{
 	"users",
 }
 
-// Encode 는 Desired 를 정규 바이트로 만든다. nil map 은 {} 로 만들고 입력 map 은 복사한다.
+// Encode 는 Desired 를 정규 바이트로 만든다. nil map 은 {}, nil backendHosts 는 [] 로 만들고 입력 map 은 복사한다.
 func Encode(d Desired) ([]byte, error) {
 	if err := validateDesired(d); err != nil {
 		return nil, err
+	}
+	if d.BackendHosts == nil {
+		d.BackendHosts = []string{}
 	}
 	d.Settings = copyMap(d.Settings)
 	d.Databases = copyNested(d.Databases)
@@ -129,8 +132,8 @@ func validateDesired(d Desired) error {
 	if d.BackendPort < 1 || d.BackendPort > 65535 {
 		errs = append(errs, fmt.Errorf("backendPort 는 1~65535 여야 한다: %d", d.BackendPort))
 	}
-	if len(d.BackendHosts) == 0 {
-		errs = append(errs, errors.New("backendHosts 가 비었다. 게시할 backend 가 없는 것은 정상 목표가 아니다"))
+	if len(d.BackendHosts) == 0 && d.Role != RoleReader {
+		errs = append(errs, errors.New("backendHosts 가 비었다. 빈 목록은 reader 그룹을 닫을 때만 쓴다"))
 	}
 	for _, host := range d.BackendHosts {
 		if host == "" {

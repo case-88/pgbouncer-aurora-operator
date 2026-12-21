@@ -81,6 +81,7 @@ func find(n *yaml.Node, key string) []*yaml.Node {
 var kubernetesFields = map[string]bool{
 	"affinity": true, "tolerations": true, "volumes": true, "volumeMounts": true, "sidecars": true, "extraInitContainers": true,
 	"env": true, "resources": true, "livenessProbe": true, "readinessProbe": true, "startupProbe": true,
+	"podSecurityContext": true, "securityContext": true,
 }
 
 // trimKubernetes 는 schema 노드 아래를 걸으며 kubernetesFields 인 property 의 하위 트리만 stripDescriptions 한다.

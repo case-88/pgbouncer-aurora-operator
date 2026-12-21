@@ -3,16 +3,13 @@
 [![License](https://img.shields.io/github/license/case-88/pgbouncer-aurora-operator)](LICENSE)
 [![Go](https://img.shields.io/badge/go-1.27-00ADD8?logo=go&logoColor=white)](go.mod)
 [![Kubernetes](https://img.shields.io/badge/kubernetes-1.34%20API-326CE5?logo=kubernetes&logoColor=white)](#requirements)
-[![Status](https://img.shields.io/badge/version-v0.3.0-blue)](#project-status)
+[![Status](https://img.shields.io/badge/version-v0.3.1-blue)](#project-status)
 
 `pgbouncer-aurora-operator` runs PgBouncer in front of **Aurora PostgreSQL** and keeps PgBouncer's backend hosts in step with the cluster's actual topology.
 
 - **Stable endpoints.** Applications connect to fixed Writer and Reader Services. Backends change in place through PgBouncer's `RELOAD`, `PAUSE`/`RESUME` and `KILL_CLIENT`, without restarting Pods.
 - **Follows Aurora.** Failovers, added or removed readers, and Blue/Green switchovers update the backend lists automatically.
 - **Confirmed changes.** A change counts as done only when every PgBouncer Pod reports that it has loaded it.
-
-> [!NOTE]
-> **v0.3.0.** Covered by unit and envtest suites and exercised on one Aurora test cluster, but not yet used in production. Please validate it on a cluster shaped like yours before relying on it.
 
 ## Table of contents
 
@@ -96,22 +93,31 @@ Each `PgBouncerAurora` (`<cr>` below) creates a fixed set of PgBouncer **groups*
 | Group | Backends | Notes |
 |---|---|---|
 | `writer` | The current writer | Always present. |
-| `reader` | Every healthy reader | Falls back to the writer when no reader is healthy (`ReaderFallback` condition). Disable with `spec.pgbouncer.reader.enabled: false`. |
-| `reader-<key>` | Readers filtered by `zone`, `include` and `exclude` | Up to four, under `spec.pgbouncer.additionalReaders`. No writer fallback. |
+| `reader` | Every healthy reader | When no reader is healthy, uses the writer by default (`ReaderFallback` condition). Set `spec.topologyPolicy.noHealthyReader: allReaders` to list every reader from the last successful SQL discovery instead. Disable with `spec.pgbouncer.reader.enabled: false`. |
+| `reader-<key>` | Readers filtered by `zone`, `include` and `exclude` | Up to four, under `spec.pgbouncer.additionalReaders`. When none of its readers is healthy, lists all of them. When no reader matches its zone, follows `noZoneMatch`. No writer fallback. |
 
-`<cr>-reader` is the **shared reader Service**: it selects the default `reader` group and every additional group with `inReaderService: true`, and is removed when no group joins it.
+`<cr>-reader` is the **shared reader Service**: it selects the default `reader` group and every additional group with `inReaderService: true`, and is removed when no group joins it. Changing `inReaderService` rolls out the affected group's Pods. When you set it to `false`, replacement Pods no longer match the shared Service but remain available through the group's own Service.
 
-When none of a reader group's hosts is reachable, the operator sets `pgbouncer-aurora.io/traffic=false` on that group's running Pods so that Services skip them, unless every reader group is in that state. The Deployment template keeps `true`, so this never triggers a rollout.
+If a reader becomes the writer, the operator excludes any additional reader group that still lists it from both the shared and group Services. This applies even when no other reader is available. The default reader group retains its writer fallback.
+
+A Service change only stops new connections, so the operator also removes the writer from that group's list. If the group has other readers, it lists them. If it has none, it publishes an empty list: PgBouncer closes the group's client connections and rejects new ones with `no such database` until a reader matches the group again.
+
+Neither change happens at the moment of promotion. The operator acts once SQL discovery reports the new writer, or once a probe sees the promoted instance accept writes. Kubernetes then propagates the label change. A new connection opened in those few seconds can still reach the new writer. If a read connection must never run on the writer, add a role check such as `targetServerType=secondary` on the client.
+
+The operator also excludes a group when none of its listed hosts is reachable, or when no reader matches an additional group's `zone`, `include` and `exclude`. If that would exclude every reader group, those groups stay in service. When switching groups, it enables incoming Pods before disabling outgoing Pods. Kubernetes propagates these changes asynchronously. This affects new connections, not existing sessions.
+
+`status.report.groups.<group>.traffic` shows the reader group's routing decision (`true` or `false`); `trafficReason` explains it. Writer groups have no traffic gate. Check the `pgbouncer-aurora.io/traffic` Pod labels and Service EndpointSlices for the actual routing state.
 
 ### What the operator reacts to
 
 | Event | Response |
 |---|---|
-| **Writer failover** | Publishes the new writer as soon as SQL discovery reports it as the only writer, unless a probe finds it read-only. Reader lists can grow but not shrink until the old writer returns, is confirmed gone, or 30 s pass. With `dropOldWriterConnections`, clients still on the old writer are disconnected after `RELOAD`. |
+| **Writer failover** | Publishes the new writer as soon as SQL discovery reports it as the only writer, unless a probe finds it read-only. If an additional reader group still lists the new writer, the operator publishes its replacement list in the same step: the group's other eligible readers, or an empty list when there are none. It waits for the excluded Ready Pods to acknowledge that list before reopening the group. A default reader group that listed only the old writer as its fallback moves to the new writer immediately. Other lists can grow but do not shrink until the old writer returns, is confirmed gone, or 30 s pass. With `dropOldWriterConnections`, clients still on the old writer are disconnected after `RELOAD`. |
 | **Reader added** | Joins after `healthyThreshold` successful probes spanning `healthyAfter`. |
 | **Reader removed** | Leaves once SQL discovery no longer reports it. |
-| **Reader failing** | Leaves after `unhealthyThreshold` failed probes spanning `unhealthyAfter`. |
-| **Blue/Green switchover** | Points every group at green's IP addresses, then returns to the original instance names once they resolve to green. Whether writes are paused and blue clients disconnected depends on `bluegreen.suspendBlueWriteConnections` and `dropBlueConnections`. If the switchover fails before that, the operator releases any pause (`RESUME`) and points back to blue. If `switchTimeout` passes after the IP switch, it resumes writes and keeps waiting for the original names (`HandoverStalled`). |
+| **Reader failing** | Leaves after `unhealthyThreshold` failed probes spanning `unhealthyAfter`. If no reader in the default group stays healthy, the group follows `noHealthyReader`. An additional group lists all its readers. A reader listed this way counts as healthy again only after the `healthyThreshold` and `healthyAfter` check. |
+| **SQL discovery fails** | Keeps using the last successful result. A failed query never removes readers or starts a writer change. If the last successful result names a different writer than the published one, reader lists also stay unchanged until a query succeeds. After a Manager restart, published lists stay unchanged until the first successful query. |
+| **Blue/Green switchover** | Points every group at green's IP addresses, then returns to the original instance names once they resolve to green. An additional reader group with no matching name stays on its current list instead of listing the writer, and is updated after the switchover ends. Whether writes are paused and blue clients disconnected depends on `bluegreen.suspendBlueWriteConnections` and `dropBlueConnections`. If the switchover fails before that, the operator releases any pause (`RESUME`) and points back to blue. If `switchTimeout` passes after the IP switch, it resumes writes and keeps waiting for the original names (`HandoverStalled`). |
 | **Spec change** | Merged and validated. A rejected spec closes the gate and reports `SpecAccepted=False`. |
 | **Agent upgrade** | A new Agent image or wire contract rolls out after an approval: the cron window `spec.agent.upgradeWindow`, or each Manager leader start when it is empty. |
 
@@ -128,7 +134,7 @@ PgBouncer is a lightweight connection pooler, not a high-availability proxy that
 
 - **Writer change:** on a failover the operator changes the writer PgBouncer's host with `RELOAD`. With `pool_mode = transaction`, a transaction already running finishes on its current server connection, which is then closed, while new transactions go to the new writer. With `dropOldWriterConnections: true`, clients still on the old writer are disconnected (`KILL_CLIENT`).
 - **Multiple PgBouncer Pods:** run at least two replicas per group so there is no window without a Pod to connect to. Deployments use the RollingUpdate strategy, and a PodDisruptionBudget (`spec.pgbouncer.podDisruptionBudget`) keeps Pods available during node maintenance.
-- **Reader fallback is built in:** availability comes first, so when no reader is healthy the default reader group serves from the writer. This cannot be turned off. Applications with a role check should use `targetServerType=preferSecondary` or `any` on read connections. It matters most on a two-instance cluster (one writer, one reader).
+- **Reader outage:** when no reader is healthy, the default reader group serves from the writer unless `noHealthyReader` is `allReaders`. Additional groups never use the writer. A group whose only reader becomes the writer is closed until a reader matches it again, so keep a reader in each zone or set `noZoneMatch: anyZone`. Applications with a role check should use `targetServerType=preferSecondary` or `any` on read connections. Aurora PostgreSQL 12.14, 13.10, 14.7, 15.2, 16.1 and later keep readers serving while the writer restarts. On older versions the readers restart with the writer, so a writer restart can move reads to the writer; set `allReaders` to avoid that.
 - **Blue/Green switchover:** when a Blue/Green deployment appears, the operator prepares for the switch. As soon as the switchover starts, every PgBouncer is pointed at the green instances; whether writes are paused and blue clients disconnected is set by `spec.topologyPolicy.bluegreen` (see Configuration). While a switchover is open, writer failovers are not followed, and Agent upgrades, Pod reclaim and new reader groups wait.
 
 If you need failover that fully preserves existing connections, consider a layer built for that purpose, such as RDS Proxy, Pgpool-II or PgCat.
@@ -211,7 +217,7 @@ postgresql://orders-reader.db.svc.cluster.local:6432/app
 postgresql://orders-writer.db.svc.cluster.local:6432,orders-reader.db.svc.cluster.local:6432/app?targetServerType=primary
 ```
 
-- The driver picks the Service whose role matches when it opens a connection. Use `primary` for writes, and `preferSecondary` or `any` for reads, so the reader fallback to the writer stays usable while no reader is healthy.
+- The driver picks the Service whose role matches when it opens a connection. Use `primary` for writes, and `preferSecondary` or `any` for reads, so reads still work while the default reader group falls back to the writer.
 
 **Option 3 — additional reader group Services as a host-list**
 
@@ -222,7 +228,7 @@ postgresql://orders-reader-zone-a.db.svc.cluster.local:6432,orders-reader-zone-c
 - Each additional reader group (`spec.pgbouncer.additionalReaders.<key>`) has its own Service, `<cr>-reader-<key>`. Listing them lets the driver walk the groups, for example to prefer readers in the application's zone.
 - **Groups do not follow scale-out on their own:** a new reader joins a group only if it matches the group's `zone`, `include` and `exclude`. Options 1 and 2 follow every topology change automatically.
 
-> Connect to PgBouncer's port (`listen_port`, `6432` by default), not Aurora's (`5432`).
+> Connect to the Service port (`spec.services.*.port`, `6432` by default), not Aurora's (`5432`). The Service forwards to PgBouncer's `listen_port`.
 
 ### PgBouncer settings
 
@@ -243,7 +249,7 @@ AWS suggests listing individual instances in a host-list for the fastest failove
 
 | Component | Requirement | Notes |
 |---|---|---|
-| Kubernetes | 1.34 | Built with `client-go` v0.34 and `controller-runtime` v0.22; tested against a 1.34.1 API server (envtest). Older versions are untested. |
+| Kubernetes | 1.34 | The Agent uses [streaming lists](https://kubernetes.io/docs/reference/using-api/api-concepts/#streaming-lists) to read the current ConfigMap and subsequent changes on one watch. Keep the API server's `WatchList` feature enabled (the default in 1.34). |
 | Aurora PostgreSQL | `aurora_replica_status()`, `aurora_db_instance_identifier()` | Discovery reads the topology with the first; probes check each instance's identity with the second. |
 | Aurora PostgreSQL, Blue/Green | 17.5, 16.9, 15.13, 14.18, 13.21 or later for `get_blue_green_fast_switchover_metadata()` | With the function, the operator sees a switchover start from SQL, usually before green accepts writes, so writes can be paused before the move. Without it, the switch is detected later from RDS and probes, often after green already accepts writes, and then no pause is needed. AWS documents shorter switchover downtime from 17.7, 16.11, 15.15, 14.20 and 13.23 ([AWS Advanced Wrapper: Blue/Green](https://aws.github.io/aws-advanced-wrapper-docs/rust/using-plugins/blue-green#known-limitation)). |
 | PgBouncer | 1.25.0 or later (tested with 1.25.2) | The Agent checks `SHOW VERSION` and does not acknowledge on older releases, which can report a successful `RELOAD` after failing to load the file. Pin the image by digest. |
@@ -253,7 +259,7 @@ AWS suggests listing individual instances in a host-list for the fastest failove
 
 ## Installation
 
-One image contains both binaries, `/manager` and `/agent`. Release tags publish the image to `quay.io/case-88/pgbouncer-aurora-operator` and the charts to `oci://quay.io/case-88/charts`; v0.3.0 is not published yet, so build the image and install from a checkout.
+One image contains both binaries, `/manager` and `/agent`. Release tags publish the image to `quay.io/case-88/pgbouncer-aurora-operator` and the charts to `oci://quay.io/case-88/charts`.
 
 ### Install with manifests
 
@@ -271,6 +277,7 @@ kubectl -n db apply -f deploy/agent-rbac.yaml
 
 # 4. Create the Secrets
 kubectl -n db create secret generic orders-manager \
+  --from-literal=discovery_username=aurora_monitor --from-literal=discovery_password='…' \
   --from-literal=admin_username=pgbouncer_admin --from-literal=admin_password='…' \
   --from-literal=stats_username=pgbouncer_stats --from-literal=stats_password='…'
 kubectl -n db create secret generic orders-user --from-file=userlist.txt
@@ -281,7 +288,7 @@ kubectl -n db get pgbounceraurora orders -o jsonpath='{.status.conditions}' | jq
 ```
 
 - **The Manager install** creates the `pgbouncer-aurora-system` namespace, the Manager's RBAC, a two-replica Manager Deployment with leader election (Pod Security Standards `restricted`), and a PodDisruptionBudget that keeps one replica available.
-- **The Agent RBAC** lets the Agent `get`/`watch` ConfigMaps and `get`/`patch` Pods in its namespace. It cannot read Secrets through the API.
+- **The Agent RBAC** allows `get`/`watch` on ConfigMaps and `get`/`patch` on Pods in its namespace. The Agent uses only `watch` for ConfigMaps. The Role keeps `get` so older Agents can reconnect while awaiting rollout. The Agent cannot read Secrets through the API.
 - **Connect applications** to `<cr>-writer` for writes and `<cr>-reader` for reads (port `spec.services.*.port`, default `6432`), for example `postgresql://orders-writer.db.svc.cluster.local:6432/app`.
 
 **Optional: restrict Agent Pod patches.** RBAC lets the Agent patch any Pod in its namespace. `deploy/agent-admission-policy.yaml` (Kubernetes 1.30+) limits it to `pgbouncer-aurora.io/` annotations on its own Pod, which it identifies from the Pod name that the API server attaches to Pod-bound tokens such as the default projected token. With a legacy Secret token or a manually issued token, every Agent patch is denied and no Pod can record its Ack. After `kubectl apply -f deploy/agent-admission-policy.yaml`, confirm that each Agent Pod's `pgbouncer-aurora.io/ack` annotation keeps updating.
@@ -298,7 +305,7 @@ Three charts are published to `oci://quay.io/case-88/charts`. A cluster runs one
 
 ```bash
 HELM_CHART_REPO=oci://quay.io/case-88/charts
-HELM_CHART_VERSION=0.3.0
+HELM_CHART_VERSION=0.3.1
 OPERATOR_NS=pgbouncer-aurora-system
 NAMESPACE=db
 ```
@@ -310,7 +317,7 @@ helm upgrade --install pgbouncer-aurora-crds ${HELM_CHART_REPO}/pgbouncer-aurora
   --version ${HELM_CHART_VERSION}
 ```
 
-**2. Operator** — the image defaults to `quay.io/case-88/pgbouncer-aurora-operator:v0.3.0`. The IAM role needs the three `rds:Describe*` permissions in [`deploy/iam-policy.json`](deploy/iam-policy.json).
+**2. Operator** — the image defaults to `quay.io/case-88/pgbouncer-aurora-operator:v0.3.1`. The IAM role needs the three `rds:Describe*` permissions in [`deploy/iam-policy.json`](deploy/iam-policy.json).
 
 ```bash
 helm upgrade --install pgbouncer-aurora-operator ${HELM_CHART_REPO}/pgbouncer-aurora-operator \
@@ -318,15 +325,16 @@ helm upgrade --install pgbouncer-aurora-operator ${HELM_CHART_REPO}/pgbouncer-au
   --set-string serviceAccount.annotations.eks\.amazonaws\.com/role-arn=arn:aws:iam::<account>:role/<role>
 ```
 
-Manager flags go under `args` as `name: value`, for example `--set args.workers=8`; the chart rejects unknown flags.
+Manager flags go under `args` as `name: value`, for example `--set args.workers=8`; the chart rejects unknown flags and `health-probe-bind-address`, because its probes use port `8081`.
 
 **3. Secrets** — by default the instance chart uses existing Secrets named `<release>-manager` and `<release>-user`:
 
 ```bash
 kubectl create namespace ${NAMESPACE}
 kubectl -n ${NAMESPACE} create secret generic orders-manager \
-  --from-literal=admin_username=<db user> --from-literal=admin_password=<db password> \
-  --from-literal=stats_username=<stats user> --from-literal=stats_password=<stats password>
+  --from-literal=discovery_username=aurora_monitor --from-literal=discovery_password='…' \
+  --from-literal=admin_username=pgbouncer_admin --from-literal=admin_password='…' \
+  --from-literal=stats_username=pgbouncer_stats --from-literal=stats_password='…'
 kubectl -n ${NAMESPACE} create secret generic orders-user --from-file=userlist.txt
 ```
 
@@ -375,6 +383,8 @@ secrets:
   manager:
     source: externalSecret
     remoteRefs:
+      discovery_username: { key: db/pgbouncer/orders, property: discovery_username }
+      discovery_password: { key: db/pgbouncer/orders, property: discovery_password }
       admin_username: { key: db/pgbouncer/orders, property: admin_username }
       admin_password: { key: db/pgbouncer/orders, property: admin_password }
       stats_username: { key: db/pgbouncer/orders, property: stats_username }
@@ -393,7 +403,7 @@ Each Secret's `source` is one of:
 - **`existing`** (default, recommended for production): created outside the chart. Override the name with `secrets.<manager|user>.name`.
 - **`create`**: created from `secrets.manager.data` or `secrets.user.userlist`. The values end up in your values files and the release history, so use it for development only.
 - **`externalSecret`**: rendered as an `ExternalSecret`, as above.
-- **`none`** (user Secret only): no userlist; only the manager accounts can log in.
+- **`none`** (user Secret only): the userlist contains only the PgBouncer admin and stats accounts.
 
 More examples are in [`charts/pgbouncer-aurora/ci/`](charts/pgbouncer-aurora/ci/). Releases in one namespace share the Agent ServiceAccount: keep `agentRBAC.create=true` in exactly one of them (`--set agentRBAC.create=false` on the others).
 
@@ -406,7 +416,7 @@ kubectl -n ${NAMESPACE} get pods,svc -l app.kubernetes.io/managed-by=pgbouncer-a
 
 The `Ready` column turns `True` once every PgBouncer Pod has applied the published configuration. Point applications at `orders-writer` and `orders-reader` on port `6432`.
 
-**Upgrade** in the same order:
+**Upgrade** — if coming from v0.3.0, prepare the [manager Secret](#secrets) first. For chart-managed Secrets, include the new values in the instance upgrade instead of relying on `--reuse-values` alone.
 
 ```bash
 helm upgrade pgbouncer-aurora-crds ${HELM_CHART_REPO}/pgbouncer-aurora-crds --version <new version>
@@ -448,12 +458,13 @@ A complete example is in [`deploy/example-cr.yaml`](deploy/example-cr.yaml). Def
 | `replicas`, `resources`, `affinity`, `tolerations`, `nodeSelector`, probes, `env`, `volumes`, `sidecars`, … | `replicas: 1` | Workload settings shared by every group. |
 | `podDisruptionBudget` | — | One PodDisruptionBudget per group when set. |
 | `writer`, `reader` | — | Per-group overrides (`config`, `replicas`, `resources`, …). `reader.enabled` (default `true`) turns the default reader group on or off. |
-| `additionalReaders.<key>` | — | Up to four extra reader groups: `zone`, `include`, `exclude`, `inReaderService` (default `false`) and workload overrides. They use the reader group's PgBouncer configuration. Keys are RFC 1123 labels other than `writer` and `reader`. |
+| `additionalReaders.<key>` | — | Up to four extra reader groups: `zone`, `include`, `exclude`, `noZoneMatch`, `inReaderService` (default `false`) and workload overrides. They use the reader group's PgBouncer configuration. Keys are RFC 1123 labels other than `writer` and `reader`. |
+| `additionalReaders.<key>.noZoneMatch` | `exclude` | Requires `zone`. When no reader passes the group's filters, `exclude` keeps the group out of its Services and empties its list if that list holds the writer. `anyZone` picks readers from any zone that pass `include` and `exclude`. While the AZ of any such reader is still unknown, it does not widen and only removes the writer from the current list, which empties the list if the writer was its only host. Keeping a reader in each zone is up to you. |
 | `zoneNodeLabel` | `topology.kubernetes.io/zone` | Node label used to place zone-pinned groups. |
 
 ### `spec.services`
 
-`writer` and `reader` take the standard Service settings: `type` (`ClusterIP`, `NodePort` or `LoadBalancer`; default `ClusterIP`), `port` (default `6432`), labels and annotations, node ports, traffic policies, session affinity and load-balancer options. Only `reader` accepts `trafficDistribution: PreferSameZone` (not with `internalTrafficPolicy: Local`). The `reader` settings apply to the shared reader Service and to each additional group's Service, but a fixed `nodePort` or `healthCheckNodePort` only to the shared one.
+`writer` and `reader` take the standard Service settings: `type` (`ClusterIP`, `NodePort` or `LoadBalancer`; default `ClusterIP`), `port` (default `6432`), labels and annotations, node ports, traffic policies, session affinity and load-balancer options. Only `reader` accepts `trafficDistribution: PreferSameZone` (not with `internalTrafficPolicy: Local`). The `reader` settings apply to the shared reader Service and to each additional group's Service, but `trafficDistribution` and a fixed `nodePort` or `healthCheckNodePort` only to the shared one.
 
 ### `spec.topologyPolicy`
 
@@ -463,9 +474,10 @@ A complete example is in [`deploy/example-cr.yaml`](deploy/example-cr.yaml). Def
 | `healthyThreshold` / `healthyAfter` | `2` / `5s` | Consecutive successful probes, and the minimum time they span, before a reader joins or returns. |
 | `missingThreshold` / `missingAfter` | `3` / `30s` | Discovery rounds, and the minimum time, an instance must be absent before probing stops. |
 | `writerIsAlsoReader` | `false` | Also list the writer in the default reader group while healthy readers exist. |
+| `noHealthyReader` | `writer` | What the default reader group lists when no reader is healthy: the writer (`writer`) or every reader from the last successful SQL discovery (`allReaders`). With `writer`, a read-only or unreachable writer falls back to every reader. A writer that is already listed stays until its probes fail `unhealthyThreshold` times over `unhealthyAfter`. |
 | `dropOldWriterConnections` | `false` | After a failover, disconnect clients still on the old writer (`KILL_CLIENT`). |
 | `bluegreen.enabled` | `true` | Track Blue/Green deployments of this cluster. |
-| `bluegreen.switchTimeout` | `2m` | Time allowed for a switchover. Before the IP switch, expiry keeps blue; after it, writes resume and `HandoverStalled` is reported until the original names return. |
+| `bluegreen.switchTimeout` | `2m` | Before the IP switch, expiry keeps blue. After the IP switch, writes resume. Once the original names are published, expiry skips waiting for Agent Acks, but the operator still checks the instance names and switchover completion. |
 | `bluegreen.switchResumeTimeout` | `30s` | Longest time writes stay paused before `RESUME`. |
 | `bluegreen.suspendBlueWriteConnections` | `true` | If green does not accept writes yet when the switchover is detected, pause the writer (`PAUSE`) until it does. Readers are never paused. |
 | `bluegreen.dropBlueConnections` | `true` | After moving to green, disconnect clients still using blue (`KILL_CLIENT`), writer and readers. |
@@ -491,16 +503,25 @@ The writer stays paused for at most `switchResumeTimeout`; if the Manager cannot
 | `imagePullPolicy`, `resources` | — | Applied to the Agent's init container and sidecar. |
 | `logFormat` | `plain` | `plain` or `json`. |
 | `upgradePolicy` | `rollout` | After an approval, `rollout` updates every group at once, `smart` one group at a time (readers first, writer last), `none` never. A wire-contract change always moves one group at a time. |
-| `upgradeWindow` | — | Cron expression that approves upgrades (`0 3 * * *`, `CRON_TZ=Asia/Seoul 0 3 * * *`, `@daily`; `@every` is rejected). Empty means one approval each time a Manager becomes leader. |
+| `upgradeWindow` | — | Cron expression that approves upgrades (`0 3 * * *`, `CRON_TZ=Asia/Seoul 0 3 * * *`, `@daily`). Invalid schedules, including a time zone without a schedule or `@every`, produce a warning and grant no approval. Empty means one approval each time a Manager becomes leader. |
 | `selfResumeAfter` | `1m` | The Agent sends `RESUME` on its own if a pause lasts this long. Must exceed `bluegreen.switchResumeTimeout`. |
 | `podReclaimTimeout` | `5m` | A Pod that has not acknowledged the current configuration for this long is deleted. |
+
+During a wire-contract upgrade, the Manager keeps each group's published configuration and generation if the current key already exists. A Manager that cannot decode the approved configuration pauses the upgrade and preserves the original data. Restore a compatible Manager to continue.
 
 ### Secrets
 
 | Secret | Keys | Used by |
 |---|---|---|
-| `spec.secrets.manager` | `admin_username`, `admin_password`, `stats_username`, `stats_password` | The Manager logs in to Aurora with `admin_*` for discovery and probes. The Agent mounts the Secret to reach PgBouncer's Admin console. |
-| `spec.secrets.user` (optional) | `userlist.txt` | Rendered into PgBouncer's `auth_file`. Without it, only the manager accounts can log in. |
+| `spec.secrets.manager` | `discovery_username`, `discovery_password` | The Manager queries Aurora for topology, health and Blue/Green metadata. The Agent does not mount these keys. |
+| `spec.secrets.manager` | `admin_username`, `admin_password`, `stats_username`, `stats_password` | The Agent uses these accounts for the PgBouncer console and adds them to the userlist. |
+| `spec.secrets.user` (optional) | `userlist.txt` | Application accounts for PgBouncer. Do not include the Aurora monitoring account. |
+
+Account names and passwords must not contain line breaks or NUL. A trailing newline counts, for example one left by `--from-file` on a file that ends with a newline. The Agent reports such a value as a render error and does not start PgBouncer with it.
+
+**Upgrading from v0.3.0:** Use a dedicated Aurora monitoring account for `discovery_*`. The Manager no longer falls back to `admin_*`. If either discovery key is missing or empty, a new Manager cannot start SQL observation.
+
+Old Pods mount the entire manager Secret. To keep the new credentials off those Pods, prepare a new Secret with all six keys, upgrade the Manager, then point `spec.secrets.manager` at the new Secret. Once the old Pods are gone, rotate any credentials previously shared between Aurora and PgBouncer.
 
 ### Manager flags
 

@@ -21,7 +21,8 @@ import (
 
 // readKubernetes 는 API server 에 실제로 남은 것을 그룹별 사실로 모은다. 읽기는 informer cache 다.
 // 하나라도 읽지 못하면 nil 을 돌려준다 — "조회하지 못함" 을 "없음" 으로 바꾸지 않는다.
-func readKubernetes(ctx context.Context, c client.Reader, cr *v1alpha1.PgBouncerAurora, in apply.RenderInput) *control.KubernetesFacts {
+// current가 있으면 이 조회에서 해석한 현행 게시물만 담아 cutover 고정에 쓴다.
+func readKubernetes(ctx context.Context, c client.Reader, cr *v1alpha1.PgBouncerAurora, in apply.RenderInput, current map[control.PgBouncerGroup]string) *control.KubernetesFacts {
 	facts := &control.KubernetesFacts{Groups: make(map[control.PgBouncerGroup]control.GroupFacts, len(in.Groups))}
 	for g, gi := range in.Groups {
 		facts.Groups[g] = control.GroupFacts{SpecServerTLSMode: gi.Config.Settings["server_tls_sslmode"]}
@@ -42,6 +43,9 @@ func readKubernetes(ctx context.Context, c client.Reader, cr *v1alpha1.PgBouncer
 		}
 		gf := facts.Groups[g]
 		gf.ConfigMap, gf.SpecSettingsDigest = configMapFacts(cm, in, g)
+		if pub := gf.ConfigMap.Current; current != nil && pub != nil && !pub.Broken {
+			current[g] = cm.Data[contract.CurrentKey]
+		}
 		gf.CutoverMatchesCurrent = cutoverMatches(cr, g, cm)
 		facts.Groups[g] = gf
 	}
@@ -92,7 +96,8 @@ func readWorkloads(ctx context.Context, c client.Reader, cr *v1alpha1.PgBouncerA
 		gf := facts.Groups[g]
 		gf.Pods = append(gf.Pods, podFacts(p))
 		facts.Groups[g] = gf
-		if imagePullFailing(p) {
+		// 종료 중인 Pod 는 image 를 다시 받지 않는다. 남은 waiting 상태로 rollout 완료를 막지 않는다.
+		if p.DeletionTimestamp == nil && imagePullFailing(p) {
 			pulling[g] = true
 		}
 	}
@@ -114,7 +119,6 @@ func deploymentFacts(ctx context.Context, c client.Reader, dep *appsv1.Deploymen
 		AgentConfigHash:    dep.Spec.Template.Annotations[apply.AnnotationAgentHash],
 		UpdatedReplicas:    dep.Status.UpdatedReplicas,
 		ReadyReplicas:      dep.Status.ReadyReplicas,
-		AvailableReplicas:  dep.Status.AvailableReplicas,
 		Generation:         dep.Generation,
 		ObservedGeneration: dep.Status.ObservedGeneration,
 	}
@@ -154,9 +158,7 @@ func deploymentFacts(ctx context.Context, c client.Reader, dep *appsv1.Deploymen
 		if _, ours := rsGroup[rs.UID]; !ours || rsGroup[rs.UID] != g {
 			continue
 		}
-		if i == best {
-			df.LatestRevision = rs.Labels[appsv1.DefaultDeploymentUniqueLabelKey]
-		} else if rs.Spec.Replicas != nil {
+		if i != best && rs.Spec.Replicas != nil {
 			df.OldRevisionDesired += *rs.Spec.Replicas
 		}
 	}
@@ -187,8 +189,8 @@ func podGroup(p *corev1.Pod, rsGroup map[types.UID]control.PgBouncerGroup) (cont
 func podFacts(p *corev1.Pod) control.PodFacts {
 	pf := control.PodFacts{
 		Name: p.Name, UID: string(p.UID), CreatedAt: p.CreationTimestamp.Time,
-		Deleting: p.DeletionTimestamp != nil,
-		Revision: p.Labels[appsv1.DefaultDeploymentUniqueLabelKey],
+		Deleting:   p.DeletionTimestamp != nil,
+		TrafficOff: p.Labels[apply.LabelTraffic] == "false",
 	}
 	for _, c := range p.Status.Conditions {
 		if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {
@@ -258,7 +260,7 @@ func groupOf(labels map[string]string, owners []metav1.OwnerReference, cr *v1alp
 	return control.PgBouncerGroup{}, false
 }
 
-// configMapFacts 는 현행 key 를 해석하고 옛 key 는 게시 시각만 담는다.
+// configMapFacts 는 현행 key 를 해석하고 옛 key 는 버전만 담는다.
 // 두 번째 값은 후보 쪽 요약(SpecSettingsDigest)이다. 현행 key 가 없거나 깨졌으면 빈 문자열이다.
 func configMapFacts(cm *corev1.ConfigMap, in apply.RenderInput, g control.PgBouncerGroup) (*control.ConfigMapFacts, string) {
 	out := &control.ConfigMapFacts{}
@@ -268,12 +270,11 @@ func configMapFacts(cm *corev1.ConfigMap, in apply.RenderInput, g control.PgBoun
 		if !ok {
 			continue
 		}
-		at := publishedAt(cm.Annotations[apply.AnnotationPublished+key])
 		if v != contract.Version {
 			if out.Retained == nil {
-				out.Retained = make(map[int32]control.RetainedKeyFacts)
+				out.Retained = make(map[int32]struct{})
 			}
-			out.Retained[v] = control.RetainedKeyFacts{PublishedAt: at}
+			out.Retained[v] = struct{}{}
 			continue
 		}
 		d, err := contract.Decode([]byte(raw))
@@ -290,7 +291,7 @@ func configMapFacts(cm *corev1.ConfigMap, in apply.RenderInput, g control.PgBoun
 			ServerTLSMode:   pub.ServerTLSMode,
 			SkipReloadAfter: d.SkipReloadAfterGeneration,
 			SettingsDigest:  apply.SettingsDigest(d),
-			PublishedAt:     at,
+			PublishedAt:     publishedAt(cm.Annotations[apply.AnnotationPublished+key]),
 		}
 		// 후보 쪽 요약은 게시 쪽과 같은 Publication·같은 generation 으로 만든다. spec 에 없는 그룹이면 비운다.
 		if cand, err := apply.Desired(in, g, pub, d.DesiredGeneration); err == nil {

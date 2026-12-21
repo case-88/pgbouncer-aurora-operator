@@ -38,7 +38,7 @@ func TestRoundTripIsByteStable(t *testing.T) {
 		t.Fatalf("Encode: %v", err)
 	}
 	for _, want := range []string{
-		`"contractVersion":1`,
+		`"contractVersion":2`,
 		`"desiredGeneration":9`,
 		`"role":"writer"`,
 		`"group":"writer"`,
@@ -129,8 +129,9 @@ func TestDecodeIsExactMatch(t *testing.T) {
 		wantErr   string
 		wantIsErr bool
 	}{
-		{"다른 버전", `"contractVersion":1`, `"contractVersion":2`, "unsupported contract version", true},
-		{"모르는 field", `"contractVersion":1,`, `"contractVersion":1,"extra":1,`, "모르는 field", false},
+		{"다른 버전", `"contractVersion":2`, `"contractVersion":3`, "unsupported contract version", true},
+		{"옛 버전", `"contractVersion":2`, `"contractVersion":1`, "unsupported contract version", true},
+		{"모르는 field", `"contractVersion":2,`, `"contractVersion":2,"extra":1,`, "모르는 field", false},
 		{"generation 0", `"desiredGeneration":9`, `"desiredGeneration":0`, "desiredGeneration", false},
 		{"role 밖의 값", `"role":"writer"`, `"role":"primary"`, "role", false},
 		{"applyMode 밖의 값", `"applyMode":"pauseReloadResume"`, `"applyMode":"bogus"`, "applyMode", false},
@@ -173,7 +174,7 @@ func TestDecodeIsExactMatch(t *testing.T) {
 	})
 
 	t.Run("깨진 JSON", func(t *testing.T) {
-		if _, err := Decode([]byte(`{"contractVersion":1`)); err == nil {
+		if _, err := Decode([]byte(`{"contractVersion":2`)); err == nil {
 			t.Error("깨진 JSON 이 통과했다")
 		}
 	})
@@ -181,7 +182,7 @@ func TestDecodeIsExactMatch(t *testing.T) {
 	// 버전이 다르면 null·field 집합 검사보다 먼저 ErrVersion 이다. 새 Contract 의 payload 를
 	// "깨진 payload" 가 아니라 "다른 Contract" 로 분류해야 cutover 판정이 갈리지 않는다.
 	t.Run("다른 버전과 null", func(t *testing.T) {
-		_, err := Decode([]byte(`{"contractVersion":2,"users":null}`))
+		_, err := Decode([]byte(`{"contractVersion":3,"users":null}`))
 		if !errors.Is(err, ErrVersion) {
 			t.Errorf("errors.Is(err, ErrVersion) = false: %v", err)
 		}
@@ -194,7 +195,7 @@ func TestDecodeAck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"contractVersion":1`, `"appliedGeneration":4`, `"selfResumed":false`} {
+	for _, want := range []string{`"contractVersion":2`, `"appliedGeneration":4`, `"selfResumed":false`} {
 		if !strings.Contains(raw, want) {
 			t.Errorf("Ack wire 에 %q 가 없다: %s", want, raw)
 		}
@@ -208,12 +209,12 @@ func TestDecodeAck(t *testing.T) {
 	}
 
 	// selfResumed 는 선택 field 다
-	optional := `{"contractVersion":1,"appliedGeneration":4}`
+	optional := `{"contractVersion":2,"appliedGeneration":4}`
 	got, err = DecodeAck(optional)
 	if err != nil || got.SelfResumed {
 		t.Errorf("selfResumed 생략 = %+v, err=%v", got, err)
 	}
-	if _, err := DecodeAck(`{"contractVersion":1,"appliedGeneration":4,"selfResumed":true}`); err != nil {
+	if _, err := DecodeAck(`{"contractVersion":2,"appliedGeneration":4,"selfResumed":true}`); err != nil {
 		t.Errorf("selfResumed=true: %v", err)
 	}
 
@@ -222,12 +223,13 @@ func TestDecodeAck(t *testing.T) {
 		raw       string
 		wantIsErr bool
 	}{
-		{"appliedGeneration 0", `{"contractVersion":1,"appliedGeneration":0}`, false},
-		{"다른 버전", `{"contractVersion":2,"appliedGeneration":4}`, true},
-		{"상태 field", `{"contractVersion":1,"appliedGeneration":4,"ready":true}`, false},
-		{"null", `{"contractVersion":1,"appliedGeneration":4,"selfResumed":null}`, false},
-		{"trailing", `{"contractVersion":1,"appliedGeneration":4}{}`, false},
-		{"다른 버전과 null", `{"contractVersion":2,"appliedGeneration":1,"selfResumed":null}`, true},
+		{"appliedGeneration 0", `{"contractVersion":2,"appliedGeneration":0}`, false},
+		{"다른 버전", `{"contractVersion":3,"appliedGeneration":4}`, true},
+		{"옛 버전", `{"contractVersion":1,"appliedGeneration":4}`, true},
+		{"상태 field", `{"contractVersion":2,"appliedGeneration":4,"ready":true}`, false},
+		{"null", `{"contractVersion":2,"appliedGeneration":4,"selfResumed":null}`, false},
+		{"trailing", `{"contractVersion":2,"appliedGeneration":4}{}`, false},
+		{"다른 버전과 null", `{"contractVersion":3,"appliedGeneration":1,"selfResumed":null}`, true},
 	}
 	for _, tc := range rejects {
 		t.Run(tc.name, func(t *testing.T) {
@@ -249,7 +251,7 @@ func TestKeyAndPodConstants(t *testing.T) {
 	if got := Key(2); got != "desired.v2.json" {
 		t.Errorf("Key(2) = %q", got)
 	}
-	if CurrentKey != "desired.v1.json" {
+	if CurrentKey != "desired.v2.json" {
 		t.Errorf("CurrentKey = %q", CurrentKey)
 	}
 	if got := ConfigMapName("orders", "reader"); got != "orders-reader" {
@@ -309,5 +311,26 @@ func TestParseKey(t *testing.T) {
 		if got != want || ok != (want != 0) {
 			t.Errorf("ParseKey(%q) = %d,%v", key, got, ok)
 		}
+	}
+}
+
+// reader 그룹은 빈 목록을 받는다. 그 그룹을 닫는 게시이고 wire 에는 null 이 아니라 [] 로 나간다. writer 는 받지 않는다.
+func TestEmptyBackendHostsClosesAReaderGroup(t *testing.T) {
+	d := sampleDesired()
+	d.Role, d.Group, d.ApplyMode, d.BackendHosts = RoleReader, "reader-az", ApplyReload, []string{}
+	raw, err := Encode(d)
+	if err != nil || !bytes.Contains(raw, []byte(`"backendHosts":[]`)) {
+		t.Fatalf("Encode = %s, %v", raw, err)
+	}
+	if got, err := Decode(raw); err != nil || len(got.BackendHosts) != 0 {
+		t.Fatalf("Decode = %+v, %v", got, err)
+	}
+	d.BackendHosts = nil // nil 도 null 이 아니라 [] 로 나가야 같은 codec 이 다시 읽는다
+	if raw, err := Encode(d); err != nil || !bytes.Contains(raw, []byte(`"backendHosts":[]`)) {
+		t.Fatalf("Encode(nil hosts) = %s, %v", raw, err)
+	}
+	d.Role, d.Group = RoleWriter, "writer"
+	if _, err := Encode(d); err == nil {
+		t.Fatal("a writer group with no backend was accepted")
 	}
 }

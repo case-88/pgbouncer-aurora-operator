@@ -173,6 +173,10 @@ func RunInit(ctx context.Context, env Env, k Kube, p Paths, log Logger) error {
 		case <-box.pending:
 		case <-retry:
 		}
+		// select 는 준비된 갈래 가운데 하나를 무작위로 고른다. ctx 가 끝났으면 게시물이 와 있어도 렌더를 시작하지 않는다.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		retry = nil
 		raw := box.get()
 		if len(raw) == 0 {
@@ -253,7 +257,7 @@ func Run(ctx context.Context, env Env, k Kube, p Paths, opt Options, clock func(
 		return errors.New("render marker has no socket coordinates; the init container did not run")
 	}
 	secrets := func() (Secrets, error) { return ReadSecrets(p.ManagerSecretDir, p.UserSecretDir) }
-	dialer := &SocketDialer{Dir: m.SocketDir, Port: m.ListenPort, Secrets: secrets, Userlist: p.Userlist, Timeout: opt.DialTimeout}
+	dialer := &SocketDialer{Dir: m.SocketDir, Port: m.ListenPort, Secrets: secrets, Userlist: p.Userlist, Timeout: opt.DialTimeout, Log: log}
 	store := podStore{k: k, namespace: env.Namespace, pod: env.PodName}
 	state := &State{}
 	b, c := newLink(dialer, opt.DialTimeout), newLink(dialer, opt.DialTimeout)

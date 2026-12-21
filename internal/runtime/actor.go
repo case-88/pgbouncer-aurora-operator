@@ -45,8 +45,10 @@ type actor struct {
 
 	schedSpec string // 마지막으로 Warning 을 남긴 잘못된 upgradeWindow. 같은 문자열의 event 를 반복하지 않는다
 
-	firstSeen    map[string]time.Time
-	firstSeenGen int64
+	firstSeen      map[string]time.Time
+	firstSeenGen   int64
+	firstSeenAt    time.Time // firstSeenGen 의 관측 시각. slot 이 다시 만들어져 번호가 겹쳐도 다른 generation 으로 본다
+	readerRecovery map[control.PgBouncerGroup]map[string]bool
 
 	// tickStart 는 진행 중인 tick 이 시작한 시각(UnixNano)이다. tick 밖이면 0 이다. /healthz 가 다른 goroutine 에서 읽는다.
 	tickStart atomic.Int64
@@ -62,11 +64,14 @@ func newActor(m *Manager, key observation.CRKey) *actor {
 	}
 }
 
-// setLatch 는 허가 edge 를 넣는다. 남아 있는 edge 가 있으면 새 것으로 덮는다 — 허가는 한 번 열리면 되고,
-// status 에 남을 ID 는 최신이어야 옛 edge 를 다시 만들지 않는다.
+// setLatch 는 허가 edge 를 넣는다. 남아 있는 edge 보다 OccurredAt 이 이르지 않으면 새 것으로 덮는다 — 허가는 한 번 열리면 되고,
+// status 에 남을 ID 는 최신이어야 옛 edge 를 다시 만들지 않는다. Scheduler 의 Set 과 fire 는 잠금 밖에서 전달하므로
+// 옛 예정의 edge 가 새 예정의 edge 보다 늦게 도착할 수 있다. 그 edge 는 버린다.
 func (a *actor) setLatch(ev control.ApprovalEvent) {
 	a.latchMu.Lock()
-	a.latch = &ev
+	if a.latch == nil || !ev.OccurredAt.Before(a.latch.OccurredAt) {
+		a.latch = &ev
+	}
 	a.latchMu.Unlock()
 }
 
@@ -229,8 +234,14 @@ func (a *actor) tick(ctx context.Context) (time.Duration, bool) {
 	view := m.deps.Cache.Load(a.key)
 	a.updateFirstSeen(view.Discovery)
 	var kube *control.KubernetesFacts
+	// 승인 뒤 처음 목표를 고정할 때만 관측한 key 원문을 보관한다. Precheck는
+	// 더 늦은 시점의 조회라 판단에 사용한 세대와 다른 내용을 돌려줄 수 있다.
+	var current map[control.PgBouncerGroup]string
+	if r := col.AgentRollout; r != nil && !r.CutoverOpaque && len(r.CutoverDesired) == 0 {
+		current = make(map[control.PgBouncerGroup]string, len(in.Groups))
+	}
 	_ = m.call(ctx, func(ctx context.Context) error {
-		kube = readKubernetes(ctx, m.deps.Client, &cr, in)
+		kube = readKubernetes(ctx, m.deps.Client, &cr, in, current)
 		return nil
 	})
 	snap := control.Snapshot{
@@ -249,6 +260,7 @@ func (a *actor) tick(ctx context.Context) (time.Duration, bool) {
 		Transition:      cur,
 		Collect:         col,
 		FirstSeen:       maps.Clone(a.firstSeen),
+		ReaderRecovery:  a.readerRecovery,
 		Kubernetes:      kube,
 		Approval:        a.latched(),
 	}
@@ -263,6 +275,7 @@ func (a *actor) tick(ctx context.Context) (time.Duration, bool) {
 
 	// 5 판단은 정확히 한 번
 	d := control.Decide(snap)
+	a.readerRecovery = d.ReaderRecovery
 
 	// 6 Precheck. 실패하면 status 도 쓰지 않는다.
 	var cms map[control.PgBouncerGroup]*corev1.ConfigMap
@@ -277,7 +290,7 @@ func (a *actor) tick(ctx context.Context) (time.Duration, bool) {
 	}
 
 	// 7 status 변환과 조건부 커밋. 내용이 같아도 커밋한다(D-46).
-	cutover, err := fixCutover(in, d.Status.Collect.AgentRollout, cr.Status)
+	cutover, err := fixCutover(in, d.Status.Collect.AgentRollout, cr.Status, current)
 	if err != nil {
 		log.Error(err, "render cutover desired")
 		return m.nextOr(d.NextTick), false
@@ -360,12 +373,14 @@ func (a *actor) resetLifetime(ctx context.Context, uid types.UID) {
 	a.co.Start(ctx)
 	clear(a.firstSeen)
 	a.firstSeenGen = 0
+	a.firstSeenAt = time.Time{}
+	a.readerRecovery = nil
 }
 
 // updateFirstSeen 은 §5.13 4단계의 FirstSeen 규칙이다. source lane 의 live generation 이 바뀐 tick 에만 갱신한다.
 func (a *actor) updateFirstSeen(disc map[observation.Lane]observation.Discovery) {
 	src := disc[observation.LaneSource].Current
-	if src == nil || src.Source != observation.GenerationLive || src.Number == a.firstSeenGen {
+	if src == nil || src.Source != observation.GenerationLive || (src.Number == a.firstSeenGen && src.ObservedAt.Equal(a.firstSeenAt)) {
 		return
 	}
 	members := make(map[string]struct{}, len(src.Topology.Readers)+1)
@@ -385,16 +400,17 @@ func (a *actor) updateFirstSeen(disc map[observation.Lane]observation.Discovery)
 			delete(a.firstSeen, id)
 		}
 	}
-	a.firstSeenGen = src.Number
+	a.firstSeenGen, a.firstSeenAt = src.Number, src.ObservedAt
 }
 
-// credentials 는 manager Secret 의 admin_username·admin_password 를 informer cache 에서 읽는다.
+// credentials 는 Aurora 관측 계정만 읽는다. PgBouncer 콘솔 계정으로 대체하지 않는다.
 func (a *actor) credentials(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (observation.Credentials, error) {
 	var s corev1.Secret
 	if err := a.m.deps.Client.Get(ctx, client.ObjectKey{Namespace: cr.Namespace, Name: cr.Spec.Secrets.Manager}, &s); err != nil {
 		return observation.Credentials{}, err
 	}
-	u, p := string(s.Data["admin_username"]), string(s.Data["admin_password"])
+	u := string(s.Data[contract.SecretKeyDiscoveryUsername])
+	p := string(s.Data[contract.SecretKeyDiscoveryPassword])
 	if u == "" || p == "" {
 		return observation.Credentials{}, errNoCredentials
 	}
@@ -402,8 +418,8 @@ func (a *actor) credentials(ctx context.Context, cr *v1alpha1.PgBouncerAurora) (
 }
 
 // fixCutover 는 cutover Publication 을 status 에 넣을 wire 바이트로 고정한다.
-// 직전 status 의 같은 그룹 문자열이 현행 Contract 로 읽히면 그대로 잇고, 아니면 새로 만든다(§5.13 cutover 규칙).
-func fixCutover(in apply.RenderInput, r *control.AgentRollout, prev v1alpha1.PgBouncerAuroraStatus) (map[control.PgBouncerGroup][]byte, error) {
+// 이미 고정한 목표가 우선이다. 처음 고정할 때도 현재 게시물이 있으면 새 spec으로 다시 렌더하지 않는다.
+func fixCutover(in apply.RenderInput, r *control.AgentRollout, prev v1alpha1.PgBouncerAuroraStatus, current map[control.PgBouncerGroup]string) (map[control.PgBouncerGroup][]byte, error) {
 	if r == nil || len(r.CutoverDesired) == 0 {
 		return nil, nil
 	}
@@ -415,12 +431,12 @@ func fixCutover(in apply.RenderInput, r *control.AgentRollout, prev v1alpha1.PgB
 	missing := make(map[control.PgBouncerGroup]control.Publication)
 	for g, pub := range r.CutoverDesired {
 		if raw, ok := prevRaw[g.String()]; ok {
-			if _, err := contract.Decode([]byte(raw)); err == nil {
-				out[g] = []byte(raw)
-				continue
-			}
+			out[g] = []byte(raw)
+		} else if raw, ok := current[g]; ok {
+			out[g] = []byte(raw)
+		} else {
+			missing[g] = pub
 		}
-		missing[g] = pub
 	}
 	if len(missing) > 0 {
 		fresh, err := apply.CutoverBytes(in, missing)

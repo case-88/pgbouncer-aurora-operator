@@ -29,9 +29,9 @@ func Desired(in RenderInput, g control.PgBouncerGroup, pub control.Publication, 
 	d := contract.Desired{
 		ContractVersion:           pub.ContractVersion,
 		DesiredGeneration:         generation,
-		Group:                     g.String(),                          // 자원 이름·status key 와 같은 값이다(계약 7장)
-		Role:                      contract.Role(g.Role),               // 역할 의무는 역할 값이 나른다
-		BackendHosts:              append([]string(nil), pub.Hosts...), // 순서를 그대로 옮긴다
+		Group:                     g.String(),                       // 자원 이름·status key 와 같은 값이다(계약 7장)
+		Role:                      contract.Role(g.Role),            // 역할 의무는 역할 값이 나른다
+		BackendHosts:              append([]string{}, pub.Hosts...), // 순서를 그대로 옮긴다. 빈 목록도 null 이 아니라 [] 로 나간다
 		BackendPort:               pub.Port,
 		ApplyMode:                 contract.ApplyMode(pub.Mode),
 		SkipReloadAfterGeneration: pub.SkipReloadAfter,
@@ -171,8 +171,7 @@ func comparePublish(cur, d contract.Desired) (bool, contract.Desired, error) {
 	return true, d, nil
 }
 
-// CutoverBytes 는 승인 기록에 고정할 cutover Desired 를 wire 바이트로 만든다. 번호는 control 이 정한 pub.Generation 이다 —
-// 새로 더할 key 는 1, 현행 key 가 이미 있는 그룹은 그 key 의 번호다(§5.11c 6.4).
+// CutoverBytes는 현행 key가 없어 새로 게시할 그룹의 cutover Desired만 렌더한다.
 func CutoverBytes(in RenderInput, pubs map[control.PgBouncerGroup]control.Publication) (map[control.PgBouncerGroup][]byte, error) {
 	out := make(map[control.PgBouncerGroup][]byte, len(pubs))
 	for _, g := range control.SortedGroups(pubs) {

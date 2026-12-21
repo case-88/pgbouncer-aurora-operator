@@ -14,13 +14,11 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/cache"
-	watchtools "k8s.io/client-go/tools/watch"
 
 	"github.com/case-88/pgbouncer-aurora-operator/internal/contract"
 )
 
-// Kube 는 Agent 가 Kubernetes 에서 하는 전부다. RBAC 로 얻은 권한(configmaps get·watch, pods get·patch)과 같다.
+// Kube 는 Agent 가 Kubernetes 에서 하는 전부다. RBAC 로 얻은 권한(configmaps watch, pods get·patch)과 같다.
 type Kube interface {
 	// WatchConfigMap 은 ctx 가 끝날 때까지 돌아오지 않는다. data 가 바뀔 때마다 onData 를 부르고,
 	// ConfigMap 이 없거나 지워졌으면 nil 로 부른다. ctx 종료는 오류가 아니다(nil).
@@ -31,7 +29,7 @@ type Kube interface {
 
 // ClientKube 는 Kube 의 client-go 구현이다. watch 와 그 밖의 호출이 다른 client 를 쓴다. NewClientKube 로 만든다.
 type ClientKube struct {
-	// Client 는 watch 가 아닌 호출(ConfigMap Get, Pod annotation 읽기·쓰기)을 보낸다. rest.Config.Timeout 이 걸려 있다.
+	// Client 는 Pod annotation 읽기·쓰기에 쓴다. rest.Config.Timeout 이 걸려 있다.
 	Client kubernetes.Interface
 	// Watch 는 ConfigMap watch 만 연다. Timeout 이 없다 — rest.Config.Timeout 은 http.Client.Timeout 이 되어 응답 본문
 	// 읽기까지 끊으므로(client-go rest.HTTPClientFor), Client 로 watch 하면 watch 가 그 시간마다 끊긴다.
@@ -64,28 +62,25 @@ func newClientKube(cfg *rest.Config, requestTimeout time.Duration, log Logger) (
 	return ClientKube{Client: call, Watch: w, Log: log}, nil
 }
 
-// watchRetry 는 Get 실패나 watch 오류 뒤 다시 시작하기까지의 간격이다.
+// watchRetry 는 watch 종료 뒤 다시 시작하기까지의 간격이다.
 const watchRetry = time.Second
 
-// kubeCallTimeout 은 watch 가 아닌 Kubernetes 호출 하나(ConfigMap Get, Pod annotation 읽기·쓰기)의 마감이다.
+// kubeCallTimeout 은 Pod annotation 읽기·쓰기와 watch 초기 동기화의 마감이다.
 // 호출마다 ctx 로 건다. Client 의 kubeRequestTimeout 보다 짧아 지금의 호출에서는 이것이 먼저 끝난다.
 const kubeCallTimeout = 10 * time.Second
 
-// WatchConfigMap 은 Get 을 한 번 부르고 그다음은 RetryWatcher 로 resourceVersion 부터 잇는다. list 권한을 쓰지 않는다.
-// Get 은 Client 로, watch 는 Watch 로 보낸다.
+// Get이 반환하는 RV는 마지막 수정 시점이라 이미 만료됐을 수 있다. 연결마다
+// 현재 상태와 이후 변경을 한 watch에서 받아, 끊긴 사이의 변경도 반영한다.
 func (k ClientKube) WatchConfigMap(ctx context.Context, namespace, name string, onData func(map[string]string)) error {
-	watchCMs := k.Watch.CoreV1().ConfigMaps(namespace)
-	sel := fields.OneTermEqualSelector("metadata.name", name).String()
-	watchFrom := func(wctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
-		opts.FieldSelector = sel
-		return watchCMs.Watch(wctx, opts)
+	opts := metav1.ListOptions{
+		FieldSelector:        fields.OneTermEqualSelector("metadata.name", name).String(),
+		SendInitialEvents:    new(true),
+		ResourceVersionMatch: metav1.ResourceVersionMatchNotOlderThan,
+		AllowWatchBookmarks:  true,
 	}
 	lastReason := ""
 	for {
-		rv, err := k.start(ctx, namespace, name, sel, onData)
-		if err == nil && rv != "" {
-			err = k.follow(ctx, rv, watchFrom, onData)
-		}
+		err := k.watchOnce(ctx, namespace, opts, onData)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -107,65 +102,50 @@ func (k ClientKube) WatchConfigMap(ctx context.Context, namespace, name string, 
 	}
 }
 
-// start 는 현재 객체와 resourceVersion 을 얻는다. 없으면 onData(nil) 뒤 RV 없이 watch 를 열어 첫 ADDED 를 기다린다.
-func (k ClientKube) start(ctx context.Context, namespace, name, sel string, onData func(map[string]string)) (string, error) {
-	gctx, cancel := context.WithTimeout(ctx, kubeCallTimeout)
-	cm, err := k.Client.CoreV1().ConfigMaps(namespace).Get(gctx, name, metav1.GetOptions{})
-	cancel()
-	if err == nil {
-		onData(cm.Data)
-		return cm.ResourceVersion, nil
-	}
-	if !apierrors.IsNotFound(err) {
-		return "", err
-	}
-	onData(nil)
-	w, err := k.Watch.CoreV1().ConfigMaps(namespace).Watch(ctx, metav1.ListOptions{FieldSelector: sel})
-	if err != nil {
-		return "", err
-	}
-	defer w.Stop()
-	for ev := range w.ResultChan() {
-		switch ev.Type {
-		case watch.Added, watch.Modified:
-			if cm, ok := ev.Object.(*corev1.ConfigMap); ok {
-				onData(cm.Data)
-				return cm.ResourceVersion, nil
-			}
-		case watch.Error:
-			return "", apierrors.FromObject(ev.Object)
-		}
-	}
-	return "", ctx.Err()
-}
-
-// follow 는 RetryWatcher 로 rv 부터 변경을 받는다. Error 사건이면 돌아와 처음부터 다시 한다.
-func (k ClientKube) follow(ctx context.Context, rv string, watchFrom func(context.Context, metav1.ListOptions) (watch.Interface, error), onData func(map[string]string)) error {
-	rw, err := watchtools.NewRetryWatcherWithContext(ctx, rv, &cache.ListWatch{WatchFuncWithContext: watchFrom})
+func (k ClientKube) watchOnce(ctx context.Context, namespace string, opts metav1.ListOptions, onData func(map[string]string)) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// 초기 목록이 끝난 뒤에는 변경이 없어도 연결을 유지한다.
+	timer := time.AfterFunc(kubeCallTimeout, cancel)
+	defer timer.Stop()
+	w, err := k.Watch.CoreV1().ConfigMaps(namespace).Watch(ctx, opts)
 	if err != nil {
 		return err
 	}
-	defer rw.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case ev, ok := <-rw.ResultChan():
-			if !ok {
-				return fmt.Errorf("configmap watch closed")
+	defer w.Stop()
+	var initial map[string]string
+	synced := false
+	for ev := range w.ResultChan() {
+		if ev.Type == watch.Error {
+			return apierrors.FromObject(ev.Object)
+		}
+		cm, ok := ev.Object.(*corev1.ConfigMap)
+		if !ok {
+			return fmt.Errorf("unexpected configmap watch object %T", ev.Object)
+		}
+		switch ev.Type {
+		case watch.Bookmark:
+			// 이름 하나만 구독하므로 초기 ADDED가 없으면 이 시점에 부재가 확정된다.
+			if !synced && cm.Annotations[metav1.InitialEventsAnnotationKey] == "true" {
+				timer.Stop()
+				synced = true
+				onData(initial)
+				initial = nil
 			}
-			switch ev.Type {
-			case watch.Added, watch.Modified:
-				if cm, ok := ev.Object.(*corev1.ConfigMap); ok {
-					onData(cm.Data)
-				}
-			case watch.Deleted:
-				onData(nil) // 게시물 없음. 기존 Ack·파일은 유지한다
-			case watch.Error:
-				return apierrors.FromObject(ev.Object)
+		case watch.Added, watch.Modified:
+			if synced {
+				onData(cm.Data)
+			} else {
+				initial = cm.Data
 			}
+		case watch.Deleted:
+			onData(nil) // 게시물 없음. 기존 Ack·파일은 유지한다
 		}
 	}
+	if !synced {
+		return fmt.Errorf("configmap watch closed before initial sync")
+	}
+	return nil
 }
 
 func (k ClientKube) GetPodAnnotations(ctx context.Context, namespace, pod string) (map[string]string, error) {

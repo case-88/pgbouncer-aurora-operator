@@ -11,7 +11,7 @@ kind: Role
 metadata:
   name: pgbouncer-aurora-agent
 rules:
-  # 자기 역할 ConfigMap 만 읽는다. list 는 없다(1차). 이름은 CR 이름으로 정해지므로 resourceNames 로 좁히지 못한다.
+  # 새 Agent는 watch만 쓴다. 교체 대기 중인 구버전 Agent가 재접속할 수 있도록 get을 유지한다.
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["get", "watch"]

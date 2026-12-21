@@ -8,7 +8,7 @@ app.kubernetes.io/name=pgbouncer-aurora, and nothing this chart renders is one o
 */ -}}
 {{- define "pgbouncer-aurora.labels" -}}
 helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/instance: {{ .Release.Name | quote }}
 app.kubernetes.io/part-of: pgbouncer-aurora
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end }}
@@ -27,8 +27,8 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 apiVersion: {{ $.Values.externalSecret.apiVersion }}
 kind: ExternalSecret
 metadata:
-  name: {{ index . 1 }}
-  namespace: {{ $.Release.Namespace }}
+  name: {{ index . 1 | quote }}
+  namespace: {{ $.Release.Namespace | quote }}
   labels:
     {{- include "pgbouncer-aurora.labels" $ | nindent 4 }}
 spec:
@@ -37,7 +37,7 @@ spec:
     name: {{ required "externalSecret.secretStoreRef.name is required when a Secret source is externalSecret" $.Values.externalSecret.secretStoreRef.name | quote }}
     kind: {{ $.Values.externalSecret.secretStoreRef.kind }}
   target:
-    name: {{ index . 1 }}
+    name: {{ index . 1 | quote }}
     creationPolicy: Owner
 {{- end }}
 

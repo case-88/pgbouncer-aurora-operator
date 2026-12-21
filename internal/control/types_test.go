@@ -96,8 +96,11 @@ func TestSortedGroupsOrder(t *testing.T) {
 	}
 	got := SortedGroups(m)
 	want := []string{"reader", "reader-a", "reader-b", "writer"}
-	for i, g := range got {
-		if g.String() != want[i] {
+	if len(got) != len(want) {
+		t.Fatalf("SortedGroups = %v, want %v", got, want)
+	}
+	for i, w := range want {
+		if got[i].String() != w {
 			t.Fatalf("SortedGroups = %v, want %v", got, want)
 		}
 	}

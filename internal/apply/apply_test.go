@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/yaml"
 
@@ -67,11 +69,16 @@ func TestMergeExampleCR(t *testing.T) {
 	o := SpecFacts(in)
 	t.Logf("SpecFacts: cluster=%s domain=%s port=%d database=%s ssl=%s readerGroups=%+v",
 		o.ClusterName, o.EndpointDomain, o.Port, o.Database, o.SSLMode, o.ReaderGroups)
-	if len(o.ReaderGroups) != 1 || o.ReaderGroups[0].Name != "" || !o.ReaderGroups[0].InReaderService {
-		t.Fatalf("ReaderGroups = %+v, want [{Name:\"\" InReaderService:true}]", o.ReaderGroups)
+	if len(o.ReaderGroups) != 1 || o.ReaderGroups[0].Name != "" {
+		t.Fatalf("ReaderGroups = %+v, want [{Name:\"\"}]", o.ReaderGroups)
 	}
 	if o.ZoneNodeLabel != control.DefaultZoneNodeLabel || o.UpgradePolicy != control.UpgradeRollout {
 		t.Fatalf("defaults: zoneNodeLabel=%q policy=%q", o.ZoneNodeLabel, o.UpgradePolicy)
+	}
+	// example CR 은 upgradePolicy 를 적어 두었다. API server 의 defaulting 을 거치지 않은 빈 값도 rollout 으로 읽는다.
+	in.CR.Spec.Agent.UpgradePolicy = ""
+	if p := SpecFacts(in).UpgradePolicy; p != control.UpgradeRollout {
+		t.Fatalf("empty upgradePolicy = %q, want %q", p, control.UpgradeRollout)
 	}
 }
 
@@ -89,7 +96,7 @@ func TestSpecFactsReaderGroups(t *testing.T) {
 	if len(got) != 3 || got[0].Name != "" || got[1].Name != "analytics" || got[2].Name != "zb" {
 		t.Fatalf("ReaderGroups order = %+v", got)
 	}
-	if got[1].InReaderService || len(got[1].Exclude) != 1 || got[2].Zone != "ap-northeast-2b" || !got[2].InReaderService {
+	if len(got[1].Exclude) != 1 || got[2].Zone != "ap-northeast-2b" {
 		t.Fatalf("ReaderGroups values = %+v", got)
 	}
 
@@ -119,6 +126,8 @@ func TestMergeRejects(t *testing.T) {
 	}
 	pb.AdditionalReaders = map[string]v1alpha1.AdditionalReaderSpec{"averylongkeyname": {}}
 	cr.Spec.Services.Reader.NodePort = ptr.To[int32](30000)
+	cr.Spec.Services.Reader.Labels = map[string]string{"app.kubernetes.io/component": "x"}
+	cr.Spec.Services.Writer.Labels = map[string]string{LabelRole: "x", "team": "db"}
 	cr.Spec.Services.Writer.TrafficDistribution = ptr.To(control.TrafficPreferSameZone)
 
 	_, rejects := Merge(cr)
@@ -134,7 +143,9 @@ func TestMergeRejects(t *testing.T) {
 		"spec.pgbouncer.volumes.my-token: service account token is reserved for the agent",
 		"spec.pgbouncer.volumes.socket: reserved volume name",
 		"spec.pgbouncer.writer.deploymentMetadata.labels.app.kubernetes.io/name: operator-owned label",
+		"spec.services.reader.labels.app.kubernetes.io/component: operator-owned label",
 		"spec.services.reader.nodePort: requires type NodePort or LoadBalancer",
+		"spec.services.writer.labels.pgbouncer-aurora.io/role: operator-owned label",
 		"spec.services.writer.trafficDistribution: only allowed on services.reader",
 	}
 	for _, w := range want {
@@ -150,8 +161,8 @@ func TestMergeRejects(t *testing.T) {
 	}
 	for _, r := range rejects {
 		if strings.Contains(r, "/etc/pgbouncer-extra") || strings.HasPrefix(r, "spec.pgbouncer.volumeMounts.config") ||
-			strings.Contains(r, "annotations.team") {
-			t.Errorf("unexpected reject (path prefix overlap or user annotation): %q", r)
+			strings.Contains(r, "annotations.team") || strings.Contains(r, "labels.team") {
+			t.Errorf("unexpected reject (path prefix overlap or user annotation or label): %q", r)
 		}
 	}
 	if !sort.StringsAreSorted(rejects) {
@@ -277,7 +288,7 @@ func TestPlanPublish(t *testing.T) {
 	for _, c := range cases {
 		write, _, err := PlanPublish(in, writerG, c.p, c.current)
 		t.Logf("%s: write=%v err=%v", c.name, write, err)
-		if write != c.write || errors.Is(err, ErrGenerationConflict) != c.conflict {
+		if write != c.write || errors.Is(err, ErrGenerationConflict) != c.conflict || (!c.conflict && err != nil) {
 			t.Errorf("%s: write=%v err=%v, want write=%v conflict=%v", c.name, write, err, c.write, c.conflict)
 		}
 	}
@@ -298,23 +309,31 @@ func TestSettingsDigestIgnoresTopologyOnly(t *testing.T) {
 
 // 후보 Desired 와 wire 를 한 번 돈 Desired 의 설정 요약이 같아야 SettingsChanged 가 거짓으로 남는다.
 func TestSettingsDigestSurvivesWire(t *testing.T) {
-	in, _ := Merge(exampleCR(t))
+	// databases·users 를 적지 않은 CR 의 Desired 는 두 map 이 nil 이고, wire 를 돌면 빈 map 이 된다.
+	bare := exampleCR(t)
+	bare.Spec.PgBouncer.Config.Databases, bare.Spec.PgBouncer.Config.Users = nil, nil
 	pub := control.Publication{ContractVersion: contract.Version, Generation: 3, Hosts: []string{"h"}, Port: 5432, Mode: control.ModeReload}
-	for g := range in.Groups {
-		d, err := Desired(in, g, pub, 3)
-		if err != nil {
-			t.Fatal(err)
-		}
-		b, err := contract.Encode(d)
-		if err != nil {
-			t.Fatal(err)
-		}
-		back, err := contract.Decode(b)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if SettingsDigest(d) != SettingsDigest(back) {
-			t.Fatalf("%s: digest changed across the wire", g)
+	for name, cr := range map[string]*v1alpha1.PgBouncerAurora{"example": exampleCR(t), "no databases and users": bare} {
+		in, _ := Merge(cr)
+		for g := range in.Groups {
+			d, err := Desired(in, g, pub, 3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cr == bare && (d.Databases != nil || d.Users != nil) {
+				t.Fatalf("%s/%s: the fixture must render nil databases and users", name, g)
+			}
+			b, err := contract.Encode(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			back, err := contract.Decode(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if SettingsDigest(d) != SettingsDigest(back) {
+				t.Fatalf("%s/%s: digest changed across the wire", name, g)
+			}
 		}
 	}
 }
@@ -358,5 +377,104 @@ func TestPlanPublishReuseCurrent(t *testing.T) {
 		if write, _, err := PlanPublish(in, writerG, resume, current); write || err != nil {
 			t.Fatalf("%s: write=%v err=%v", name, write, err)
 		}
+	}
+}
+
+// 그룹 이름은 Service 이름이 된다. writer·기본 reader 그룹도 DNS-1035 label(63자 이하, 점 없음)을 벗어나면 거부한다.
+func TestMergeRejectsInvalidGroupResourceNames(t *testing.T) {
+	cases := []struct {
+		name string
+		want []string
+	}{
+		{strings.Repeat("o", 56), nil}, // <cr>-writer·<cr>-reader 가 정확히 63자다
+		{strings.Repeat("o", 57), []string{
+			`metadata.name: resource name "` + strings.Repeat("o", 57) + `-reader" is not a DNS-1035 label of at most 63 characters`,
+			`metadata.name: resource name "` + strings.Repeat("o", 57) + `-writer" is not a DNS-1035 label of at most 63 characters`,
+		}},
+		{"orders.v2", []string{
+			`metadata.name: resource name "orders.v2-reader" is not a DNS-1035 label of at most 63 characters`,
+			`metadata.name: resource name "orders.v2-writer" is not a DNS-1035 label of at most 63 characters`,
+		}},
+	}
+	for _, c := range cases {
+		cr := exampleCR(t)
+		cr.Name = c.name
+		if _, rejects := Merge(cr); !slices.Equal(rejects, c.want) {
+			t.Errorf("cr name %q: rejects = %q, want %q", c.name, rejects, c.want)
+		}
+	}
+}
+
+// user-secret volume 은 spec.secrets.user 가 있을 때만 렌더된다. 없는데 mount 하면 Deployment 가 없는 volume 을 가리킨다.
+func TestMergeRejectsUserSecretMountWithoutUserSecret(t *testing.T) {
+	cr := exampleCR(t)
+	cr.Spec.PgBouncer.Sidecars = []corev1.Container{{Name: "exporter", Image: "x",
+		VolumeMounts: []corev1.VolumeMount{{Name: contract.VolumeUserSecret, MountPath: "/mnt/user"}}}}
+	if _, rejects := Merge(cr); len(rejects) != 0 {
+		t.Fatalf("with spec.secrets.user set the volume exists: %v", rejects)
+	}
+	cr.Spec.Secrets.User = ""
+	want := []string{"spec.pgbouncer.sidecars.exporter.volumeMounts.user-secret: mounts undefined volume"}
+	if _, rejects := Merge(cr); !slices.Equal(rejects, want) {
+		t.Fatalf("rejects = %q, want %q", rejects, want)
+	}
+}
+
+func TestPathsOverlap(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want bool
+	}{
+		{"/", "/etc/pgbouncer", true},
+		{"/etc/pgbouncer", "/", true},
+		{"/", "/", true},
+		{"/etc", "/etc/pgbouncer", true},
+		{"/etc/pgbouncer/sub/", "/etc/pgbouncer", true},
+		{"/etc/pgbouncer", "/etc/pgbouncer", true},
+		{"/etc/pgbouncer-extra", "/etc/pgbouncer", false},
+		{"/var/run/pgbouncer", "/etc/pgbouncer", false},
+	}
+	for _, c := range cases {
+		if got := pathsOverlap(c.a, c.b); got != c.want {
+			t.Errorf("pathsOverlap(%q, %q) = %v, want %v", c.a, c.b, got, c.want)
+		}
+	}
+}
+
+// API server 는 healthCheckNodePort 를 type LoadBalancer 이고 externalTrafficPolicy 가 Local 인 Service 에만 받는다.
+func TestMergeRejectsHealthCheckNodePortWithoutLocalPolicy(t *testing.T) {
+	reject := "spec.services.writer.healthCheckNodePort: requires type LoadBalancer and externalTrafficPolicy Local"
+	cases := []struct {
+		typ    corev1.ServiceType
+		policy corev1.ServiceExternalTrafficPolicy
+		want   []string
+	}{
+		{corev1.ServiceTypeLoadBalancer, "", []string{reject}},
+		{corev1.ServiceTypeLoadBalancer, corev1.ServiceExternalTrafficPolicyCluster, []string{reject}},
+		{corev1.ServiceTypeNodePort, corev1.ServiceExternalTrafficPolicyLocal, []string{reject}},
+		{corev1.ServiceTypeLoadBalancer, corev1.ServiceExternalTrafficPolicyLocal, nil},
+	}
+	for _, c := range cases {
+		cr := exampleCR(t)
+		w := &cr.Spec.Services.Writer
+		w.Type, w.ExternalTrafficPolicy, w.HealthCheckNodePort = c.typ, c.policy, ptr.To[int32](31000)
+		if _, rejects := Merge(cr); !slices.Equal(rejects, c.want) {
+			t.Errorf("type=%s externalTrafficPolicy=%q: rejects = %q, want %q", c.typ, c.policy, rejects, c.want)
+		}
+	}
+}
+
+// 허용 중단량이 없는 PDB 는 아무것도 보호하지 않는다. 공통값과 역할 override 양쪽에서 거부한다.
+func TestMergeRejectsPDBWithoutBudget(t *testing.T) {
+	cr := exampleCR(t)
+	policy := policyv1.AlwaysAllow
+	cr.Spec.PgBouncer.PodDisruptionBudget = &v1alpha1.PodDisruptionBudgetSpec{}
+	cr.Spec.PgBouncer.Reader.PodDisruptionBudget = &v1alpha1.PodDisruptionBudgetSpec{UnhealthyPodEvictionPolicy: &policy}
+	want := []string{
+		"spec.pgbouncer.podDisruptionBudget: one of minAvailable or maxUnavailable is required",
+		"spec.pgbouncer.reader.podDisruptionBudget: one of minAvailable or maxUnavailable is required",
+	}
+	if _, rejects := Merge(cr); !slices.Equal(rejects, want) {
+		t.Fatalf("rejects = %q, want %q", rejects, want)
 	}
 }
