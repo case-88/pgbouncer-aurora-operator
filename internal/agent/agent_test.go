@@ -1403,6 +1403,11 @@ func TestRunInitRetriesRenderFailure(t *testing.T) {
 	if got := renderFailures(); len(got) != 2 || !strings.Contains(got[0], firstReason) || !strings.Contains(got[1], secondReason) {
 		t.Fatalf("render failure logs = %q", got)
 	}
+	// Secret 을 그대로 두고 applyRetry 를 넘긴다. 같은 사유로 한 번 이상 다시 실패하지만 로그는 늘지 않아야 한다.
+	time.Sleep(applyRetry + time.Second)
+	if got := renderFailures(); len(got) != 2 {
+		t.Fatalf("a reason that did not change was logged again: %q", got)
+	}
 
 	writeSecret(t, p.UserSecretDir, contract.SecretKeyUserlist, `"app_user" "pw"`+"\n") // 고쳤다. 새 게시는 없다
 	select {
@@ -1415,9 +1420,6 @@ func TestRunInitRetriesRenderFailure(t *testing.T) {
 	}
 	if st := k.annotation(contract.AnnotationState); strings.Contains(st, "initWaiting") {
 		t.Fatalf("init finished but the state annotation still has its waiting reason: %s", st)
-	}
-	if got := renderFailures(); len(got) != 2 {
-		t.Fatalf("a reason that did not change was logged again: %q", got)
 	}
 }
 
