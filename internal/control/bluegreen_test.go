@@ -1358,8 +1358,12 @@ func TestBlueGreenRollbackLeavesNoGroupOnTargetIP(t *testing.T) {
 	if _, ok := e.w.transition.BlueGreen.TargetIPPublished[analytics]; !ok {
 		t.Fatalf("setup: analytics must have a target IP receipt: %+v", e.w.transition.BlueGreen.TargetIPPublished)
 	}
-	e.tempNames, e.status = true, observation.SwitchFailed
+	// 되돌림 뒤 source 는 blue 표준 이름이다. green 임시 이름만 받던 analytics 에 맞는 reader 가 없다.
+	e.status = observation.SwitchFailed
 	leavesTargetIP(t, e, analytics)
+	if hosts := e.w.published[analytics].Hosts; len(hosts) != 0 {
+		t.Fatalf("analytics must be closed after the rollback: %v", hosts)
+	}
 }
 
 // target IP 를 게시하기 전의 전환은 reader 목록을 바꾸지 않는다. 그동안 복구를 기다리던 reader 를 잊으면, 전환이 게시
@@ -1378,9 +1382,21 @@ func TestBlueGreenKeepsReaderRecoveryUntilTargetIPs(t *testing.T) {
 		t.Fatalf("a switchover that published nothing dropped the pending reader: %v", d.ReaderRecovery)
 	}
 	e.status, e.blueLocked = observation.SwitchInProgress, true
-	e.step(t, true)
-	if d = e.step(t, true); phaseOf(d) != "Switch/Done" || len(d.ReaderRecovery) != 0 {
-		t.Fatalf("after the target IPs: %s recovery=%v", phaseOf(d), d.ReaderRecovery)
+	// target IP 를 게시하는 tick 에 바로 비운다.
+	for i := 0; ; i++ {
+		d = e.step(t, true)
+		if len(d.Status.Transition.BlueGreen.TargetIPPublished) > 0 {
+			if len(d.ReaderRecovery) != 0 {
+				t.Fatalf("the tick that published the target IPs kept the pending reader: %s %v", phaseOf(d), d.ReaderRecovery)
+			}
+			break
+		}
+		if !d.ReaderRecovery[defaultReaderGroup][host("orders-3")] {
+			t.Fatalf("tick %d: dropped the pending reader before the target IPs: %s", i, phaseOf(d))
+		}
+		if i == 5 {
+			t.Fatalf("the target IPs were never published: %s", phaseOf(d))
+		}
 	}
 }
 
