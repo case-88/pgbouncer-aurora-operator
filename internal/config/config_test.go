@@ -12,6 +12,38 @@ import (
 )
 
 func TestParseManagerDefaults(t *testing.T) {
+	// option 표의 기본값을 글자로 적는다. DefaultManager() 를 기대값으로 쓰면 기본값이 바뀌어도 통과한다.
+	want := Manager{
+		WatchNamespace: "",
+		WatchNames:     nil,
+		LeaderElect:    true,
+
+		ReconcileInterval:       time.Second,
+		ReconcileFastInterval:   100 * time.Millisecond,
+		DiscoveryInterval:       3 * time.Second,
+		PostgresTimeout:         1500 * time.Millisecond,
+		PostgresConnectInterval: 10 * time.Minute,
+		MonitorInterval:         10 * time.Second,
+		MonitorPreparedInterval: time.Second,
+		MonitorFastInterval:     100 * time.Millisecond,
+
+		BlueGreenMetadataFunc:                 "pg_catalog.get_blue_green_fast_switchover_metadata",
+		BlueGreenMetadataFuncInterval:         time.Minute,
+		BlueGreenMetadataFuncPreparedInterval: time.Second,
+		BlueGreenMetadataFuncFastInterval:     100 * time.Millisecond,
+
+		RDSAPIRegion:    "",
+		RDSAPIInterval:  5 * time.Minute,
+		RDSAPITimeout:   1500 * time.Millisecond,
+		RDSAPIPerSecond: 10,
+
+		Workers:                4,
+		MetricsBindAddress:     ":8080",
+		HealthProbeBindAddress: ":8081",
+		StatusRefreshInterval:  5 * time.Second,
+		LogFormat:              LogFormatPlain,
+		LogDevelopment:         false,
+	}
 	got, err := ParseManager(nil)
 	if err != nil {
 		t.Fatalf("인자 없는 파싱: %v", err)
