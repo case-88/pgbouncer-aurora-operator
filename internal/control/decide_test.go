@@ -589,16 +589,16 @@ func TestNoZoneMatchPolicy(t *testing.T) {
 	w.groups = append(w.groups, ReaderGroupOptions{Name: "az", Zone: "zone-c", Exclude: []string{"orders-3"}})
 	w.published[azGroup], w.acked[azGroup] = pubf(1, "orders-1"), 1
 	d := Decide(w.snapshot())
-	if _, ok := d.Publish[azGroup]; ok || d.Traffic[azGroup] {
-		t.Fatalf("exclude must keep the group out of service: %+v traffic=%v", d.Publish[azGroup], d.Traffic)
+	if p, ok := d.Publish[azGroup]; !ok || len(p.Hosts) != 0 || d.Traffic[azGroup] {
+		t.Fatalf("exclude must empty the list that holds the writer and keep the group out of service: %+v traffic=%v", p, d.Traffic)
 	}
 
 	w.groups[len(w.groups)-1].NoZoneMatch = NoZoneMatchAnyZone
 	// AZ를 아직 모르는 reader가 있으면 그 zone일 수 있으므로 넓히지 않는다.
 	w.readers = append(w.readers, "orders-5")
 	w.health["orders-5"] = up(true)
-	if _, ok := Decide(w.snapshot()).Publish[azGroup]; ok {
-		t.Fatal("anyZone widened while a reader's zone is unknown")
+	if p := Decide(w.snapshot()).Publish[azGroup]; len(p.Hosts) != 0 {
+		t.Fatalf("anyZone widened while a reader's zone is unknown: %+v", p)
 	}
 	w.readers = w.readers[:len(w.readers)-1]
 	d = Decide(w.snapshot())
@@ -727,12 +727,13 @@ func TestZoneReaderPromotionAndReturn(t *testing.T) {
 		if on, ok := d.Traffic[azGroup]; !ok || on || !d.Traffic[analyticsGroup] {
 			t.Fatalf("tick %d: expected only zone-a to take traffic: %v", i, d.Traffic)
 		}
-		if _, ok := d.Publish[azGroup]; ok {
-			t.Fatal("the empty zone must not publish a writer fallback")
+		// zone-c 에 다른 reader 가 없다. writer 를 넣지 않고, 승격을 본 tick 에 목록을 비워 이미 붙은 접속도 끊는다.
+		if p, ok := d.Publish[azGroup]; (i == 0 && !ok) || len(p.Hosts) != 0 {
+			t.Fatalf("tick %d: the zone without a reader must publish an empty list: %+v", i, p)
 		}
 		w.commit(d, true, time.Second)
 	}
-	if w.transition.Active() || !inHosts(w.published[writerGroup], host("orders-2")) {
+	if w.transition.Active() || !inHosts(w.published[writerGroup], host("orders-2")) || len(w.published[azGroup].Hosts) != 0 {
 		t.Fatal("failover did not settle on orders-2")
 	}
 	w.writer, w.readers = "orders-1", []string{"orders-2", "orders-3"}
@@ -740,8 +741,69 @@ func TestZoneReaderPromotionAndReturn(t *testing.T) {
 	for range 6 {
 		w.commit(Decide(w.snapshot()), true, time.Second)
 	}
-	if d := Decide(w.snapshot()); !d.Traffic[azGroup] || !d.Traffic[analyticsGroup] {
-		t.Fatalf("both zones should take traffic after failback: %v", d.Traffic)
+	if d := Decide(w.snapshot()); !d.Traffic[azGroup] || !d.Traffic[analyticsGroup] || !sameHosts(w.published[azGroup].Hosts, []string{host("orders-2")}) {
+		t.Fatalf("both zones should take traffic after failback: %v az=%v", d.Traffic, w.published[azGroup].Hosts)
+	}
+}
+
+// 닫힌 그룹은 Manager 가 재시작해도 닫힌 채로 있고, 모든 reader 그룹이 불통이어도 다시 열리지 않는다.
+// 그 zone 에 reader 가 생기면 목록을 다시 채운다.
+func TestClosedGroupStaysClosedUntilAReaderReturns(t *testing.T) {
+	w := stableWorld()
+	w.rds = &observation.RDS{LastSuccess: &observation.RDSRound{
+		Outcome: observation.RDSSuccess, StartedAt: t0.Add(-time.Minute),
+		Instances: []observation.Instance{
+			{Identifier: "orders-1", AvailabilityZone: "zone-c"},
+			{Identifier: "orders-2", AvailabilityZone: "zone-a"},
+			{Identifier: "orders-3", AvailabilityZone: "zone-a"},
+		},
+	}}
+	w.groups = []ReaderGroupOptions{{Name: "az", Zone: "zone-c"}}
+	w.published[azGroup], w.acked[azGroup] = pubf(3), 3 // 빈 목록. 재시작한 Manager 에는 그 밖의 기억이 없다
+	d := Decide(w.snapshot())
+	if p, ok := d.Publish[azGroup]; (ok && (len(p.Hosts) != 0 || p.Generation != 3)) || d.Traffic[azGroup] {
+		t.Fatalf("a closed group changed without a reader: %+v traffic=%v", p, d.Traffic)
+	}
+	if why := d.Status.Report.Groups[azGroup.String()].TrafficReason; !strings.Contains(why, "list is empty") {
+		t.Fatalf("traffic reason = %q", why)
+	}
+
+	w.readers = append(w.readers, "orders-4")
+	w.health["orders-4"] = up(true)
+	w.rds.LastSuccess.Instances = append(w.rds.LastSuccess.Instances, observation.Instance{Identifier: "orders-4", AvailabilityZone: "zone-c"})
+	d = Decide(w.snapshot())
+	wantPublish(t, d, azGroup, 4, "orders-4")
+	w.commit(d, true, time.Second)
+	if !Decide(w.snapshot()).Traffic[azGroup] {
+		t.Fatal("the reopened group stayed out of service")
+	}
+}
+
+// 옛 Contract 의 Agent 는 빈 목록을 해석하지 못한다. serving Pod 가 옛 Contract 를 Ack 하는 동안에는 그룹을 닫지 않고,
+// cutover 는 넣을 reader 가 없는 그룹을 닫힌 목록으로 고정해 그 그룹 때문에 멈추지 않는다.
+func TestClosedGroupWaitsForContractCutover(t *testing.T) {
+	w := failoverWorld()
+	w.groups = []ReaderGroupOptions{{Name: "az", Include: []string{"orders-2"}}}
+	w.published[azGroup], w.acked[azGroup] = pubf(1, "orders-2"), 1
+	s := w.snapshot()
+	for g, gf := range s.Kubernetes.Groups {
+		gf.Pods[0].AckState = AckVersion
+		s.Kubernetes.Groups[g] = gf
+	}
+	d := Decide(s)
+	if len(d.Publish) != 0 || d.Status.Transition.Active() {
+		t.Fatalf("published to Agents of another Contract: %+v", d.Publish)
+	}
+
+	tick := Tick{Now: s.Now, ContractVersion: s.ContractVersion, Options: s.Options, Timing: s.Timing, Evidence: refine(s)}
+	tick.Evidence.Published = map[PgBouncerGroup]*PublishedFacts{} // 새 Contract 의 key 는 아직 없다
+	tick.Evidence.RetainedKeys = map[PgBouncerGroup][]int32{writerGroup: {1}, azGroup: {1}}
+	fixed, ok := cutoverDesired(tick, s.Kubernetes)
+	if p, has := fixed[azGroup]; !ok || !has || len(p.Hosts) != 0 || p.Generation != 1 {
+		t.Fatalf("cutover must fix the group without a reader as a closed list: ok=%v %+v", ok, fixed)
+	}
+	if p := fixed[writerGroup]; !sameHosts(p.Hosts, []string{host("orders-2")}) {
+		t.Fatalf("writer cutover target = %+v", p)
 	}
 }
 

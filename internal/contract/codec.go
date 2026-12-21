@@ -129,8 +129,8 @@ func validateDesired(d Desired) error {
 	if d.BackendPort < 1 || d.BackendPort > 65535 {
 		errs = append(errs, fmt.Errorf("backendPort 는 1~65535 여야 한다: %d", d.BackendPort))
 	}
-	if len(d.BackendHosts) == 0 {
-		errs = append(errs, errors.New("backendHosts 가 비었다. 게시할 backend 가 없는 것은 정상 목표가 아니다"))
+	if len(d.BackendHosts) == 0 && d.Role != RoleReader {
+		errs = append(errs, errors.New("backendHosts 가 비었다. 빈 목록은 reader 그룹을 닫을 때만 쓴다"))
 	}
 	for _, host := range d.BackendHosts {
 		if host == "" {

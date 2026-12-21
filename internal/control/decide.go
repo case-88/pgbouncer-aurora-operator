@@ -106,7 +106,8 @@ func Decide(s Snapshot) Decision {
 		}
 	}
 	for g, p := range d.Publish {
-		if len(p.Hosts) == 0 {
+		// 빈 목록은 추가 reader 그룹을 닫는 게시뿐이다(readerList).
+		if len(p.Hosts) == 0 && (g.Role != RoleReader || g == defaultReaderGroup) {
 			delete(d.Publish, g)
 		}
 	}
@@ -342,6 +343,8 @@ func report(s Snapshot, ev Evidence, groups []PgBouncerGroup, gs GateState, verd
 				gr.TrafficReason = "kubernetes facts unavailable; traffic labels unchanged"
 			case ev.writerBlocked[g]:
 				gr.TrafficReason = "additional reader group still lists a writer"
+			case ev.closed(g):
+				gr.TrafficReason = "no reader to list; the list is empty so that no connection reaches the writer"
 			case ev.waitingForReaderReload(g):
 				gr.TrafficReason = "waiting for the excluded reader pods to acknowledge the current configuration"
 			case allBad:

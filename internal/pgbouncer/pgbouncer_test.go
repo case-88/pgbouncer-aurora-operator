@@ -511,3 +511,16 @@ func TestCloneDoesNotShareMaps(t *testing.T) {
 		t.Errorf("nil 입력의 Clone 이 nil map 을 돌려주지 않는다: %+v", empty)
 	}
 }
+
+// backend 가 없으면 database 항목을 하나도 쓰지 않는다. host 를 빈 값으로 남기면 PgBouncer 가 로컬 socket 으로 붙는다.
+func TestFinalizeWithoutBackendsDropsDatabases(t *testing.T) {
+	c := Config{Settings: Section{"pool_mode": "session"}, Databases: map[string]Section{"app": {"dbname": "app"}}}
+	got := Finalize(c, Final{BackendPort: 5432, AuthFile: "/etc/pgbouncer/userlist.txt", AdminUser: "pgba_admin", StatsUser: "pgba_stats"})
+	ini, err := INI(got)
+	if err != nil || !strings.HasPrefix(string(ini), "[databases]\n\n[pgbouncer]\n") {
+		t.Fatalf("ini = %q, %v", ini, err)
+	}
+	if got.Settings["admin_users"] != "pgba_admin" || len(c.Databases) != 1 {
+		t.Fatalf("settings = %v, input databases = %v", got.Settings, c.Databases)
+	}
+}

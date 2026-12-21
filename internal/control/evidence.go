@@ -677,6 +677,13 @@ func refineTraffic(s Snapshot, ev *Evidence) {
 	}
 }
 
+// closed 는 추가 reader 그룹 g 의 현행 게시가 빈 목록인지다. 보낼 reader 가 없어 닫은 그룹이고, 다른 그룹이 모두
+// 불통이어도 다시 열지 않는다 — 열면 그 Service 로 온 접속이 전부 "no such database" 로 실패한다.
+func (ev *Evidence) closed(g PgBouncerGroup) bool {
+	cur := ev.Published[g]
+	return g != defaultReaderGroup && cur != nil && !cur.Broken && len(cur.Hosts) == 0
+}
+
 // SQL discovery와 개별 probe 중 하나가 먼저 승격을 관측해도 차단한다.
 func (ev *Evidence) isWriterHost(host string) bool {
 	id := memberByHost(*ev, host)

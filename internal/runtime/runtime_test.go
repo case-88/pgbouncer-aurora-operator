@@ -593,8 +593,8 @@ func TestReadWorkloadFacts(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	mkPod("p-ok", newRS, `{"contractVersion":1,"appliedGeneration":4,"selfResumed":true}`)
-	mkPod("p-version", newRS, `{"contractVersion":2,"appliedGeneration":9,"selfResumed":false,"extra":1}`)
+	mkPod("p-ok", newRS, `{"contractVersion":2,"appliedGeneration":4,"selfResumed":true}`)
+	mkPod("p-version", newRS, `{"contractVersion":3,"appliedGeneration":9,"selfResumed":false,"extra":1}`)
 	mkPod("p-broken", oldRS, `{not json`)
 	mkPod("p-absent", oldRS, "")
 
@@ -740,6 +740,30 @@ func TestCutoverMatchesCurrent(t *testing.T) {
 	cr.Status.Collect.AgentRollout.TargetContract = contract.Version + 1
 	if cutoverMatches(cr, g, &corev1.ConfigMap{Data: map[string]string{contract.CurrentKey: string(fixed)}}) {
 		t.Fatal("a different target contract must not match")
+	}
+}
+
+// 닫힌 그룹의 게시(빈 목록)는 깨진 key 가 아니다. 쓴 그대로 다시 읽혀야 다음 tick 이 같은 세대로 본다.
+func TestClosedGroupPublicationReadsBack(t *testing.T) {
+	cr := exampleCR(t)
+	cr.Spec.PgBouncer.AdditionalReaders = map[string]v1alpha1.AdditionalReaderSpec{"az": {}}
+	in, rejects := apply.Merge(cr)
+	if len(rejects) != 0 {
+		t.Fatal(rejects)
+	}
+	g := control.PgBouncerGroup{Role: control.RoleReader, Name: "az"}
+	d, err := apply.Desired(in, g, control.Publication{ContractVersion: contract.Version, Port: 5432, Mode: control.ModeReload}, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := contract.Encode(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	facts, digest := configMapFacts(&corev1.ConfigMap{Data: map[string]string{contract.CurrentKey: string(raw)}}, in, g)
+	cur := facts.Current
+	if cur == nil || cur.Broken || len(cur.Hosts) != 0 || cur.Generation != 4 || cur.Port != 5432 || cur.SettingsDigest != digest {
+		t.Fatalf("closed publication read back as %+v (spec digest %q)", cur, digest)
 	}
 }
 

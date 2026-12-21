@@ -238,7 +238,7 @@ func TestApplyOrder(t *testing.T) {
 	out := f.app.Apply(context.Background(), encode(t, desired(2, contract.ApplyPauseReloadKillResume)))
 	log := f.rec.all()
 	t.Logf("%v → %s", log, out)
-	want := []string{"SHOW VERSION", "PAUSE", "RELOAD", "SHOW SERVERS", "SHOW CLIENTS", "KILL_CLIENT 7", "ack(1/2)"}
+	want := []string{"SHOW VERSION", "PAUSE", "RELOAD", "SHOW SERVERS", "SHOW CLIENTS", "KILL_CLIENT 7", "ack(2/2)"}
 	if out != OutcomeAcked || strings.Join(sqls(log), ",") != strings.Join(want, ",") {
 		t.Fatalf("order = %v, outcome %s", log, out)
 	}
@@ -275,7 +275,7 @@ func TestPauseHeldDoesNotBlockReload(t *testing.T) {
 	if out != OutcomeAcked || time.Since(start) > 2*time.Second {
 		t.Fatalf("outcome %s after %v", out, time.Since(start))
 	}
-	if got := sqls(f.rec.all()); strings.Join(got, ",") != "SHOW VERSION,PAUSE,RELOAD,ack(1/2)" {
+	if got := sqls(f.rec.all()); strings.Join(got, ",") != "SHOW VERSION,PAUSE,RELOAD,ack(2/2)" {
 		t.Fatalf("order = %v", got)
 	}
 	if len(f.state.bestEffortErrors) != 0 {
@@ -347,7 +347,7 @@ func TestResumeBranches(t *testing.T) {
 		if out := f.app.Apply(context.Background(), encode(t, d)); out != OutcomeAcked {
 			t.Fatalf("outcome = %s", out)
 		}
-		if got := strings.Join(sqls(f.rec.all()), ","); got != "SHOW VERSION,RESUME,ack(1/3)" {
+		if got := strings.Join(sqls(f.rec.all()), ","); got != "SHOW VERSION,RESUME,ack(2/3)" {
 			t.Fatalf("commands = %s", got)
 		}
 	})
@@ -412,7 +412,7 @@ func TestReloadSkipConditions(t *testing.T) {
 		f := newFixture(t, nil)
 		d := desired(7, contract.ApplyReload)
 		f.layFiles(t, d)
-		if out := f.app.Apply(ctx, encode(t, d)); out != OutcomeAcked || strings.Join(sqls(f.rec.all()), ",") != "SHOW VERSION,ack(1/7)" {
+		if out := f.app.Apply(ctx, encode(t, d)); out != OutcomeAcked || strings.Join(sqls(f.rec.all()), ",") != "SHOW VERSION,ack(2/7)" {
 			t.Fatalf("outcome %s, commands %v", out, f.rec.all())
 		}
 	})
@@ -748,7 +748,7 @@ func TestAckFailureAfterPauseRetriesOnlyTheAck(t *testing.T) {
 	if out := f.app.Apply(ctx, encode(t, desired(2, contract.ApplyPauseReloadResume))); out != OutcomeAcked {
 		t.Fatalf("retry outcome %s", out)
 	}
-	if got := strings.Join(sqls(f.rec.all()[n:]), ","); got != "ack(1/2)" {
+	if got := strings.Join(sqls(f.rec.all()[n:]), ","); got != "ack(2/2)" {
 		t.Fatalf("retry commands = %s", got)
 	}
 }
@@ -995,7 +995,7 @@ func TestResumeGenerationRewritesStaleFiles(t *testing.T) {
 	if out := f.app.Apply(context.Background(), encode(t, resume)); out != OutcomeAcked {
 		t.Fatalf("outcome = %s, commands %v", out, f.rec.all())
 	}
-	if got := strings.Join(sqls(f.rec.all()), ","); got != "SHOW VERSION,RELOAD,RESUME,ack(1/3)" {
+	if got := strings.Join(sqls(f.rec.all()), ","); got != "SHOW VERSION,RELOAD,RESUME,ack(2/3)" {
 		t.Fatalf("commands = %s", got)
 	}
 	if ini, err := os.ReadFile(f.paths.INI); err != nil || !strings.Contains(string(ini), "10.0.9.9") {
@@ -1076,6 +1076,55 @@ func TestRefreshAppliesSecretChange(t *testing.T) {
 func withDB(d contract.Desired) contract.Desired {
 	d.Databases = map[string]map[string]string{"app": {"dbname": "app"}}
 	return d
+}
+
+// reader 그룹을 닫는 빈 목록은 database 항목 없이 렌더하고 RELOAD 한다. 닫힌 채 다시 뜬 Pod 의 init 도 같은 파일을 쓰고,
+// 목록이 다시 채워지면 database 가 돌아온다.
+func TestEmptyBackendHostsCloseAndReopenTheGroup(t *testing.T) {
+	reader := func(gen int64, hosts ...string) contract.Desired {
+		d := withDB(desired(gen, contract.ApplyReload))
+		d.Group, d.Role, d.BackendHosts = "reader-az", contract.RoleReader, append([]string{}, hosts...)
+		return d
+	}
+	databases := func(p Paths) string {
+		t.Helper()
+		ini, err := os.ReadFile(p.INI)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _, _ := strings.Cut(strings.TrimPrefix(string(ini), "[databases]\n"), "\n[pgbouncer]\n")
+		return body
+	}
+	f := newFixture(t, &contract.Ack{ContractVersion: contract.Version, AppliedGeneration: 1})
+	f.layFiles(t, reader(1, "10.0.1.2"))
+	f.app.group, f.app.role = "reader-az", "reader"
+	if !strings.Contains(databases(f.paths), "10.0.1.2") {
+		t.Fatalf("setup: databases = %q", databases(f.paths))
+	}
+
+	closed := reader(2)
+	if out := f.app.Apply(context.Background(), encode(t, closed)); out != OutcomeAcked {
+		t.Fatalf("closing: outcome %s, commands %v, errors %v", out, f.rec.all(), f.state.applyErrors)
+	}
+	if got := strings.Join(sqls(f.rec.all()), ","); !strings.HasSuffix(got, "RELOAD,ack(2/2)") || databases(f.paths) != "" {
+		t.Fatalf("closing: commands %s, databases %q", got, databases(f.paths))
+	}
+
+	p := testPaths(t)
+	closed.Settings = map[string]string{"listen_port": "6432", "unix_socket_dir": "/var/run/pgbouncer"}
+	if _, err := renderInit(closed, p); err != nil {
+		t.Fatalf("init of a closed group: %v", err)
+	}
+	if got := databases(p); got != "" {
+		t.Fatalf("init of a closed group: databases %q", got)
+	}
+
+	if out := f.app.Apply(context.Background(), encode(t, reader(3, "10.0.1.3"))); out != OutcomeAcked {
+		t.Fatalf("reopening: outcome %s, commands %v", out, f.rec.all())
+	}
+	if got := strings.Join(sqls(f.rec.all()), ","); !strings.HasSuffix(got, "RELOAD,ack(2/3)") || !strings.Contains(databases(f.paths), "10.0.1.3") {
+		t.Fatalf("reopening: commands %s, databases %q", got, databases(f.paths))
+	}
 }
 
 // marker 의 렌더 세대는 어느 파일을 바꾸기보다도 먼저 지운다. 바꾸는 도중에 멈춰도 재시작한 Agent 가 RELOAD 를 건너뛰지 않는다.

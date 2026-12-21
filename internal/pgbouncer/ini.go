@@ -26,6 +26,12 @@ func Finalize(c Config, f Final) Config {
 	out.Settings["admin_users"] = appendUnique(out.Settings["admin_users"], f.AdminUser)
 	out.Settings["stats_users"] = appendUnique(out.Settings["stats_users"], f.StatsUser)
 
+	if len(f.BackendHosts) == 0 {
+		// backend 가 없으면 database 를 하나도 두지 않는다. PgBouncer 는 RELOAD 때 사라진 database 의 client 를 끊고
+		// 새 접속을 "no such database" 로 거부한다. host 를 빈 값으로 두면 PgBouncer 가 로컬 socket 으로 붙으려 한다.
+		out.Databases = nil
+		return out
+	}
 	hosts := strings.Join(f.BackendHosts, ",")
 	port := strconv.Itoa(f.BackendPort)
 	for name, sec := range out.Databases {

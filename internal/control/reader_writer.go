@@ -350,10 +350,15 @@ func numbered(t Tick, g PgBouncerGroup, pub Publication) Publication {
 }
 
 // stablePublication 은 hosts 로 안정 게시 의도를 만든다. host 와 port 가 현행과 같으면 현행 mode 를 유지해
-// 같은 사실에서 새 세대가 생기지 않게 한다.
+// 같은 사실에서 새 세대가 생기지 않게 한다. source port 를 모르는 tick 에는 현행 port 를 쓴다 — 그런 tick 에 게시하는
+// 것은 그룹을 닫는 빈 목록뿐이다.
 func stablePublication(t Tick, g PgBouncerGroup, hosts []string) Publication {
 	ev := t.Evidence
-	pub := Publication{Hosts: hosts, Port: int32(ev.Port), Mode: ModeReload, ServerTLSMode: tlsOverride(t)}
+	port := int32(ev.Port)
+	if cur := ev.Published[g]; port == 0 && cur != nil {
+		port = cur.Port
+	}
+	pub := Publication{Hosts: hosts, Port: port, Mode: ModeReload, ServerTLSMode: tlsOverride(t)}
 	// 현행 mode 는 내용이 현행과 같아 새 세대가 생기지 않을 때만 물려받는다. TLS 만 바꾼 새 세대가 reloadKill 을
 	// 물려받으면 Agent 가 TLS 변경으로 close_needed 가 된 server 의 client 를 끊는다(5.14 sweep).
 	if cur := ev.Published[g]; cur != nil && !cur.Broken && cur.Mode != "" {
@@ -366,6 +371,31 @@ func stablePublication(t Tick, g PgBouncerGroup, hosts []string) Publication {
 	return numbered(t, g, pub)
 }
 
+// readerList 는 reader 그룹 g 가 이 tick 에 게시할 목록이다. ok=false 면 현행 게시를 둔다.
+// 후보가 없는 추가 그룹이 writer 를 게시 중이면 빈 목록을 돌려준다. traffic 게이트는 새 접속만 막으므로, 이미 붙은
+// client 와 Service 에서 빠지기 직전에 들어온 접속이 writer 로 가지 않게 PgBouncer 에서 database 를 내린다.
+// 빈 목록은 후보가 다시 생길 때까지 그대로다 — 그때 이 함수가 그 목록을 돌려준다.
+func readerList(t Tick, g PgBouncerGroup, skip string) (hosts []string, ok bool) {
+	if hosts, _, ok := readerCandidatesExcept(t, g, skip); ok && len(hosts) > 0 {
+		return hosts, true
+	}
+	return nil, g != defaultReaderGroup && t.Evidence.writerBlocked[g]
+}
+
+// noReader 는 추가 그룹 g 에 넣을 reader 가 확실히 없는지다. 모름(writer 미확정, AZ 자료 없음)은 아니다.
+func noReader(t Tick, g PgBouncerGroup) bool {
+	ev := t.Evidence
+	if g == defaultReaderGroup || ev.WriterState != WriterPresent || ev.Port == 0 {
+		return false
+	}
+	ids, ok := selectMembers(t, g)
+	if !ok {
+		return false
+	}
+	eligible, _ := splitReaders(t, g, ids, "")
+	return len(eligible) == 0
+}
+
 // readerPublications 는 이 tick 에 게시할 reader 그룹별 게시 의도다(4.1).
 // 목록을 만들 수 없는 그룹은 map 에 넣지 않는다 — 그 그룹은 현행 게시를 유지한다.
 func readerPublications(t Tick, groups []PgBouncerGroup) map[PgBouncerGroup]*Publication {
@@ -374,8 +404,8 @@ func readerPublications(t Tick, groups []PgBouncerGroup) map[PgBouncerGroup]*Pub
 		if g.Role != RoleReader {
 			continue
 		}
-		hosts, _, ok := readerCandidates(t, g)
-		if !ok || len(hosts) == 0 {
+		hosts, ok := readerList(t, g, "")
+		if !ok {
 			continue
 		}
 		pub := stablePublication(t, g, hosts)
@@ -427,7 +457,7 @@ func trafficVerdicts(t Tick, groups []PgBouncerGroup) (verdicts map[PgBouncerGro
 	}
 	if allBad {
 		for g := range verdicts {
-			verdicts[g] = !t.Evidence.writerBlocked[g] && !t.Evidence.waitingForReaderReload(g)
+			verdicts[g] = !t.Evidence.writerBlocked[g] && !t.Evidence.closed(g) && !t.Evidence.waitingForReaderReload(g)
 		}
 	}
 	return verdicts, allBad
@@ -576,10 +606,10 @@ func newWriterWindow(t Tick, d *Decision, host string) *Cursor {
 		Published: map[PgBouncerGroup]Receipt{writerGroup: receiptOf(wpub)},
 	}
 	d.Publish[writerGroup] = wpub
-	// 추가 그룹은 writer를 포함한 동안 닫힌다. 다른 reader가 있으면 이전 writer의
-	// 복귀를 기다리지 않고 같은 tick에 안전한 목록을 게시한다.
+	// 추가 그룹은 writer를 포함한 동안 닫힌다. 이전 writer의 복귀를 기다리지 않고 같은 tick에
+	// 안전한 목록을 게시한다. 다른 reader가 없으면 그 목록은 비어 있다.
 	for g := range ev.writerBlocked {
-		hosts, _, ok := readerCandidatesExcept(t, g, memberByHost(ev, old))
+		hosts, ok := readerList(t, g, memberByHost(ev, old))
 		if !ok {
 			continue
 		}
@@ -761,6 +791,15 @@ func windowReaders(t Tick, d *Decision, w *WriterChangePayload) {
 		if cur == nil || cur.Broken {
 			continue
 		}
+		if ev.writerBlocked[g] {
+			// 창을 연 뒤에 승격이 보인 그룹이다. 줄이지 않는 규칙보다 writer 를 빼는 것이 먼저다.
+			if hosts, ok := readerList(t, g, memberByHost(ev, w.OldWriter)); ok {
+				pub := stablePublication(t, g, hosts)
+				d.Publish[g] = pub
+				w.Published[g] = receiptOf(pub)
+			}
+			continue
+		}
 		list := readerNoShrink(t, g, cur)
 		if len(list) < len(cur.Hosts) || sameHosts(list, cur.Hosts) {
 			continue
@@ -814,7 +853,7 @@ func settleReaders(t Tick, w *WriterChangePayload, oldWriterReturned bool) map[P
 	out := make(map[PgBouncerGroup][]string, len(t.Options.ReaderGroups))
 	for _, rg := range t.Options.ReaderGroups {
 		g := PgBouncerGroup{Role: RoleReader, Name: rg.Name}
-		if hosts, _, ok := readerCandidatesExcept(t, g, skip); ok && len(hosts) > 0 {
+		if hosts, ok := readerList(t, g, skip); ok {
 			out[g] = hosts
 		}
 	}

@@ -10,7 +10,7 @@ import (
 
 // Version 은 이 바이너리가 이해하고 발행하는 유일한 Contract 버전이다.
 // 같은 버전에서 field 집합·의미·적용 순서는 바뀌지 않는다. 하나라도 바꾸면 이 숫자를 올린다.
-const Version int32 = 1
+const Version int32 = 2
 
 // ErrVersion 은 payload 의 contractVersion 이 Version 과 다르다는 뜻이다.
 // Decode·DecodeAck 가 %w 로 감싼다.
@@ -99,6 +99,7 @@ type Desired struct {
 	// Group 은 이 게시물이 대상으로 삼는 그룹 문자열이다. Role 은 의무, Group 은 설정 대상이다.
 	Group string `json:"group"`
 	// BackendHosts 는 Manager 가 정한 순서 그대로다. apply 와 Agent 가 다시 정렬하지 않는다.
+	// reader 그룹은 빈 목록을 받을 수 있다. 그 그룹을 닫는다는 뜻이고, Agent 는 [databases] 항목 없이 렌더한다.
 	BackendHosts []string  `json:"backendHosts"`
 	BackendPort  int32     `json:"backendPort"`
 	ApplyMode    ApplyMode `json:"applyMode"`

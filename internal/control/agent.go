@@ -250,7 +250,8 @@ func cutoverDesired(t Tick, k *KubernetesFacts) (map[PgBouncerGroup]Publication,
 		var pub Publication
 		if rc, ok := receipts[g]; ok && len(rc.Hosts) > 0 {
 			pub = Publication{Hosts: append([]string(nil), rc.Hosts...), Port: rc.Port, Mode: rc.Mode, ServerTLSMode: rc.ServerTLSMode}
-		} else if hosts, ok := stableHosts(t, g); ok {
+		} else if hosts, ok := stableHosts(t, g); ok && (len(hosts) > 0 || ev.Published[g] != nil || len(ev.RetainedKeys[g]) > 0) {
+			// 빈 목록은 옛 key 나 깨진 key 를 가진 그룹에만 고정한다. 한 번도 게시하지 못한 그룹은 아래에서 뺀다.
 			pub = Publication{Hosts: hosts, Port: int32(ev.Port), Mode: ModeReload, ServerTLSMode: tlsOverride(t)}
 		} else if g.Role == RoleReader && g != defaultReaderGroup && ev.Published[g] == nil && len(ev.RetainedKeys[g]) == 0 {
 			continue // 한 번도 게시하지 못한 추가 reader 그룹. 그 Pod 는 첫 게시를 기다리며 Ack 가 없다(D-103)
@@ -276,8 +277,11 @@ func stableHosts(t Tick, g PgBouncerGroup) ([]string, bool) {
 		}
 		return []string{host}, true
 	}
-	hosts, _, ok := readerCandidates(t, g)
-	return hosts, ok && len(hosts) > 0
+	if hosts, _, ok := readerCandidates(t, g); ok && len(hosts) > 0 {
+		return hosts, true
+	}
+	// 넣을 reader 가 확실히 없는 추가 그룹은 닫힌 목록이 지금의 최종 상태다. 이 그룹 하나 때문에 cutover 를 막지 않는다.
+	return nil, noReader(t, g)
 }
 
 // activeReceipts 는 활성 topology cursor 의 그룹별 최신 Receipt 다. Blue/Green 은 Published 와 TargetIPPublished 중
